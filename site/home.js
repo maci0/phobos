@@ -79,7 +79,9 @@ async function startPass() {
 
   function measure() {
     page.classList.toggle("moving", !flat.matches);
-    const moving = !flat.matches;
+    // Text that needs more than one screen, as with wide spacing, must not be pinned.
+    const moving = !flat.matches && hero.offsetHeight <= Math.ceil(Number.parseFloat(getComputedStyle(hero).minHeight));
+    page.classList.toggle("moving", moving);
     (moving ? pin : picture).append(box);
     const middle = (element, from) => {
       const [a, b] = [element.getBoundingClientRect(), from.getBoundingClientRect()];
@@ -279,6 +281,8 @@ function startNight() {
   const [who, count] = find(".hidden-count").children;
   const label = find(".hidden-count");
   const back = find(".back");
+  const status = find(".mesa [role=status]");
+  const swap = find(".swap");
   const choices = [...document.querySelectorAll(".swap input")];
   const reach = outlineReach(outline);
 
@@ -372,8 +376,15 @@ function startNight() {
 
   for (const choice of choices) {
     choice.addEventListener("change", () => {
-      touched = true;
       choose(choice.value);
+      status.textContent = goal
+        ? `phobos hides ${format(MOON)} stars, ${format(DISC - MOON)} fewer than Moonraker.`
+        : `Moonraker hides ${format(DISC)} stars.`;
+    });
+  }
+  for (const kind of ["pointerdown", "focusin", "change"]) {
+    swap.addEventListener(kind, () => {
+      touched = true;
     });
   }
 
@@ -397,7 +408,7 @@ function startNight() {
   );
   near.observe(sky);
 
-  // Once, let the visitor see the stars come back.
+  // Once, let the visitor see the stars come back. Nothing is announced for it.
   let wait = 0;
   const seen = new IntersectionObserver(
     (entries) => {

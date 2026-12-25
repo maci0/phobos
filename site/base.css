@@ -87,6 +87,7 @@ samp {
 
 .top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 1rem 2.25rem;
   padding: 1.75rem var(--edge);
@@ -104,7 +105,8 @@ samp {
 
 .top nav {
   display: flex;
-  gap: clamp(0.875rem, 2.4vw, 2.25rem);
+  flex-wrap: wrap;
+  gap: 0 clamp(0.875rem, 2.4vw, 2.25rem);
   font-weight: 500;
 }
 
@@ -139,6 +141,11 @@ samp {
   color: var(--basalt);
 }
 
+/* The ring lies on the ground, not on the pill. Dark pages set --ring to the sun. */
+.button:focus-visible {
+  outline-color: var(--ring, var(--basalt));
+}
+
 .end {
   padding: 3rem var(--edge);
 }
@@ -171,8 +178,24 @@ samp {
   }
 }
 
+@media (max-width: 22rem) {
+  .top .wordmark {
+    width: 5.5rem;
+  }
+
+  .top nav {
+    column-gap: 0.75rem;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .button {
     transition: background-color 0.18s, color 0.18s;
+  }
+}
+
+@media (forced-colors: active) {
+  .button {
+    border: 2px solid ButtonText;
   }
 }

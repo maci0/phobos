@@ -1,13 +1,13 @@
 //! Minimal Linux sysfs GPIO output driver (`/sys/class/gpio`).
 //!
 //! Used by the power component to drive `type: gpio` devices on the target
-//! board (Cortex-A7). sysfs GPIO is the legacy-but-universally-available
-//! interface; modern libgpiod/chardev is not exposed through Zig's std, and the
-//! embedded target ships the sysfs interface.
+//! board (Cortex-A7). sysfs GPIO is an old interface that is available
+//! everywhere, also on the embedded target. Zig's std does not expose the
+//! newer libgpiod/chardev interface.
 //!
-//! `root` is overridable so the driver can be exercised against a temporary
-//! directory in tests without touching real hardware. All filesystem access
-//! goes through `std.Io.Dir` (no raw syscalls); paths are formatted into
+//! `root` can be changed, so that tests run the driver against a temporary
+//! directory without real hardware. All filesystem access goes through
+//! `std.Io.Dir` (no raw syscalls); paths are formatted into
 //! `Dir.max_path_bytes` stack buffers.
 
 const std = @import("std");
@@ -15,13 +15,13 @@ const gpio_input = @import("gpio_input.zig");
 const Dir = std.Io.Dir;
 const Io = std.Io;
 
-/// A parsed Klipper-style pin: sysfs line number + active-low inversion.
+/// A parsed Klipper-style pin: the sysfs line number and whether it is active low.
 pub const ParsedPin = struct { line: u32, inverted: bool };
 
-/// Parse a Klipper pin spec (`gpio_input.parsePin`) into a sysfs line +
-/// inversion; pull-up/down is irrelevant to an output. Null when it is
-/// malformed or names a chip other than gpiochip0: sysfs numbers lines across
-/// all chips, so the line would drive another chip's pin.
+/// Parse a Klipper pin spec (`gpio_input.parsePin`) into a sysfs line and its
+/// inversion. Pull-up and pull-down do not matter for an output. Null when the
+/// spec is malformed or names a chip other than gpiochip0: sysfs numbers lines
+/// across all chips, so the line would drive another chip's pin.
 pub fn parsePin(spec: []const u8) ?ParsedPin {
     const pin = gpio_input.parsePin(spec) catch return null;
     return if (pin.chip == 0) .{ .line = pin.line, .inverted = pin.inverted } else null;
@@ -74,7 +74,7 @@ test "parsePin: gpio prefixes, chip prefix, inversion, bare number" {
     try testing.expectEqual(@as(u32, 13), parsePin("gpiochip0/gpio13").?.line);
     try testing.expectEqual(@as(u32, 7), parsePin("7").?.line); // bare number
     try testing.expectEqual(@as(u32, 4), parsePin("!4").?.line);
-    // No trailing digits → unparseable.
+    // Without trailing digits there is no line number.
     try testing.expect(parsePin("") == null);
     try testing.expect(parsePin("gpio") == null);
     try testing.expect(parsePin("abc") == null);
@@ -99,7 +99,7 @@ test "SysfsGpio.setValue: writes direction=out and value high/low" {
     defer threaded.deinit();
     const io = threaded.io();
 
-    // Fresh tree simulating an exported pin (gpio17/{direction,value}).
+    // A new tree that looks like an exported pin (gpio17/{direction,value}).
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "gpio17");
@@ -135,7 +135,7 @@ test "SysfsGpio.setValue: missing pin dir errors (no crash)" {
     defer testing.allocator.free(root);
 
     const gpio = SysfsGpio{ .io = io, .root = root };
-    // No gpio99 dir → writing direction fails; must return an error, not crash.
+    // Without a gpio99 directory, writing the direction must return an error and not crash.
     try testing.expectError(error.FileNotFound, gpio.setValue(99, true));
 }
 
@@ -159,7 +159,7 @@ test "fuzz SysfsGpio.setValue: arbitrary pins never crash" {
             var root_buf: [64]u8 = undefined;
             const root = try tmp_path.path(&root_buf, &tmp, "nonexistent");
             const gpio = SysfsGpio{ .io = io, .root = root };
-            // Nonexistent root → always errors, never crashes.
+            // With a root that does not exist, every call returns an error and never crashes.
             try testing.expectError(error.FileNotFound, gpio.setValue(pin, buf[4] & 1 == 1));
         }
     }.run, .{});

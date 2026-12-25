@@ -1,1 +1,1 @@
-Complete physical 16 KiB/SMP study with corrected raw-clock measurement, 1.75 Hz subscriptions and batched status. Superseded by the selected 64 KiB/standard-allocator study.
+Complete physical study with a 16 KiB reader and SMP, a corrected raw-clock measurement, 1.75 Hz subscriptions and batched status. It is superseded by the selected study with the 64 KiB reader and the standard allocator.

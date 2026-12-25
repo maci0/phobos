@@ -13,7 +13,8 @@ const guides = [...document.querySelectorAll(".guide")];
 const choices = [...document.querySelectorAll(".choices a")];
 const plainTitle = document.title;
 
-const stepsOf = (guide) => [...guide.querySelectorAll(".step")];
+// Steps that a choice has taken off the page do not count. An open guide only.
+const stepsOf = (guide) => [...guide.querySelectorAll(".step")].filter((step) => step.offsetParent);
 const titleOf = (step) => step.querySelector("h4").lastChild.textContent.trim();
 
 function say(text) {
@@ -23,17 +24,18 @@ function say(text) {
   });
 }
 
-// What this browser remembers: ticked steps of this version, and the two switches.
-// The printer's address is not part of it.
+// What this browser remembers: ticked steps of this version, the two switches and the
+// printer's address.
 
 function recall() {
-  const fresh = { version: page.dataset.version, ticks: [], from: "", os: "" };
+  const fresh = { version: page.dataset.version, ticks: [], from: "", os: "", address: "" };
   try {
     const kept = JSON.parse(localStorage.getItem(STORE));
     if (!kept || typeof kept !== "object") return fresh;
     const { from, os } = kept;
+    const address = typeof kept.address === "string" ? kept.address : "";
     const ticks = kept.version === fresh.version && Array.isArray(kept.ticks) ? kept.ticks : [];
-    return { ...fresh, ticks, from, os };
+    return { ...fresh, ticks, from, os, address };
   } catch {
     return fresh;
   }
@@ -77,14 +79,14 @@ function show() {
   openPanel(guide);
 }
 
-/** The button leads to the first step without a tick. */
+/** The button leads to the first step without a tick, and at the start to the introduction with its warnings. */
 function setStart(guide) {
   const steps = stepsOf(guide);
-  const next = steps.find((step) => !memory.ticks.includes(step.id));
+  const next = guide.dataset.build === "" ? steps[0] : steps.find((step) => !memory.ticks.includes(step.id));
   const start = document.querySelector(".start");
   const number = steps.indexOf(next) + 1;
-  start.href = `#${(next ?? guide).id}`;
-  start.textContent = number > 1 ? `Go on with step ${number}` : next ? "Start with step 1" : "All steps are done";
+  start.href = `#${(number > 1 ? next : guide).id}`;
+  start.textContent = number > 1 ? `Go on with step ${number}` : next ? "Start the guide" : "All steps are done";
 }
 
 for (const link of guides.flatMap((guide) => [...document.querySelectorAll(`a[href="#${guide.id}"]:not(.start)`)])) {
@@ -94,7 +96,7 @@ for (const link of guides.flatMap((guide) => [...document.querySelectorAll(`a[hr
     if (location.hash !== link.hash) history.pushState(null, "", link.hash);
     show();
     document.querySelector(".bench").scrollIntoView({ block: "nearest" });
-    say(`${open.querySelector("h2").textContent}: ${stepsOf(open).length} steps, below.`);
+    say(`${open.querySelector("h2").textContent}: ${marks.length === 1 ? "1 step" : `${marks.length} steps`}, below.`);
   });
 }
 window.addEventListener("popstate", show);
@@ -103,7 +105,7 @@ window.addEventListener("popstate", show);
 
 let marks = [];
 
-function openPanel(guide) {
+function listSteps(guide) {
   const list = here.querySelector("ol");
   marks = stepsOf(guide).map((step) => {
     const item = document.createElement("li");
@@ -115,11 +117,15 @@ function openPanel(guide) {
   });
   list.replaceChildren(...marks.map((mark) => mark.item));
   here.querySelector(".at span").textContent = `of ${marks.length}`;
+  showTicks();
+  follow();
+}
+
+function openPanel(guide) {
   guide.querySelector(".work").prepend(here);
   here.hidden = false;
   fold(false);
-  showTicks();
-  follow();
+  listSteps(guide);
 }
 
 const more = here.querySelector(".more");
@@ -136,18 +142,21 @@ here.addEventListener("keydown", (event) => {
   fold(false);
   more.focus();
 });
+// Unfolded, it would lie over the control that has the focus next.
+here.addEventListener("focusout", (event) => {
+  if (event.relatedTarget && !here.contains(event.relatedTarget)) fold(false);
+});
 
 let current = null;
 
 function follow() {
   if (!open || marks.length === 0) return;
   const line = innerHeight * 0.4;
-  const shown = marks.filter((mark) => mark.step.offsetParent);
-  const first = shown[0].step.getBoundingClientRect().top;
-  const last = shown.at(-1).step.getBoundingClientRect().bottom;
+  const first = marks[0].step.getBoundingClientRect().top;
+  const last = marks.at(-1).step.getBoundingClientRect().bottom;
   const way = Math.min(Math.max((line - first) / (last - first), 0), 1);
   here.style.setProperty("--at", `${FIRST_CONTACT + way * (LAST_CONTACT - FIRST_CONTACT)}px`);
-  const mark = shown.findLast(({ step }) => step.getBoundingClientRect().top <= line) ?? shown[0];
+  const mark = marks.findLast(({ step }) => step.getBoundingClientRect().top <= line) ?? marks[0];
   if (mark === current) return;
   current?.link.removeAttribute("aria-current");
   current = mark;
@@ -217,7 +226,7 @@ for (const radio of document.querySelectorAll(".switch input")) {
   });
 }
 
-// The printer's address. It is written into the shown commands as text, and nowhere else.
+// The printer's address. It is written into the shown commands as text, and kept in this browser.
 
 const field = document.querySelector("#address");
 const complaint = document.querySelector("#address-error");
@@ -242,7 +251,11 @@ let address = field.defaultValue;
 function useAddress() {
   const read = readAddress(field.value);
   if (!read) return false;
-  address = read;
+  if (read !== address) {
+    address = read;
+    memory.address = read;
+    remember();
+  }
   for (const place of document.querySelectorAll(".host")) place.textContent = read;
   field.removeAttribute("aria-invalid");
   complaint.textContent = "";
@@ -264,15 +277,31 @@ field.form.addEventListener("submit", (event) => {
   event.preventDefault();
   judgeAddress();
 });
+if (readAddress(memory.address)) field.value = memory.address;
 useAddress();
 
 // Copying
+
+/** Which commands a Copy button is for: the heading above them and where they run. */
+function nameOf(figure) {
+  const part = figure.closest(".step, .login, .columns > div");
+  const when = figure.closest("[data-when]")?.dataset.when;
+  const headings = [...part.querySelectorAll("h4")];
+  const heading = headings.find((other) => other.dataset.when === when) ?? headings[0];
+  const title = heading?.lastChild.textContent.trim() ?? "Log in";
+  const place = figure.querySelector("figcaption").textContent;
+  const alike = [...part.querySelectorAll(".run")].filter(
+    (other) => other.closest("[data-when]")?.dataset.when === when && other.querySelector("figcaption").textContent === place,
+  );
+  return `${title}, ${place}${alike.length > 1 ? `, ${alike.indexOf(figure) + 1} of ${alike.length}` : ""}`;
+}
 
 for (const text of document.querySelectorAll(".run pre")) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "copy";
   button.textContent = "Copy";
+  button.setAttribute("aria-label", `Copy: ${nameOf(text.parentElement)}`);
   let timer = 0;
   button.addEventListener("click", async () => {
     try {
@@ -373,7 +402,8 @@ function useBuild({ build = "", why }) {
     answer.querySelector(".found").textContent = name;
     for (const place of other.querySelectorAll(".run .file")) place.textContent = name;
   }
-  soon();
+  listSteps(other);
+  setStart(other);
 }
 
 cpu.autocomplete = "off";
@@ -391,7 +421,11 @@ board.addEventListener("change", () => {
     return;
   }
   const slow = value === "armv6-hardfp" || text.startsWith("Early") ? ` ${SLOW}` : "";
-  useBuild({ build: value, why: `The candidate for this board: ${text}. uname -m on the machine has the last word.${slow}` });
+  const machine = other.querySelector(`tr[data-build="${value}"] td code`).textContent;
+  useBuild({
+    build: value,
+    why: `The file for ${text}. It fits if uname -m answers ${machine} there. If not, paste both answers and this page finds the right one.${slow}`,
+  });
 });
 
 document.documentElement.classList.add("ready");

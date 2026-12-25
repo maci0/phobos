@@ -11,11 +11,10 @@ from tools.perf_harness import plot_perf
 
 
 def test_plot_perf_has_no_inline_script_dependencies() -> None:
-    # plot_perf.py must not carry a PEP 723 header: `uv run plot_perf.py`
-    # would resolve matplotlib==3.11.2 with floating transitives and no
-    # hash verification, bypassing the pyproject.toml pin / uv.lock hashes
-    # (all other invocations use `uv run --locked`). The header's removal
-    # leaves the locked project environment as the only resolution path.
+    # plot_perf.py must not have a PEP 723 header. With one, `uv run plot_perf.py`
+    # would take matplotlib==3.11.2 from the header and choose its dependencies
+    # freely, without the hashes in uv.lock. Without a header, only the locked
+    # environment of the project is used.
     repo = Path(__file__).resolve().parents[3]
     header = (repo / "tools/perf_harness/plot_perf.py").read_text()
     assert "/// script" not in header

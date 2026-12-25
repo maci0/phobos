@@ -377,7 +377,7 @@ pub fn handleGcodeStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 /// GET /server/temperature_store → {"<sensor>": {"temperatures": [...], ...}}
 /// Snapshots the per-sensor ring buffers fed from the Klippy status stream.
 /// Heaters include targets+powers; fans include targets+speeds; plain sensors
-/// only temperatures — matching Moonraker's data_store.
+/// only temperatures, as in Moonraker's data_store.
 pub fn handleTempStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DataStoreCtx = @ptrCast(@alignCast(ctx));
     const include_monitors = ((try webreq.optional(bool, params, "include_monitors")) orelse false);

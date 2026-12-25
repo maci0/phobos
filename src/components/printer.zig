@@ -2,17 +2,48 @@
 //!   POST /printer/print/{start,pause,resume,cancel} → printer.print.*
 //!   POST /printer/{restart,firmware_restart,emergency_stop} → printer.*
 //!
-//! Registered statically (unlike Moonraker's dynamic registration in
-//! `klippy_apis.py:56-71`) so they always appear in the API surface. When
-//! Klippy is disconnected, handlers return `error.KlippyDisconnected`, mapped
-//! by transports to Moonraker's 503 `{"error":{"code":503,"message":"Klippy Host not connected"}}`
-//! (`klippy_connection.py:605-607`, `common.py:846-852`).
+//!   POST /printer/print/start       → printer.print.start   (param: filename)
+//!   POST /printer/print/pause       → printer.print.pause
+//!   POST /printer/print/resume      → printer.print.resume
+//!   POST /printer/print/cancel      → printer.print.cancel
+//!   POST /printer/restart           → printer.restart
+//!   POST /printer/firmware_restart  → printer.firmware_restart
+//!   POST /printer/emergency_stop   → printer.emergency_stop
+//!
+//! In real Moonraker these endpoints are registered by `klippy_apis.py`
+//! (see components/klippy_apis.py:56-71) and ultimately funnel a gcode/restart
+//! request through `KlippyConnection.request`. That method begins with:
+//!
+//!     if not self.is_connected():
+//!         raise ServerError("Klippy Host not connected", 503)
+//!
+//! (vendor/moonraker/moonraker/components/klippy_connection.py:605-607).
+//!
+//! Phobos has a real Klippy connection (klippy_connection.zig). Moonraker
+//! registers Klipper's endpoints when Klippy connects (`_request_endpoints`).
+//! Phobos registers those above and the standard ones (`proxy_specs`) STATICALLY
+//! so they always appear in the API surface, and adds the others that Klipper
+//! names when it connects (`ExtraEndpoints`). Each handler proxies the request to Klippy when
+//! connected, and returns Moonraker's exact disconnected error (a 503
+//! `ServerError` "Klippy Host not connected") only when Klippy is absent or
+//! disconnected.
+//!
+//! Disconnected-error surfacing:
+//!   * HTTP   → status 503, body {"error":{"code":503,"message":"Klippy Host not connected"}}
+//!     (AuthorizedRequestHandler.write_error: {"code": status, "message": reason}).
+//!   * JSON-RPC → {"error":{"code":503,"message":"Klippy Host not connected"}}
+//!     (JsonRPC.execute_method maps ServerError.status_code verbatim unless it is
+//!     404 → -32601 or 401 → -32602; 503 stays 503, common.py:846-852).
+//!
+//! When Klippy is down the handlers return `error.KlippyDisconnected`, which the
+//! transports map to the 503 shape above (see transport/http.zig / jsonrpc.zig).
 
 const std = @import("std");
 const registry = @import("../server/registry.zig");
 const confighelper = @import("../config/confighelper.zig");
 const jsonrpc = @import("../jsonrpc.zig");
 const webreq = @import("../json/params.zig");
+const authorization = @import("authorization.zig");
 
 const Registry = registry.Registry;
 const klippy_connection = @import("klippy_connection.zig");
@@ -40,6 +71,8 @@ pub const PrinterCtx = struct {
     /// Populated by `registerPrinter`; the registry holds pointers into this
     /// array, so it must live as long as the PrinterCtx (App owns both).
     proxies: [proxy_specs.len]ProxyEndpoint = undefined,
+    /// Klipper's further endpoints.
+    extras: ExtraEndpoints = .{},
 
     /// One object name per line. Replaces any previous list.
     pub fn setHiddenObjects(self: *PrinterCtx, alloc: std.mem.Allocator, text: []const u8) !void {
@@ -54,6 +87,7 @@ pub const PrinterCtx = struct {
     }
 
     pub fn deinit(self: *PrinterCtx, alloc: std.mem.Allocator) void {
+        self.extras.deinit(alloc);
         if (!self.hidden_owned) return;
         confighelper.freeLines(alloc, self.hidden_objects);
         self.hidden_objects = &.{};
@@ -96,33 +130,14 @@ fn withField(alloc: std.mem.Allocator, object: std.json.ObjectMap, key: []const 
     return .{ .object = copy };
 }
 
-/// The params object sent to Klippy for a proxied request: the client's
-/// arguments without the keys a transport injects. Klippy expects an object, so
-/// other shapes become an empty one.
-///
-/// objects/query (`wrap_objects`) takes `{"objects":{name: null | [fields]}}`.
-/// An HTTP GET arrives as flat query keys (?heater_bed&toolhead=pos), parsed
-/// into {"heater_bed":"","toolhead":"pos"}, and is translated here.
-fn klippyParams(alloc: std.mem.Allocator, params: std.json.Value, wrap_objects: bool) !std.json.Value {
+/// The params Klippy gets: those of the client without the transport keys.
+/// Klippy checks them, so an `objects/query` without `objects` gets its error.
+fn klippyParams(alloc: std.mem.Allocator, params: std.json.Value) !std.json.Value {
     var sent: std.json.ObjectMap = .empty;
-    if (params != .object) return .{ .object = sent };
-    const flat = wrap_objects and !params.object.contains("objects");
-    var it = params.object.iterator();
-    while (it.next()) |e| {
-        if (jsonrpc.isTransportKey(e.key_ptr.*)) continue;
-        var value = e.value_ptr.*;
-        if (flat) value = if (value == .string and value.string.len > 0) fields: {
-            var fields: std.json.Array = .init(alloc);
-            var parts = std.mem.splitScalar(u8, value.string, ',');
-            while (parts.next()) |part| try fields.append(.{ .string = part });
-            break :fields .{ .array = fields };
-        } else .null;
-        try sent.put(alloc, e.key_ptr.*, value);
-    }
-    if (!flat) return .{ .object = sent };
-    var wrapped: std.json.ObjectMap = .empty;
-    try wrapped.put(alloc, "objects", .{ .object = sent });
-    return .{ .object = wrapped };
+    if (params == .object) for (params.object.keys(), params.object.values()) |key, value| {
+        if (!jsonrpc.isTransportKey(key)) try sent.put(alloc, key, value);
+    };
+    return .{ .object = sent };
 }
 
 /// One Klipper-proxied endpoint (Moonraker `is_remote=True`). `endpoint` is the
@@ -149,15 +164,121 @@ pub const ProxyEndpoint = struct {
         // Klippy subscription (klippy_connection.py:622-626).
         if (std.mem.eql(u8, self.endpoint, "objects/subscribe")) return error.NoSubscriptionConnection;
 
-        const wraps_objects = std.mem.eql(u8, self.endpoint, "objects/query");
-        const result = try k.requestFor(params, if (self.off_core) null else k.bus.core, self.endpoint, try klippyParams(alloc, params, wraps_objects), alloc);
+        const result = try k.requestFor(params, if (self.off_core) null else k.bus.core, self.endpoint, try klippyParams(alloc, params), alloc);
         if (std.mem.eql(u8, self.endpoint, "objects/list")) {
             return filterObjectList(alloc, result, self.parent.hidden_objects);
         }
-        if (wraps_objects) return self.parent.queryResult(alloc, result);
+        if (std.mem.eql(u8, self.endpoint, "objects/query")) return self.parent.queryResult(alloc, result);
         return result;
     }
 };
+
+/// Endpoints that Klipper names in `list_endpoints` and phobos has no route for,
+/// such as `bed_mesh/dump_mesh` or those of a Klipper module. Moonraker registers
+/// each as `/printer/<endpoint>` and `printer.<dotted endpoint>` and keeps it when
+/// Klipper disconnects. The Klippy task adds entries; every other task may read.
+pub const ExtraEndpoints = struct {
+    entries: [max_entries]*Entry = undefined,
+    /// Entries below it are complete and never change.
+    count: std.atomic.Value(usize) = .init(0),
+
+    /// Klipper has about 30 endpoints, most of them for each kind of sensor.
+    pub const max_entries = 128;
+    const max_name = 128;
+    const path_prefix = "/printer/";
+
+    /// Only for Klippy and the server, never for clients (klippy_connection.py).
+    const reserved = [_][]const u8{ "list_endpoints", "gcode/subscribe_output", "register_remote_method" };
+
+    const Entry = struct {
+        proxy: ProxyEndpoint,
+        /// `/printer/<endpoint>`; the endpoint is a slice of it.
+        path: []const u8,
+        method: []const u8,
+        routes: std.EnumArray(registry.RequestType, ?registry.Route),
+    };
+
+    fn deinit(self: *ExtraEndpoints, alloc: std.mem.Allocator) void {
+        for (self.entries[0..self.count.load(.acquire)]) |entry| {
+            alloc.free(entry.path);
+            alloc.free(entry.method);
+            alloc.destroy(entry);
+        }
+        self.count.store(0, .release);
+    }
+
+    /// Add `endpoint` unless it is known, reserved or no usable name. Only the
+    /// Klippy task calls this.
+    fn add(self: *ExtraEndpoints, alloc: std.mem.Allocator, parent: *PrinterCtx, endpoint: []const u8) !void {
+        if (endpoint.len == 0 or endpoint.len > max_name) return error.InvalidEndpoint;
+        for (endpoint) |byte| if (!std.ascii.isPrint(byte) or byte == ' ') return error.InvalidEndpoint;
+        if (contains(&reserved, endpoint)) return;
+        const count = self.count.load(.acquire);
+        for (self.entries[0..count]) |entry| if (std.mem.eql(u8, entry.proxy.endpoint, endpoint)) return;
+        if (count == max_entries) return error.TooManyEndpoints;
+
+        const entry = try alloc.create(Entry);
+        errdefer alloc.destroy(entry);
+        const path = try std.mem.concat(alloc, u8, &.{ path_prefix, endpoint });
+        errdefer alloc.free(path);
+        const method = try alloc.dupe(u8, path[1..]);
+        std.mem.replaceScalar(u8, method, '/', '.');
+        entry.* = .{
+            .proxy = .{ .parent = parent, .endpoint = path[path_prefix.len..], .off_core = true },
+            .path = path,
+            .method = method,
+            .routes = .initFill(null),
+        };
+        for ([_]registry.RequestType{ .GET, .POST }) |verb| entry.routes.set(verb, .{
+            .path = path,
+            .method = verb,
+            .wrap_result = true,
+            .auth_required = true,
+            .transports = std.enums.values(registry.TransportType),
+            .ctx = &entry.proxy,
+            .handler = ProxyEndpoint.handle,
+            .off_core = true,
+            .identity = false,
+        });
+        self.entries[count] = entry;
+        self.count.store(count + 1, .release);
+    }
+
+    /// `registry.Registry.Fallback.find`.
+    fn route(ctx: *anyopaque, verb: registry.RequestType, path: []const u8) ?*const registry.Route {
+        const self: *const ExtraEndpoints = @ptrCast(@alignCast(ctx));
+        if (!std.mem.startsWith(u8, path, path_prefix)) return null;
+        for (self.entries[0..self.count.load(.acquire)]) |entry| if (std.mem.eql(u8, entry.path, path)) {
+            return if (entry.routes.getPtr(verb).*) |*found| found else null;
+        };
+        return null;
+    }
+
+    /// `jsonrpc.Dispatcher.Fallback.find`.
+    fn rpc(ctx: *anyopaque, method: []const u8) ?jsonrpc.Entry {
+        const self: *const ExtraEndpoints = @ptrCast(@alignCast(ctx));
+        for (self.entries[0..self.count.load(.acquire)]) |entry| if (std.mem.eql(u8, entry.method, method)) {
+            return .{ .ctx = &entry.proxy, .handler = ProxyEndpoint.handle, .off_core = true, .keeps_turn = true, .verb = .GET };
+        };
+        return null;
+    }
+};
+
+/// Serve the endpoints of a `list_endpoints` result `{"endpoints":[...]}`
+/// (klippy_connection.py `_request_endpoints`). `ctx` is the PrinterCtx.
+/// Only the Klippy task calls this.
+pub fn addEndpoints(ctx: *anyopaque, alloc: std.mem.Allocator, result: std.json.Value) void {
+    const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
+    const list = if (result == .object) result.object.get("endpoints") orelse .null else .null;
+    if (list != .array) return;
+    for (list.array.items) |item| {
+        if (item != .string) continue;
+        self.extras.add(alloc, self, item.string) catch |err| {
+            std.log.warn("Klipper endpoint not served: {}", .{err});
+            if (err == error.TooManyEndpoints or err == error.OutOfMemory) return;
+        };
+    }
+}
 
 /// The standard set of Klipper-proxied endpoints Moonraker registers from
 /// Klippy's `list_endpoints` (minus RESERVED_ENDPOINTS). These match the
@@ -194,8 +315,9 @@ pub fn handlePrintStart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     // The upload already started this file. Orca sends the name again and
     // treats any error as a failed upload, so the repeat is a success.
     if (k.repeatPrint(printable)) return .{ .string = "ok" };
-    if (self.job_state) |state| if (state.isActive()) return error.PrinterBusy;
-    return print_start.startPrint(k, params, printable, alloc, self.print_config);
+    // A halted Klipper keeps the last print state. Its own error tells more.
+    if (self.job_state) |state| if (state.isActive() and !k.isHalted()) return error.PrinterBusy;
+    return print_start.startPrint(k, params, authorization.currentUser(params), printable, alloc, self.print_config);
 }
 
 fn klippyRequest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator, method: []const u8, script: ?[]const u8) anyerror!std.json.Value {
@@ -253,6 +375,8 @@ pub fn handleEmergencyStop(ctx: *anyopaque, params: std.json.Value, alloc: std.m
 // --- Registration ---
 
 pub fn registerPrinter(reg: *Registry, ctx: *PrinterCtx) !void {
+    reg.fallback = .{ .ctx = &ctx.extras, .find = ExtraEndpoints.route };
+    reg.dispatcher.fallback = .{ .ctx = &ctx.extras, .find = ExtraEndpoints.rpc };
     inline for (.{
         .{ "print/start", handlePrintStart },
         .{ "print/pause", handlePrintPause },
@@ -489,22 +613,105 @@ test "ProxyEndpoint.handle: connectionless objects/subscribe is refused, never p
     try testing.expectError(error.KlippyDisconnected, ProxyEndpoint.handle(@ptrCast(&pe), .null, a));
 }
 
-test "klippyParams drops transport keys and wraps a flat objects query" {
+test "Klipper's further endpoints get a route and a method, known and reserved ones do not" {
+    const alloc = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = jsonrpc.Dispatcher.init(alloc);
+    defer d.deinit();
+    var reg = Registry.init(alloc, &d);
+    defer reg.deinit();
+    var ctx = PrinterCtx{};
+    defer ctx.deinit(alloc);
+    try registerPrinter(&reg, &ctx);
+    try testing.expectEqual(null, reg.lookup(.GET, "/printer/bed_mesh/dump_mesh"));
+
+    const list = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"endpoints":["bed_mesh/dump_mesh","list_endpoints","gcode/subscribe_output","register_remote_method",
+        \\ "emergency_stop","info",7,"","bad name","bed_mesh/dump_mesh"]}
+    , .{});
+    // Klipper names them again at every connect.
+    for (0..2) |_| addEndpoints(&ctx, alloc, list);
+    for ([_]std.json.Value{ .null, .{ .object = .empty }, .{ .string = "x" } }) |none| addEndpoints(&ctx, alloc, none);
+    try testing.expectEqual(@as(usize, 3), ctx.extras.count.load(.acquire));
+
+    for ([_]registry.RequestType{ .GET, .POST }) |verb| {
+        const route = reg.lookup(verb, "/printer/bed_mesh/dump_mesh").?;
+        try testing.expect(route.auth_required and route.wrap_result and route.off_core);
+        try testing.expectEqual(verb, route.method);
+        try testing.expectError(error.KlippyDisconnected, route.handler(route.ctx, .null, a));
+    }
+    try testing.expectEqual(null, reg.lookup(.DELETE, "/printer/bed_mesh/dump_mesh"));
+    const entry = d.find("printer.bed_mesh.dump_mesh").?;
+    try testing.expect(entry.auth_required);
+    const proxy: *ProxyEndpoint = @ptrCast(@alignCast(entry.ctx));
+    try testing.expectEqualStrings("bed_mesh/dump_mesh", proxy.endpoint);
+    for ([_][]const u8{ "printer.list_endpoints", "printer.gcode.subscribe_output", "printer.register_remote_method", "bed_mesh.dump_mesh", "printer.bad name" }) |method|
+        try testing.expectEqual(null, d.find(method));
+    for ([_][]const u8{ "/printer/list_endpoints", "/printer/bed_mesh.dump_mesh", "/bed_mesh/dump_mesh", "/printer/" }) |path|
+        try testing.expectEqual(null, reg.lookup(.GET, path));
+
+    // A GET must not stop the printer because Klipper names the endpoint too.
+    try testing.expectEqual(null, reg.lookup(.GET, "/printer/emergency_stop"));
+    try testing.expectEqual(@as(registry.HandlerFn, handleEmergencyStop), d.find("printer.emergency_stop").?.handler);
+}
+
+test "Klipper's further endpoints are bounded and survive allocation failures" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var ctx = PrinterCtx{};
+            defer ctx.deinit(alloc);
+            try ctx.extras.add(alloc, &ctx, "a/b");
+            try ctx.extras.add(alloc, &ctx, "c");
+        }
+    }.run, .{});
+    var ctx = PrinterCtx{};
+    defer ctx.deinit(testing.allocator);
+    var buf: [ExtraEndpoints.max_name + 1]u8 = @splat('x');
+    try testing.expectError(error.InvalidEndpoint, ctx.extras.add(testing.allocator, &ctx, &buf));
+    for (0..ExtraEndpoints.max_entries) |i| try ctx.extras.add(testing.allocator, &ctx, try std.mem.print(&buf, "e/{d}", .{i}));
+    try testing.expectError(error.TooManyEndpoints, ctx.extras.add(testing.allocator, &ctx, "one/more"));
+    try testing.expect(ExtraEndpoints.rpc(&ctx.extras, "printer.e.127") != null);
+}
+
+test "fuzz ExtraEndpoints: every accepted name is found by its path and its method" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var ctx = PrinterCtx{};
+            defer ctx.deinit(testing.allocator);
+            var buf: [48]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            // Half of the names are printable, with separators.
+            if (buf[0] & 1 == 0) for (&buf) |*byte| {
+                byte.* = "ab/._-c"[byte.* % 7];
+            };
+            const name = buf[0 .. buf[1] % buf.len];
+            ctx.extras.add(testing.allocator, &ctx, name) catch |err| return testing.expectEqual(error.InvalidEndpoint, err);
+            var path: [64]u8 = undefined;
+            const wanted = try std.mem.print(&path, "/printer/{s}", .{name});
+            const route = ExtraEndpoints.route(&ctx.extras, .GET, wanted).?;
+            try testing.expectEqualStrings(wanted, route.path);
+            std.mem.replaceScalar(u8, wanted, '/', '.');
+            try testing.expect(ExtraEndpoints.rpc(&ctx.extras, wanted[1..]) != null);
+        }
+    }.run, .{});
+}
+
+test "klippyParams drops only the transport keys" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Case = struct { []const u8, bool, []const u8 };
-    for ([_]Case{
-        .{ "null", false, "{}" },
-        .{ "[1]", true, "{}" },
-        .{ "{\"_method\":\"POST\",\"_idempotency_key\":\"k\",\"_connection_id\":3,\"script\":\"M105\"}", false, "{\"script\":\"M105\"}" },
-        .{ "{\"_method\":\"GET\",\"_idempotency_key\":\"k\",\"heater_bed\":\"\",\"toolhead\":\"position,status\"}", true, "{\"objects\":{\"heater_bed\":null,\"toolhead\":[\"position\",\"status\"]}}" },
-        .{ "{\"_method\":\"POST\",\"_connection_id\":3,\"objects\":{\"toolhead\":null}}", true, "{\"objects\":{\"toolhead\":null}}" },
-        .{ "{\"_method\":\"GET\"}", true, "{\"objects\":{}}" },
+    for ([_][2][]const u8{
+        .{ "null", "{}" },
+        .{ "[1]", "{}" },
+        .{ "{\"_method\":\"POST\",\"_idempotency_key\":\"k\",\"_connection_id\":3,\"script\":\"M105\"}", "{\"script\":\"M105\"}" },
+        .{ "{\"_method\":\"POST\",\"_connection_id\":3,\"objects\":{\"toolhead\":null}}", "{\"objects\":{\"toolhead\":null}}" },
+        .{ "{\"_method\":\"POST\",\"toolhead\":null}", "{\"toolhead\":null}" },
     }) |case| {
         const params = try std.json.parseFromSliceLeaky(std.json.Value, a, case[0], .{});
-        const sent = try std.json.Stringify.valueAlloc(a, try klippyParams(a, params, case[1]), .{});
-        try testing.expectEqualStrings(case[2], sent);
+        const sent = try std.json.Stringify.valueAlloc(a, try klippyParams(a, params), .{});
+        try testing.expectEqualStrings(case[1], sent);
     }
 }
 
@@ -519,11 +726,9 @@ test "fuzz klippyParams: no transport key reaches Klippy" {
             const keys = [_][]const u8{ "_method", "_idempotency_key", "_connection_id", "_current_user", "_remote_ip", "objects", "toolhead" };
             var params: std.json.ObjectMap = .empty;
             for (buf[0..8]) |b| try params.put(a, keys[b % keys.len], if (b & 0x80 != 0) .{ .string = buf[8..] } else .null);
-            const wrap = buf[8] & 1 != 0;
-            const sent = (try klippyParams(a, .{ .object = params }, wrap)).object;
-            const names = if (wrap and !params.contains("objects")) sent.get("objects").?.object else sent;
-            for (names.keys()) |key| try testing.expect(!jsonrpc.isTransportKey(key));
-            try testing.expectEqual(params.contains("toolhead"), names.contains("toolhead"));
+            const sent = (try klippyParams(a, .{ .object = params })).object;
+            for (sent.keys()) |key| try testing.expect(!jsonrpc.isTransportKey(key));
+            for ([_][]const u8{ "objects", "toolhead" }) |key| try testing.expectEqual(params.contains(key), sent.contains(key));
         }
     }.run, .{});
 }

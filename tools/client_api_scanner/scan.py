@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Client API scanner: extract every Moonraker JSON-RPC method a UI calls,
-straight from its source, for any of the reference clients:
+"""List the Moonraker JSON-RPC methods that a client calls.
+
+The script reads the source code of the client and finds the calls that send a
+method name. It knows these clients and calls:
 
     Mainsail, Fluidd            TypeScript / Vue   Vue.$socket.emit('m', ...)
                                                    baseEmit('m', ...)
@@ -8,15 +10,15 @@ straight from its source, for any of the reference clients:
                                                    self._send_action(w, 'm', ...)
     GuppyScreen, HelixScreen    C++  (LVGL)        ws.send_jsonrpc("m", ...)
 
-phobos is a drop-in Moonraker backend, so these clients are extra sources of
-truth for the API surface (alongside vendored Moonraker): a method a client calls
-that phobos does not register breaks that client. This tool produces a
-deterministic, diffable JSON artifact of those calls so a client version bump is a
-reviewable diff, the same idea as tools/api_scanner for Moonraker.
+phobos takes the place of Moonraker, so a method that a client calls and phobos
+does not register breaks that client. The result is a JSON file. The same
+source always gives the same file, so when a client has a new version, the diff
+shows what changed. tools/api_scanner does the same for Moonraker itself.
 
-Parsing is tree-sitter (tree-sitter-typescript / -python / -cpp), no regex over
-source. For each language we look for calls whose callee is a known "send" method
-and take the method-name string literal at that callee's known argument index.
+The source is parsed with tree-sitter (tree-sitter-typescript, -python and -cpp),
+not searched with regular expressions. For each language there is a list of
+functions that send a method, with the position of the argument that holds the
+name. Only names that are written as string literals are found.
 
 Usage:
     python scan.py <src_dir> --ui guppyscreen --version v1.0 [-o out.json]
@@ -35,18 +37,18 @@ import tree_sitter as ts
 
 def _lang(modname: str, attr: str = "language") -> ts.Language:
     mod = __import__(modname)
-    # tree_sitter.Language(...) takes the PyCapsule from the language
-    # module's language*() factory; ty cannot see through getattr, so cast
-    # the capsule explicitly instead of letting it fall back to the
-    # deprecated int overload.
+    # tree_sitter.Language takes the PyCapsule that the language module returns.
+    # ty cannot follow getattr and would choose the deprecated overload for int,
+    # so the cast is needed.
     from typing import cast
 
     return ts.Language(cast("object", getattr(mod, attr)()))
 
 
-# Per-language parsing spec. `callees` maps a send-method name to the positional
-# index of its method-name string argument (KlipperScreen's _send_action takes a
-# widget first, so its method is arg 1).
+# How to find the calls in one language. `callees` maps the name of a function
+# that sends a method to the position of the argument with the method name. The
+# first argument of _send_action in KlipperScreen is a widget, so its method is
+# argument 1.
 class Spec:
     def __init__(self, lang, exts, call_types, args_field, str_types, str_child, callees):
         self.parser = ts.Parser(lang)
@@ -59,12 +61,10 @@ class Spec:
 
 
 def _build_specs():
-    # Every grammar in pyproject.toml [dependency-groups] is load-bearing:
-    # a missing or ABI-incompatible grammar must fail loudly, not silently
-    # drop a client's language and emit a partial method list with exit 0.
-    # (Was: bare `except Exception: pass` per spec; a broken tree-sitter
-    # pin/update made scan.py produce empty .cpp/.py/.ts results that the
-    # coverage matrix would happily record as "client calls nothing".)
+    # All three grammars are needed. A grammar that is missing or has another ABI
+    # must stop the script here. In an earlier version such an error was ignored:
+    # a broken tree-sitter update then gave an empty list with exit code 0, and
+    # the matrix would have shown a client that calls nothing.
     specs = []
     specs.append(Spec(_lang("tree_sitter_typescript", "language_typescript"),
                       {".ts", ".js", ".vue"}, {"call_expression"}, "arguments",
@@ -95,13 +95,15 @@ def _string_value(node, str_types, child_type):
     for ch in node.named_children:
         if ch.type == child_type:
             return ch.text.decode("utf8", "replace")
-    return ""  # empty literal "" / ''
+    return ""  # the literal is empty
 
 
 def _callee_name(fn):
-    """Simple name of a call's callee across grammars: the trailing identifier of
-    member_expression (TS) / attribute (Py) / field_expression (C++), or a bare
-    identifier."""
+    """Return the name of the function that is called, in any of the languages.
+
+    That is a plain identifier, or the last name of a member_expression
+    (TypeScript), an attribute (Python) or a field_expression (C++).
+    """
     if fn is None:
         return None
     if fn.type == "identifier":
@@ -110,10 +112,10 @@ def _callee_name(fn):
         prop = fn.child_by_field_name("property") or fn.child_by_field_name("field")
         if prop is not None:
             return prop.text.decode()
-        # field_expression (C++) keeps the member as the last named child
+        # In a C++ field_expression the member is the last named child.
         if fn.named_children:
             return fn.named_children[-1].text.decode()
-    if fn.type == "attribute":  # Python a.b.c -> c
+    if fn.type == "attribute":  # Python: c for a.b.c
         attr = fn.child_by_field_name("attribute")
         if attr is not None:
             return attr.text.decode()
@@ -144,9 +146,9 @@ def _scan(spec, code, base_line, file_rel, out):
                 args = _args(node, spec.args_field)
                 if len(args) > idx:
                     method = _string_value(args[idx], spec.str_types, spec.str_child)
-                    # Require a well-formed dotted method in a known namespace.
-                    # Skip concatenation bases like "machine.update." (trailing or
-                    # empty segment); those are <prefix> + dynamic, not a method.
+                    # The method must have a known first part and no empty part.
+                    # A string such as "machine.update." is only the start of a
+                    # name; the client adds the rest at run time.
                     parts = method.split(".") if method else []
                     if (len(parts) >= 2 and parts[0] in RPC_PREFIXES and all(parts)):
                         out.append({"method": method, "file": file_rel, "line": base_line + node.start_point[0]})
@@ -157,8 +159,8 @@ _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
 def _script_blocks(text):
-    """<script> blocks of a .vue file, with the character offset of the code."""
-    # str.lower() can lengthen non-ASCII text, which would shift every offset.
+    """Return the <script> blocks of a .vue file and where their code starts."""
+    # str.lower() can make non-ASCII text longer, and then the offsets are wrong.
     low = text.translate(_ASCII_LOWER)
     i = 0
     while True:
@@ -194,11 +196,14 @@ def scan_tree(root: Path):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("src")
-    ap.add_argument("--ui", required=True)
-    ap.add_argument("--version", default="unknown")
-    ap.add_argument("-o", "--out")
+    ap = argparse.ArgumentParser(
+        description="List the Moonraker JSON-RPC methods that a client calls, from its source code."
+    )
+    ap.add_argument("src", help="source directory of the client")
+    ap.add_argument("--ui", required=True, help="name of the client, for example guppyscreen")
+    ap.add_argument("--version", default="unknown",
+                    help="version of the client (default: %(default)s)")
+    ap.add_argument("-o", "--out", help="JSON file to write (default: stdout)")
     args = ap.parse_args(argv)
 
     root = Path(args.src)

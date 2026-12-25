@@ -38,7 +38,7 @@ function clouds(next) {
   return (x, y) => (layer(x, y) * 8 + layer(x * 2.1, y * 2.1) * 4 + layer(x * 4.3, y * 4.3) * 2 + layer(x * 8.9, y * 8.9)) / 15;
 }
 
-/** Distance from the outline's centre to its edge by direction, for an area of pi. */
+/** Distance from the outline's center to its edge by direction, for an area of pi. */
 export function outlineReach(path, steps = 720) {
   const length = path.getTotalLength();
   const around = [];

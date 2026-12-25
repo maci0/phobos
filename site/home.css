@@ -41,9 +41,12 @@
   z-index: 2;
 }
 
+/* The words and the strip are in the flow, so that larger text makes the hero taller. */
 .hero {
   position: relative;
-  height: var(--h);
+  display: flex;
+  flex-direction: column;
+  min-height: var(--h);
   overflow: hidden;
   background: var(--sky);
 }
@@ -98,10 +101,14 @@
   top: calc(var(--moon-y) + var(--moon-r) * 1.08);
 }
 
+/* Up to the left limb of the moon, which reaches 1.13 of its radius. */
 .words {
-  position: absolute;
-  left: var(--edge);
-  bottom: calc(100% - var(--h) + var(--strip) + var(--h) * 0.042);
+  position: relative;
+  display: grid;
+  align-content: end;
+  min-height: calc(var(--h) - var(--strip));
+  width: calc(var(--moon-x) - var(--moon-r) * 1.18);
+  padding: 6rem 0 calc(var(--h) * 0.042) var(--edge);
 }
 
 .words h1 {
@@ -120,10 +127,11 @@
 }
 
 .strip {
-  position: absolute;
-  inset: calc(var(--h) - var(--strip)) 0 0;
+  position: relative;
+  flex: 1 0 auto;
   display: grid;
-  grid-template: var(--strip) / auto auto;
+  grid-template: minmax(var(--strip), auto) / auto auto;
+  align-content: start;
   justify-content: space-between;
   align-items: center;
   column-gap: 3rem;
@@ -133,6 +141,7 @@
 
 .go {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem 1.75rem;
   font-weight: 500;
@@ -182,7 +191,7 @@
   & .hero {
     position: sticky;
     top: 0;
-    height: max(100lvh, var(--h));
+    min-height: max(100lvh, var(--h));
   }
 
   &:where(:not(.late)) .rock {
@@ -585,7 +594,6 @@ th[scope="row"] {
 
 .measured :where(thead th) {
   padding: 1rem 0 0.5rem 1rem;
-  white-space: nowrap;
 }
 
 .measured p + p {
@@ -852,18 +860,20 @@ th[scope="row"] {
   }
 
   .moon-tag {
-    left: calc(var(--moon-x) - var(--moon-r) * 0.8);
+    left: auto;
+    right: calc(100% - var(--moon-x) + var(--moon-r) * 0.8 - 4.7rem);
     top: calc(var(--moon-y) + var(--moon-r) * 1.04);
   }
 
   .sun-tag {
-    left: min(var(--sun-x) + var(--sun-r) * 0.36, 100% - 6.25rem);
+    left: auto;
+    right: max(var(--edge), 100% - var(--sun-x) - var(--sun-r) * 0.36 - 5.5rem);
     top: calc(var(--moon-y) + var(--moon-r) * 1.04);
   }
 
   .words {
-    right: var(--edge);
-    bottom: calc(100% - var(--h) + var(--strip) + 1.25rem);
+    width: auto;
+    padding: calc(var(--moon-y) + var(--moon-r) * 1.04 + 3rem) var(--edge) 1.25rem;
   }
 
   .words h1 {
@@ -1061,5 +1071,22 @@ th[scope="row"] {
 
   .times thead th {
     font-size: 0.75rem;
+  }
+}
+
+@media (forced-colors: active) {
+  .turn input {
+    appearance: auto;
+  }
+
+  .swap label:has(:checked) {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  /* The body behind the number keeps its own black. */
+  .hidden-count {
+    forced-color-adjust: none;
   }
 }

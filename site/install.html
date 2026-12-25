@@ -34,7 +34,7 @@
     <nav aria-label="Your printer">
       <ul class="choices">
         <li><a href="#forge-x"><strong>Adventurer 5M with <b>Forge-X</b></strong> <span>5M and 5M Pro. The full installation, in place of Moonraker.</span></a></li>
-        <li><a href="#z-mod"><strong>Adventurer 5M with <b>Z-Mod</b></strong> <span>5M and 5M Pro. A read-only trial beside Moonraker.</span></a></li>
+        <li><a href="#z-mod"><strong>Adventurer 5M with <b>Z-Mod</b></strong> <span>5M and 5M Pro. A read-only trial beside Moonraker. Nobody has run it on <b>Z-Mod</b> yet.</span></a></li>
         <li><a href="#ad5x"><strong>AD5X with <b>Z-Mod</b></strong> <span>An experimental build that has never run on the printer.</span></a></li>
         <li><a href="#other"><strong>Another Klipper host</strong> <span>A Raspberry Pi, a PC or any other board with Linux.</span></a></li>
       </ul>
@@ -109,13 +109,14 @@
 
   <div class="bench">
     <p class="ask">Choose a printer. Its commands appear here, in order.</p>
+    <p class="plain">All four guides are below, one after another. Put your printer’s address in place of 192.168.0.150 in every command.</p>
     <form class="reach" novalidate>
-      <label for="address">Its address on your network</label>
+      <label for="address">Your printer’s address on your network</label>
       <input class="field" id="address" name="address" value="192.168.0.150" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="address-help address-error">
-      <p id="address-help">It only fills in the commands below.</p>
+      <p id="address-help">192.168.0.150 is only an example. Yours is kept in this browser.</p>
       <p id="address-error" role="alert"></p>
     </form>
-    <a class="button start" href="#forge-x">Start with step 1</a>
+    <a class="button start" href="#forge-x">Start the guide</a>
   </div>
 </section>
 
@@ -137,7 +138,9 @@
 <div class="steps">
   <header class="intro">
     <h2 id="forge-x-title">Adventurer 5M with <b>Forge-X</b></h2>
-    <p>phobos takes Moonraker’s place on port 7125 and opens its database, so your files, print history and Fluidd stay as they are. This route has been checked on a real Adventurer 5M.</p>
+    <p>phobos takes Moonraker’s place on port 7125 and opens its database, so your files, print history and Fluidd stay as they are.</p>
+    <p data-when="moonraker">Do you log in to Moonraker with a name and password, or does a program use its API key? Releases up to v0.13.2 do not take those over. Create the accounts again after the change, and give the programs the new key.</p>
+    <p>The installation and the start by the boot script have been checked on a real Adventurer 5M. The backup and the way back have not been run there with the commands printed here.</p>
     <p>You need a computer with a terminal, SSH access to the printer as root, and a printer that has nothing to do.</p>
     <fieldset class="switch">
       <legend>What runs on the printer now?</legend>
@@ -158,16 +161,16 @@
     </fieldset>
     <figure class="run" data-when="linux">
       <figcaption>On your computer, Linux</figcaption>
-<pre><code>mkdir -p .scratch/install-v{{ version }} &amp;&amp;
-cd .scratch/install-v{{ version }} &amp;&amp;
+<pre><code>mkdir -p ~/phobos-v{{ version }} &amp;&amp;
+cd ~/phobos-v{{ version }} &amp;&amp;
 curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/phobos-v{{ version }}-arm-linux-musleabihf &amp;&amp;
 curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/SHA256SUMS &amp;&amp;
 grep '  phobos-v{{ version }}-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -</code></pre>
     </figure>
     <figure class="run" data-when="macos">
       <figcaption>On your computer, macOS</figcaption>
-<pre><code>mkdir -p .scratch/install-v{{ version }} &amp;&amp;
-cd .scratch/install-v{{ version }} &amp;&amp;
+<pre><code>mkdir -p ~/phobos-v{{ version }} &amp;&amp;
+cd ~/phobos-v{{ version }} &amp;&amp;
 curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/phobos-v{{ version }}-arm-linux-musleabihf &amp;&amp;
 curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/SHA256SUMS &amp;&amp;
 grep '  phobos-v{{ version }}-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -</code></pre>
@@ -226,7 +229,7 @@ gh attestation verify SHA256SUMS --repo maci0/phobos</code></pre>
 <pre><code>chroot /data/.mod/.forge-x /etc/init.d/S90phobos stop</code></pre>
       </figure>
     </div>
-    <p data-when="phobos">The command returns before phobos has ended. That takes well under a second, and up to five seconds more for each client that has stopped reading. If you started phobos by hand, send SIGTERM to its process instead.</p>
+    <p data-when="phobos">The command returns before phobos has ended, so wait ten seconds. If you started phobos by hand, press Ctrl+C in its terminal instead. If it runs without a terminal, <code>ps | grep '[p]hobos'</code> shows its number, and <code>kill</code> with that number ends it.</p>
     <p>Then open this address in a browser. It must no longer answer.</p>
     <figure class="run address">
       <figcaption>In a browser</figcaption>
@@ -237,7 +240,7 @@ gh attestation verify SHA256SUMS --repo maci0/phobos</code></pre>
 
   <section class="step" id="forge-x-backup">
     <h4><span>4</span> Back up the database</h4>
-    <p>The database holds your print history, users and settings. Its <code>-wal</code> and <code>-shm</code> files belong to it, so all of them are copied<span data-when="phobos">, and the boot script with them</span>. The project’s README describes this step in words. These commands do what it says.</p>
+    <p>The database holds your print history, users and settings. Its <code>-wal</code> and <code>-shm</code> files belong to it, so all of them are copied<span data-when="phobos">, and the boot script with them</span>.</p>
     <div class="guard">
       <div class="stop">
         <p>Only while no server is running.</p>
@@ -265,7 +268,6 @@ ls -l /data/phobos-backup-v{{ version }}</code></pre>
   <section class="step" id="forge-x-run">
     <h4><span>5</span> Run it once by hand</h4>
     <p>phobos reads the <code>moonraker.conf</code> you have and uses the address and port in it. Leave <code>file_system_observer: none</code> in its <code>[file_manager]</code> section, because the printer’s kernel has no inotify, and leave the authorization settings as they are.</p>
-    <p data-when="moonraker">Do you log in to Moonraker with a name and password, or with its API key? Releases up to v0.13.2 do not take those over. Create the accounts again after the change.</p>
     <p data-when="phobos">From v0.11.0 or older, read the <a href="https://github.com/maci0/phobos/blob/main/docs/releases/v0.12.0.md#upgrade-notes">upgrade notes</a> first. From v0.10.0 or older, power devices report <samp>error</samp> until you <a href="https://github.com/maci0/phobos/blob/main/docs/POWER_BUTTONS.md">turn them on</a> one by one.</p>
     <div class="guard">
       <div class="stop">
@@ -360,7 +362,7 @@ mv /data/.mod/.forge-x/etc/init.d/S90phobos \
 cp -p /data/phobos-backup-v{{ version }}/S90phobos \
   /data/.mod/.forge-x/etc/init.d/</code></pre>
       </figure>
-      <p data-when="phobos">Wait until step 3’s address no longer answers. Then start the older version:</p>
+      <p data-when="phobos">Wait ten seconds and see that the address of step 3 no longer answers. Then start the older version:</p>
       <figure class="run printer-side" data-when="phobos">
         <figcaption>On the printer</figcaption>
 <pre><code>chroot /data/.mod/.forge-x /etc/init.d/S90phobos start</code></pre>
@@ -410,16 +412,16 @@ cp -p /data/phobos-backup-v{{ version }}/S90phobos \
     </fieldset>
     <figure class="run" data-when="linux">
       <figcaption>On your computer, Linux</figcaption>
-<pre><code>mkdir -p .scratch/install-v{{ version }} &amp;&amp;
-cd .scratch/install-v{{ version }} &amp;&amp;
+<pre><code>mkdir -p ~/phobos-v{{ version }} &amp;&amp;
+cd ~/phobos-v{{ version }} &amp;&amp;
 curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/phobos-v{{ version }}-arm-linux-musleabihf &amp;&amp;
 curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/SHA256SUMS &amp;&amp;
 grep '  phobos-v{{ version }}-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -</code></pre>
     </figure>
     <figure class="run" data-when="macos">
       <figcaption>On your computer, macOS</figcaption>
-<pre><code>mkdir -p .scratch/install-v{{ version }} &amp;&amp;
-cd .scratch/install-v{{ version }} &amp;&amp;
+<pre><code>mkdir -p ~/phobos-v{{ version }} &amp;&amp;
+cd ~/phobos-v{{ version }} &amp;&amp;
 curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/phobos-v{{ version }}-arm-linux-musleabihf &amp;&amp;
 curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/SHA256SUMS &amp;&amp;
 grep '  phobos-v{{ version }}-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -</code></pre>
@@ -592,6 +594,7 @@ scripts/build-release.sh --verify-only --output .scratch/ad5x-build ad5x-mipsel<
   <header class="intro">
     <h2 id="other-title">Another Klipper host</h2>
     <p>phobos is one static file. It brings its own libraries, so the processor and the Linux kernel decide which of the eight builds fits. Log in to the machine that runs Klipper and do everything there.</p>
+    <p>phobos opens Moonraker’s database, so your files and print history stay as they are. Accounts and the API key do not carry over: releases up to v0.13.2 do not read them. If you use them, create the accounts again after the change, and give your programs the new key.</p>
     <div class="stop">
       <p>Nobody has tested this on your board.</p>
       <ul>
@@ -637,19 +640,20 @@ cat /proc/cpuinfo</code></pre>
         <p class="why">Nothing chosen yet. The commands below use the file for 64-bit ARM, which fits a Raspberry Pi 3, 4 or 5 with a 64-bit kernel.</p>
       </div>
     </div>
+    <p class="plain">The commands below use the file for 64-bit ARM. Look up yours in the list and put its name in their place.</p>
     <details class="builds">
       <summary>All eight files</summary>
       <table>
-        <thead><tr><th scope="col">File</th><th scope="col">Needs at least</th></tr></thead>
+        <thead><tr><th scope="col">File</th><th scope="col"><code>uname -m</code></th><th scope="col">Needs at least</th></tr></thead>
         <tbody>
-          <tr data-build="aarch64"><th scope="row"><code>phobos-v{{ version }}-aarch64-linux-musl</code></th><td>A 64-bit ARM processor with floating point and Advanced SIMD, and a 64-bit kernel.</td></tr>
-          <tr data-build="x86_64"><th scope="row"><code>phobos-v{{ version }}-x86_64-linux-musl</code></th><td>Any x86-64 processor.</td></tr>
-          <tr data-build="cortex-a7-hardfp"><th scope="row"><code>phobos-v{{ version }}-arm-linux-musleabihf</code></th><td>A Cortex-A7 with NEON and VFPv4. This is the file for the Adventurer 5M.</td></tr>
-          <tr data-build="armv7-hardfp"><th scope="row"><code>phobos-v{{ version }}-armv7-linux-musleabihf</code></th><td>ARMv7-A with a VFPv3-D16 floating-point unit. NEON is not needed.</td></tr>
-          <tr data-build="armv7-soft"><th scope="row"><code>phobos-v{{ version }}-armv7-linux-musleabi-soft</code></th><td>ARMv7-A. No floating-point unit is needed.</td></tr>
-          <tr data-build="armv7-softfp-c"><th scope="row"><code>phobos-v{{ version }}-armv7-linux-musleabi-softfp-c</code></th><td>ARMv7-A with VFPv3-D32. Only the parts in C use the floating-point unit. It is not claimed to be faster.</td></tr>
-          <tr data-build="armv6-hardfp"><th scope="row"><code>phobos-v{{ version }}-armv6-linux-musleabihf</code></th><td>ARMv6 like the ARM1176JZF-S, with VFPv2.</td></tr>
-          <tr data-build="ad5x-mipsel"><th scope="row"><code>phobos-v{{ version }}-mipsel-linux-musleabihf</code></th><td>The FlashForge AD5X and nothing else. It has its <a href="#ad5x">own guide</a>.</td></tr>
+          <tr data-build="aarch64"><th scope="row"><code>phobos-v{{ version }}-aarch64-linux-musl</code></th><td><code>aarch64</code></td><td>A 64-bit ARM processor with floating point and Advanced SIMD, and a 64-bit kernel.</td></tr>
+          <tr data-build="x86_64"><th scope="row"><code>phobos-v{{ version }}-x86_64-linux-musl</code></th><td><code>x86_64</code></td><td>Any x86-64 processor.</td></tr>
+          <tr data-build="cortex-a7-hardfp"><th scope="row"><code>phobos-v{{ version }}-arm-linux-musleabihf</code></th><td><code>armv7l</code></td><td>A Cortex-A7 with NEON and VFPv4. This is the file for the Adventurer 5M.</td></tr>
+          <tr data-build="armv7-hardfp"><th scope="row"><code>phobos-v{{ version }}-armv7-linux-musleabihf</code></th><td><code>armv7l</code></td><td>ARMv7-A with a VFPv3-D16 floating-point unit. NEON is not needed.</td></tr>
+          <tr data-build="armv7-soft"><th scope="row"><code>phobos-v{{ version }}-armv7-linux-musleabi-soft</code></th><td><code>armv7l</code></td><td>ARMv7-A. No floating-point unit is needed.</td></tr>
+          <tr data-build="armv7-softfp-c"><th scope="row"><code>phobos-v{{ version }}-armv7-linux-musleabi-softfp-c</code></th><td><code>armv7l</code></td><td>ARMv7-A with VFPv3-D32. Only the parts in C use the floating-point unit. It is not claimed to be faster.</td></tr>
+          <tr data-build="armv6-hardfp"><th scope="row"><code>phobos-v{{ version }}-armv6-linux-musleabihf</code></th><td><code>armv6l</code></td><td>ARMv6 like the ARM1176JZF-S, with VFPv2.</td></tr>
+          <tr data-build="ad5x-mipsel"><th scope="row"><code>phobos-v{{ version }}-mipsel-linux-musleabihf</code></th><td><code>mips</code></td><td>The FlashForge AD5X and nothing else. It has its <a href="#ad5x">own guide</a>.</td></tr>
         </tbody>
       </table>
     </details>
@@ -660,8 +664,8 @@ cat /proc/cpuinfo</code></pre>
     <h4><span>2</span> Download and check</h4>
     <figure class="run printer-side">
       <figcaption>On the Klipper host</figcaption>
-<pre><code>mkdir -p .scratch/install-v{{ version }} &amp;&amp;
-cd .scratch/install-v{{ version }} &amp;&amp;
+<pre><code>mkdir -p ~/phobos-v{{ version }} &amp;&amp;
+cd ~/phobos-v{{ version }} &amp;&amp;
 curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/<span class="file">phobos-v{{ version }}-aarch64-linux-musl</span> &amp;&amp;
 curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/SHA256SUMS &amp;&amp;
 grep '  <span class="file">phobos-v{{ version }}-aarch64-linux-musl</span>$' SHA256SUMS | sha256sum --check -</code></pre>
@@ -672,7 +676,7 @@ grep '  <span class="file">phobos-v{{ version }}-aarch64-linux-musl</span>$' SHA
 
   <section class="step" id="other-start">
     <h4><span>3</span> See whether it starts</h4>
-    <p>Stay in the folder of step 2, <code>~/.scratch/install-v{{ version }}</code>. This prints the version and ends. It opens no database and no port.</p>
+    <p>Stay in the folder of step 2, <code>~/phobos-v{{ version }}</code>. This prints the version and ends. It opens no database and no port.</p>
     <figure class="run printer-side">
       <figcaption>On the Klipper host</figcaption>
 <pre><code>chmod 755 <span class="file">phobos-v{{ version }}-aarch64-linux-musl</span>
@@ -721,7 +725,6 @@ ls -l ~/phobos-backup-v{{ version }}</code></pre>
   <section class="step" id="other-run">
     <h4><span>6</span> Run it by hand</h4>
     <p>phobos reads the <code>moonraker.conf</code> in the data folder. The address, the port and Klipper’s socket come from there.</p>
-    <p>Do you log in to Moonraker with a name and password, or with its API key? Releases up to v0.13.2 do not take those over. Create the accounts again after the change.</p>
     <div class="guard">
       <div class="stop">
         <p>One database, one server.</p>

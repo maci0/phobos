@@ -1,4 +1,4 @@
-"""Assemble verified per-profile artifacts and render versioned release notes."""
+"""Collect the checked binaries of all profiles and the notes of a release."""
 
 from __future__ import annotations
 
@@ -17,11 +17,11 @@ from pathlib import Path
 
 
 def _epoch() -> int:
-    """SOURCE_DATE_EPOCH if set (validated), else 0.
+    """Return SOURCE_DATE_EPOCH, or 0 if it is not set.
 
-    Unset means a fixed epoch (not HEAD time) so two prepare runs
-    from different checkouts/times produce byte-identical bundles
-    and identical file mtimes; CI sets it via build-release.sh.
+    The fixed 0, and not the time of HEAD, makes the files and their times
+    identical when this runs in another checkout or at another time. In CI,
+    build-release.sh sets the variable.
     """
     raw = os.environ.get("SOURCE_DATE_EPOCH")
     if raw is None or raw == "":
@@ -34,8 +34,8 @@ def _epoch() -> int:
 
 
 def _zip_datetime(epoch: int) -> tuple[int, int, int, int, int, int]:
-    # ZIP stores local time with 2-second granularity, range 1980-2107;
-    # clamp the epoch into range so an out-of-range value cannot fail.
+    # ZIP stores local time in steps of 2 seconds, from 1980 to 2107. Move a
+    # value outside this range into it, so that it cannot raise an error.
     clamped = min(max(epoch, 0), 4102444799)  # 2099-12-31T23:59:59Z
     dt = datetime.fromtimestamp(clamped, tz=UTC)
     if dt.year < 1980:
@@ -98,7 +98,7 @@ def release_notes(root: Path, version: str, repository: str) -> str:
 def package_zip(
     root: Path, binary: Path, output: Path, version: str, repository: str
 ) -> Path:
-    """Wrap an already verified source-build artifact for Moonraker's ZIP updater."""
+    """Pack a checked binary as the ZIP file that Moonraker's updater installs."""
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("invalid package version")
     require_repository(repository)
@@ -135,11 +135,11 @@ def package_zip(
 
 
 def sqlite_notice(root: Path) -> bytes:
-    """LICENSE + third-party notices for the release ZIP.
+    """Return the LICENSE and the third-party notices for the release ZIP.
 
-    The ZIP must carry the GPL text and the SQLite public-domain
-    blessing so consumers can trace the vendored grant without a
-    checkout (the stripped binary alone carries neither).
+    The stripped binary contains neither the GPL text nor the public-domain
+    dedication of SQLite. Both must be in the ZIP, so that its users can read
+    them without a checkout.
     """
     sqlite_ver, sqlite_hash = sqlite_version_and_hash(root)
     notice = (
@@ -186,10 +186,9 @@ def sqlite_version_and_hash(root: Path) -> tuple[str, str]:
             expected[parts[1]] = parts[0]
     if "sqlite3.c" not in expected:
         raise ValueError("sqlite3.c checksum not found in SHA256SUMS")
-    # The SBOM/notice hash below must describe the bytes actually
-    # compiled, not merely the recorded pin: verify both vendored
-    # files against SHA256SUMS before trusting either. scripts/
-    # build-release.sh performs the same check before compiling.
+    # The hash in the SBOM and in the notice must be the one of the bytes that
+    # are compiled, not only the one in SHA256SUMS. So check both vendored files
+    # here. scripts/build-release.sh does the same before it compiles them.
     for name, want in expected.items():
         if name not in ("sqlite3.c", "sqlite3.h"):
             raise ValueError(f"unexpected entry in SHA256SUMS: {name}")
@@ -219,14 +218,13 @@ def sbom_document(
     asset_hashes: dict[str, str],
     repository: str = "maci0/phobos",
 ) -> dict:
-    """Deterministic CycloneDX 1.5 SBOM for the shipped binary.
+    """Return the CycloneDX 1.5 SBOM of the release. Equal input, equal output.
 
-    Components: the phobos binary itself, its only vendored
-    third-party code (SQLite amalgamation; public-domain dedication in
-    sqlite3.h), and the pinned Zig toolchain whose stdlib/musl libc is
-    linked into every static binary (see scripts/setup-ci-zig.sh).
-    One file entry per release asset lets scanners match SBOM entries
-    to release files by hash.
+    The components are phobos itself, SQLite, which is its only vendored code
+    from others (the public-domain dedication is in sqlite3.h), and the pinned
+    Zig toolchain, because its standard library and musl are linked into every
+    static binary (see scripts/setup-ci-zig.sh). Each release file has an entry
+    with its hash, so that a scanner can match the entries with the files.
     """
     require_repository(repository)
     sqlite_ver, sqlite_hash = sqlite_version_and_hash(root)
@@ -297,7 +295,7 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         raise ValueError("output must be inside project .scratch")
     version = package_version(root)
     notes = release_notes(root, version, repository)
-    # The existing build helper owns the profile list; no shell command is constructed.
+    # The build script has the list of profiles. This runs without a shell.
     profiles = subprocess.check_output(
         [str(root / "scripts/build-release.sh"), "--list"], text=True
     ).splitlines()
@@ -348,9 +346,9 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         checksums.append(f"{zipped_hash}  {zipped.name}\n")
         asset_hashes[zipped.name] = zipped_hash
         metadata.append(entry)
-    # Bare binaries ship without the ZIP's LICENSE+SQLite notice; carry the
-    # same notice as a top-level asset so the grant stays traceable
-    # alongside them (and inside SHA256SUMS/SBOM like every other asset).
+    # The binaries that are published without a ZIP have no license text with
+    # them. So the same notice is also a release file of its own, and is in
+    # SHA256SUMS and the SBOM like the others.
     notice = output / f"phobos-v{version}-LICENSE.txt"
     notice.write_bytes(sqlite_notice(root))
     notice.chmod(0o644)
@@ -358,8 +356,8 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
     notice_hash = sha256_file(notice)
     checksums.append(f"{notice_hash}  {notice.name}\n")
     asset_hashes[notice.name] = notice_hash
-    # newline="": text mode would translate LF to CRLF on Windows,
-    # changing the release bytes (and SHA256SUMS hashes) per host.
+    # Without newline="", Windows would write CRLF, and the files and their
+    # hashes in SHA256SUMS would depend on the host.
     (output / "SHA256SUMS").write_text("".join(checksums), encoding="utf-8", newline="")
     with (output / "profiles.tsv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(
@@ -392,9 +390,20 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--repository", default="maci0/phobos")
+    parser.add_argument(
+        "--input",
+        type=Path,
+        required=True,
+        help="directory with one release-<profile> directory for each profile",
+    )
+    parser.add_argument(
+        "--output", type=Path, required=True, help="empty directory below .scratch"
+    )
+    parser.add_argument(
+        "--repository",
+        default="maci0/phobos",
+        help="GitHub repository of the links (default: %(default)s)",
+    )
     args = parser.parse_args()
     assemble(
         project_root(Path(__file__).resolve()), args.input, args.output, args.repository

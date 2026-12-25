@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Measure an isolated idle ReleaseFast server and a bare Python interpreter.
+# Measure the memory of an idle ReleaseFast server that runs on its own, and
+# of a bare Python interpreter for comparison.
 set -euo pipefail
 usage() {
     cat <<'USAGE'
 Usage: scripts/measure-memory.sh [port]
-Build phobos in ReleaseFast, run it idle on 127.0.0.1:<port> (default
-7188; any port except the production 7125), and print resident memory
-plus a bare-Python comparison. $ZIG selects the compiler (0.17.1).
+Build phobos in ReleaseFast and run it idle on 127.0.0.1:<port>. Then
+print its resident memory, and that of a bare Python interpreter for
+comparison. The default port is 7188. Any port except the production
+port 7125 is allowed. $ZIG selects the compiler, which must be 0.17.1.
 USAGE
 }
 case "${1:-}" in
@@ -33,9 +35,9 @@ printf 'commit: %s\n' "$(git rev-parse HEAD)"
 printf 'build mode: ReleaseFast\n'
 bytes=$(wc -c < "$BINARY" | tr -d ' ')
 printf 'binary bytes: %s\n' "$bytes"
-# /proc is Linux-only; on a macOS/BSD dev host report RSS via ps instead
-# of failing on a missing file. Output format stays VmRSS-like so captured
-# logs remain comparable (smoke.sh greps the Python line).
+# Only Linux has /proc. On macOS and BSD, take the numbers from ps and print
+# them in the same format, so that logs from both can be compared. smoke.sh
+# searches the output for the Python line.
 if [[ -r "/proc/$SERVER_PID/status" ]]; then
     awk '/^(VmRSS|VmHWM|VmData|Threads):/' "/proc/$SERVER_PID/status"
 else

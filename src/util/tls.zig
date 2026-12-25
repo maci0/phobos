@@ -85,7 +85,7 @@ pub fn connect(gpa: std.mem.Allocator, io: Io, stream: net.Stream, to: Options, 
         options.ca = .{ .bundle = .{ .gpa = gpa, .io = io, .lock = &lock, .bundle = &bundle } };
     }
     t.client = try tls.Client.init(&t.net_reader.interface, &t.net_writer.interface, options);
-    // `deadline` dies on return; the client's interface pointers stay valid.
+    // `deadline` ends with this function; the client's interface pointers stay valid.
     t.net_reader.io = io;
     t.net_writer.io = io;
     return t;
@@ -124,8 +124,8 @@ pub fn flush(state: *State) !void {
 }
 
 // TLS endpoint parsing. The handshake runs std.crypto.tls over bytes an
-// untrusted peer sends; these harnesses keep that path reachable without a
-// usable certificate.
+// untrusted peer sends; these tests reach that code without a usable
+// certificate.
 
 test "fuzz connect fails closed on arbitrary peer handshake bytes" {
     try std.testing.fuzz({}, struct {

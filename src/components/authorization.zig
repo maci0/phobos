@@ -24,6 +24,7 @@
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const jv = @import("../json/value.zig");
 const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
@@ -438,7 +439,9 @@ pub const User = struct {
     /// Build a User from a DB row. `owned_key` is the hashmap-owned username
     /// string (borrowed as `username`); value fields are duped with `alloc`.
     fn fromDbValue(alloc: std.mem.Allocator, owned_key: []const u8, obj: std.json.ObjectMap) !User {
-        const password = obj.get("password") orelse return error.BackendError;
+        // Moonraker once kept the API key in a field of its own.
+        const key_field = if (std.mem.eql(u8, owned_key, api_user) and !obj.contains("password")) "api_key" else "password";
+        const password = obj.get(key_field) orelse return error.BackendError;
         if (password != .string) return error.BackendError;
         inline for (.{ "username", "password", "salt", "source", "jwt_secret", "jwk_id" }) |field| {
             if (obj.get(field)) |value| {
@@ -472,7 +475,7 @@ pub const User = struct {
         }.f;
         const tmpl = User{
             .username = owned_key,
-            .password = sfield(obj, "password"),
+            .password = password.string,
             .salt = sfield(obj, "salt"),
             .source = blk: {
                 const s = sfield(obj, "source");
@@ -489,10 +492,9 @@ pub const User = struct {
 // --- Trusted clients config ---
 
 pub const TrustedConfig = struct {
-    /// Exact IPs (v4/v6) that are trusted. Defaults to loopback v4,
-    /// matching Moonraker's `trusted_clients` default and the value
-    /// `methods.config_defaults` reports in `server.config`; a configured
-    /// `[authorization] trusted_clients` replaces this table wholesale.
+    /// Exact IPs (v4/v6) that are trusted. Loopback v4 applies only without
+    /// an `[authorization]` section, where Moonraker checks nobody. The
+    /// section replaces the table: without `trusted_clients` nobody is trusted.
     ips: []const IpAddress = &.{.{ .ip4 = .loopback(1) }},
     /// CIDR ranges: (network address, prefix bits).
     ranges: []const Cidr = &.{},
@@ -654,21 +656,28 @@ fn reverseName(io: std.Io, ip: IpAddress, buf: []u8) ![]const u8 {
     const resolved = try parseIp(tokens.next() orelse return error.UnknownHost);
     if (!addrEql(ip, resolved)) return error.UnknownHost;
     const name = tokens.next() orelse return error.UnknownHost;
-    // FCrDNS check: confirm the PTR hostname resolves back to `ip` so an
-    // attacker who controls only reverse DNS cannot spoof a trusted hostname.
-    const fwd = try @import("../util/process.zig").run(a, io, .{ .argv = &.{ "getent", "hosts", name }, .stdout_limit = .limited(4096), .stderr_limit = .limited(512), .timeout = deadline });
-    defer a.free(fwd.stdout);
-    defer a.free(fwd.stderr);
-    if (fwd.term != .exited or fwd.term.exited != 0) return error.UnknownHost;
-    var lines = std.mem.splitScalar(u8, fwd.stdout, '\n');
-    const verified = while (lines.next()) |line| {
-        var ftoks = std.mem.tokenizeAny(u8, line, " \t\r");
-        const fip_str = ftoks.next() orelse continue;
-        const fip = parseIp(fip_str) catch continue;
-        if (addrEql(ip, fip)) break true;
-    } else false;
-    if (!verified) return error.UnknownHost;
-    return std.mem.print(buf, "{s}", .{name});
+    // Whoever controls the reverse zone of an address can give it any name, so
+    // the name must resolve back to the address. `hosts` may list IPv6 only.
+    if (name[0] == '-') return error.UnknownHost;
+    for ([_][]const u8{ "hosts", "ahosts" }) |database| {
+        const forward = try @import("../util/process.zig").run(a, io, .{ .argv = &.{ "getent", database, name }, .stdout_limit = .limited(4096), .stderr_limit = .limited(512), .timeout = deadline });
+        defer a.free(forward.stdout);
+        defer a.free(forward.stderr);
+        if (forward.term != .exited or forward.term.exited != 0) continue;
+        if (listsAddress(forward.stdout, ip)) return std.mem.print(buf, "{s}", .{name});
+    }
+    return error.UnknownHost;
+}
+
+/// Whether a line of `getent hosts` or `getent ahosts` output starts with `ip`.
+fn listsAddress(output: []const u8, ip: IpAddress) bool {
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t\r");
+        const listed = parseIp(fields.next() orelse continue) catch continue;
+        if (addrEql(ip, listed)) return true;
+    }
+    return false;
 }
 
 // --- Oneshot tokens ---
@@ -729,6 +738,11 @@ pub const AuthCtx = struct {
     login_failures: std.StringHashMapUnmanaged(std.ArrayList(i64)) = .{},
     /// Total failed-login entries retained across usernames/IPs (bounded).
     login_failure_count: usize = 0,
+    /// `[authorization] max_login_attempts`: an address with this many failed
+    /// logins in a row cannot log in until a restart. Null: no such limit.
+    max_login_attempts: ?u32 = null,
+    /// Failed logins in a row by address, counted only with that limit.
+    failed_in_a_row: std.AutoArrayHashMapUnmanaged(AddressKey, u32) = .empty,
     /// Called with a user name after the change is stored, with no lock of this
     /// component held: under Core for a logout or deletion, off Core for a creation.
     on_user_change: ?*const fn (*anyopaque, UserChange, []const u8) void = null,
@@ -772,6 +786,7 @@ pub const AuthCtx = struct {
             list.deinit(self.gpa);
         }
         self.login_failures.deinit(self.gpa);
+        self.failed_in_a_row.deinit(self.gpa);
         if (self.domains) |d| d.destroy(self.gpa);
         if (self.trusted_owned) {
             self.gpa.free(self.trusted.ips);
@@ -986,6 +1001,17 @@ pub const AuthCtx = struct {
         }
     }
 
+    /// Forget the unused oneshot tokens of a user whose login ended. Caller
+    /// holds `mutex`.
+    fn dropOneshots(self: *AuthCtx, username: []const u8) void {
+        var i = self.oneshot.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (!std.mem.eql(u8, self.oneshot.items[i].username, username)) continue;
+            self.gpa.free(self.oneshot.swapRemove(i).username);
+        }
+    }
+
     /// Create and store a oneshot token bound to `ip` and `username`. Caller
     /// holds `mutex`.
     fn createOneshot(self: *AuthCtx, ip: IpAddress, username: []const u8, now: i64) ![32]u8 {
@@ -1045,6 +1071,43 @@ pub const login_failure_window_s: i64 = 300;
 /// Hard bound on retained failed-login entries (usernames * window), so the
 /// map cannot grow without bound under credential stuffing.
 pub const max_login_failure_entries: usize = 4096;
+
+/// Length and bytes of an address, the same for both spellings of an IPv4 one.
+const AddressKey = [17]u8;
+
+fn addressKey(remote_ip: ?[]const u8) ?AddressKey {
+    const bytes = addrBytes(parseIp(remote_ip orelse return null) catch return null);
+    var key: AddressKey = @splat(0);
+    key[0] = bytes.len;
+    @memcpy(key[1..][0..bytes.len], bytes.bytes());
+    return key;
+}
+
+/// Whether `max_login_attempts` locks the address out. Caller holds `mutex`.
+fn lockedOut(c: *AuthCtx, remote_ip: ?[]const u8) bool {
+    const max = c.max_login_attempts orelse return false;
+    return (c.failed_in_a_row.get(addressKey(remote_ip) orelse return false) orelse 0) >= max;
+}
+
+/// Count a login for `max_login_attempts`; a success starts over. At capacity
+/// the address with the fewest failures is forgotten, so that a flood from many
+/// addresses releases a locked one last. Caller holds `mutex`.
+fn countAttempt(c: *AuthCtx, remote_ip: ?[]const u8, success: bool) void {
+    if (c.max_login_attempts == null) return;
+    const key = addressKey(remote_ip) orelse return;
+    if (success) {
+        _ = c.failed_in_a_row.swapRemove(key);
+        return;
+    }
+    if (c.failed_in_a_row.getPtr(key)) |count| {
+        count.* +|= 1;
+        return;
+    }
+    if (c.failed_in_a_row.count() >= max_login_failure_entries)
+        c.failed_in_a_row.swapRemoveAt(std.mem.findMin(u32, c.failed_in_a_row.values()));
+    c.failed_in_a_row.put(c.gpa, key, 1) catch |err|
+        std.log.warn("failed login not counted: {}", .{err});
+}
 
 /// Failure key for `tag`+`src` ("u:<user>" / "i:<ip>", so a username cannot
 /// collide with an IP). Null when the bounded buffer cannot hold it (such a
@@ -1216,7 +1279,8 @@ fn loginOrCreate(
     new_user: bool,
 ) anyerror!std.json.Value {
     const username = webreq.required([]const u8, params, "username") catch return error.InvalidParams;
-    try if (new_user) validateUsername(username) else validateStoredUsername(username);
+    (if (new_user) validateUsername(username) else validateStoredUsername(username)) catch |err|
+        return error_text.fail(err, "Invalid username", .{});
     const password = webreq.required([]const u8, params, "password") catch return error.InvalidParams;
     const source_in = (try webreq.optional([]const u8, params, "source")) orelse c.default_source;
     // Moonraker compares source.lower() (full Unicode, no truncation):
@@ -1224,8 +1288,12 @@ fn loginOrCreate(
     // and could truncate an overlong token into "moonraker".
     const source = unicode_case.lower(alloc, source_in) catch return error.OutOfMemory;
     defer alloc.free(source);
-    if (!std.mem.eql(u8, source, "moonraker")) return error.InvalidSource;
-    if (isReservedUser(username)) return error.ReservedUser;
+    if (!std.mem.eql(u8, source, "moonraker")) {
+        if (!std.mem.eql(u8, source, "ldap")) return error_text.fail(error.InvalidSource, "Invalid 'source': {s}", .{source});
+        if (new_user) return error_text.fail(error.InvalidSource, "Invalid Request to create new LDAP User", .{});
+        return error_text.failWith(error.InvalidSource, .unauthorized, "LDAP authentication not available", .{});
+    }
+    if (isReservedUser(username)) return error_text.fail(error.ReservedUser, "Invalid Request for user {s}", .{username});
     // Transport injects the peer address as `_remote_ip` (remote_ip field).
     const remote_ip: ?[]const u8 = blk: {
         if (params != .object) break :blk null;
@@ -1263,7 +1331,7 @@ fn loginOrCreate(
                     recordLoginFailure(c, username, remote_ip, now);
                 }
             }
-            return error.UserExists;
+            return error_text.fail(error.UserExists, "User {s} already exists", .{username});
         }
         if (c.user_create_replays.contains(idem) and c.user_create_replays.find(idem, username) == null) return error.UserExists;
         if (c.users.count() >= max_users) return error.ServiceUnavailable;
@@ -1284,13 +1352,16 @@ fn loginOrCreate(
         return created;
     } else {
         const now = nowSecondsInt(c.io);
+        if (lockedOut(c, remote_ip)) return error_text.fail(error.Unauthorized, "Unauthorized, Maximum Login Attempts Reached", .{});
         if (loginThrottled(c, username, remote_ip, now)) return error.TooManyAttempts;
         if (c.users.getPtr(username)) |user| if (!std.mem.eql(u8, user.source, source)) return error.Unauthorized;
         const user = checkPassword(c, username, password) orelse {
             recordLoginFailure(c, username, remote_ip, now);
+            countAttempt(c, remote_ip, false);
             return error.InvalidPassword;
         };
         clearLoginFailures(c, username, remote_ip);
+        countAttempt(c, remote_ip, true);
         return issueTokens(c, alloc, user.*, false);
     }
 }
@@ -1376,8 +1447,8 @@ pub fn handleLogout(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allo
     c.mutex.lockUncancelable(c.io);
     errdefer c.mutex.unlock(c.io);
     // Only the authenticated user can log out (Moonraker has no username param).
-    const username = currentUser(params) orelse return error.NotFound;
-    if (isReservedUser(username)) return error.Forbidden;
+    const username = currentUser(params) orelse return error_text.failWith(error.NotFound, .bad_request, "No user logged in", .{});
+    if (isReservedUser(username)) return error_text.failWith(error.Forbidden, .bad_request, "Invalid log out request for user {s}", .{username});
     const u = c.users.getPtr(username) orelse return error.NotFound;
     // Clear the keypair → invalidates outstanding JWTs.
     var tmpl = u.*;
@@ -1387,6 +1458,7 @@ pub fn handleLogout(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allo
     try obj.put(alloc, "username", .{ .string = try alloc.dupe(u8, username) });
     try obj.put(alloc, "action", .{ .string = "user_logged_out" });
     try c.putUser(tmpl);
+    c.dropOneshots(username);
     c.mutex.unlock(c.io);
     if (c.on_user_change) |notify| notify(c.on_user_change_ctx.?, .logged_out, obj.get("username").?.string);
     return .{ .object = obj };
@@ -1398,18 +1470,20 @@ pub fn handleRefreshJwt(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
     const refresh_token = webreq.required([]const u8, params, "refresh_token") catch return error.InvalidParams;
+    const invalid = error_text.fail(error.Unauthorized, "Invalid Refresh Token", .{});
 
     // Resolve kid → public key, verify the refresh token.
-    const kid = jwtKid(alloc, refresh_token) orelse return error.Unauthorized;
-    const pk = c.publicKeyForKid(kid) orelse return error.Unauthorized;
+    const kid = jwtKid(alloc, refresh_token) orelse return invalid;
+    const pk = c.publicKeyForKid(kid) orelse return invalid;
     const claims = decodeJwt(alloc, refresh_token, pk, .refresh, c.issuer, nowSecondsInt(c.io), true) catch
-        return error.Unauthorized;
+        return invalid;
 
-    const u = c.users.getPtr(claims.username) orelse return error.Unauthorized;
-    if (u.jwt_secret.len != 64 or u.jwk_id.len == 0 or !std.mem.eql(u8, u.jwk_id, kid)) return error.Unauthorized;
+    const u = c.users.getPtr(claims.username) orelse return invalid;
+    if (u.jwt_secret.len != 64 or u.jwk_id.len == 0) return error_text.fail(error.Unauthorized, "User not logged in", .{});
+    if (!std.mem.eql(u8, u.jwk_id, kid)) return invalid;
 
     var seed: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&seed, u.jwt_secret) catch return error.Unauthorized;
+    _ = std.fmt.hexToBytes(&seed, u.jwt_secret) catch return invalid;
     const now = nowSecondsInt(c.io);
     const token = try generateJwt(alloc, c.issuer, claims.username, u.jwk_id, seed, .access, now, jwt_exp_seconds);
 
@@ -1507,8 +1581,8 @@ pub fn handleUserDelete(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     // A regular user must not delete anyone, not even themselves: Moonraker
     // has no self-delete route.
     try requirePrivileged(params);
-    if (isReservedUser(username)) return error.Forbidden;
-    const entry = c.users.getEntry(username) orelse return error.NotFound;
+    if (isReservedUser(username)) return error_text.failWith(error.Forbidden, .bad_request, "Invalid Request for reserved user {s}", .{username});
+    const entry = c.users.getEntry(username) orelse return error_text.failWith(error.NotFound, .bad_request, "No registered user: {s}", .{username});
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "username", .{ .string = try alloc.dupe(u8, username) });
     try obj.put(alloc, "action", .{ .string = "user_deleted" });
@@ -1517,6 +1591,7 @@ pub fn handleUserDelete(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     entry.value_ptr.freeValues(c.gpa);
     _ = c.users.remove(username);
     c.gpa.free(key);
+    c.dropOneshots(username);
     c.mutex.unlock(c.io);
     if (c.on_user_change) |notify| notify(c.on_user_change_ctx.?, .deleted, obj.get("username").?.string);
     return .{ .object = obj };
@@ -1562,10 +1637,10 @@ pub fn handlePasswordReset(ctx: *anyopaque, params: std.json.Value, alloc: std.m
     defer c.mutex.unlock(c.io);
     const password = webreq.required([]const u8, params, "password") catch return error.InvalidParams;
     const new_password = webreq.required([]const u8, params, "new_password") catch return error.InvalidParams;
-    const username = currentUser(params) orelse return error.NotFound;
-    if (isReservedUser(username)) return error.Forbidden;
+    const username = currentUser(params) orelse return error_text.failWith(error.NotFound, .bad_request, "No Current User", .{});
+    if (isReservedUser(username)) return error_text.failWith(error.Forbidden, .bad_request, "Invalid Reset Request for user {s}", .{username});
     if (!c.users.contains(username)) return error.NotFound;
-    const checked = checkPassword(c, username, password) orelse return error.Forbidden;
+    const checked = checkPassword(c, username, password) orelse return error_text.failWith(error.Forbidden, .bad_request, "Invalid Password", .{});
 
     var salt: [32]u8 = undefined;
     const new_hash = hashUnlocked(c, new_password, std.fmt.hexToBytes(&salt, checked.salt) catch return error.Forbidden);
@@ -1623,21 +1698,17 @@ pub fn handlePostApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 }
 
 /// GET /access/oneshot_token → mint a single-use token bound to the caller IP.
-/// The token authenticates its bearer as the minter's principal, so, like
-/// the API key, only the reserved principals may mint one. A regular user
-/// must not be able to mint a token bound to their own name and present it
-/// where the reserved identity is required. Unlike the sibling admin
-/// handlers, an absent identity is also rejected: a network caller always
-/// carries one (the transports inject it after authentication), so only an
-/// internal caller without user context reaches that branch, and it must
-/// not silently gain the API-user identity.
+/// The token authenticates its bearer as the user who asked for it, never as
+/// a reserved identity. Fluidd asks for one before each upload and download
+/// of a user who logged in from an untrusted address. A caller without an
+/// identity is refused: only an internal caller has none, and it must not
+/// gain the API user's.
 pub fn handleOneshot(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c = ctxOf(ctx);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
     const ip = currentIp(params) orelse parseIp("127.0.0.1") catch unreachable;
     const username = currentUser(params) orelse return error.Forbidden;
-    if (!isPrivilegedUser(username)) return error.Forbidden;
     const tok = try c.createOneshot(ip, username, nowSecondsInt(c.io));
     return .{ .string = try alloc.dupe(u8, &tok) };
 }
@@ -1970,6 +2041,20 @@ test "auth startup propagates store failures without replacing persisted credent
     var existing = try mkCtx(testing.allocator, &mem);
     defer existing.deinit();
     try testing.expect(validateApiKey(&existing, mem.getStored(user_namespace, api_user).?.object.get("password").?.string));
+}
+
+test "the API key and users of an older Moonraker database are kept" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    try mem.dataStore().insertItem(a, user_namespace, api_user, try mkParams(a, "{\"username\":\"_API_KEY_USER_\",\"api_key\":\"0123456789abcdef0123456789abcdef\",\"created_on\":1700000000.5}"));
+    try mem.dataStore().insertItem(a, user_namespace, "ann", try mkParams(a, "{\"username\":\"ann\",\"password\":\"hash\",\"salt\":\"salt\",\"created_on\":1700000001.5}"));
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+    try testing.expect(validateApiKey(&ctx, "0123456789abcdef0123456789abcdef"));
+    try testing.expectEqualStrings("hash", ctx.users.get("ann").?.password);
 }
 
 test "auth startup refuses corrupt namespaces and user records" {
@@ -2513,6 +2598,25 @@ test "authenticateRequest: expired JWT rejected even when auth not required" {
     try testing.expect(validateJwt(&ctx, a, expired) == null);
 }
 
+test "listsAddress finds the address among the others of a name" {
+    const output = "fd00::5         printer.lan\n192.168.1.5     STREAM printer.lan\n192.168.1.5     DGRAM\n";
+    try testing.expect(listsAddress(output, try parseIp("192.168.1.5")));
+    try testing.expect(listsAddress(output, try parseIp("fd00::5")));
+    try testing.expect(!listsAddress(output, try parseIp("192.168.1.50")));
+    try testing.expect(!listsAddress("printer.lan 192.168.1.5\n", try parseIp("192.168.1.5")));
+    try testing.expect(!listsAddress("", try parseIp("192.168.1.5")));
+}
+
+test "fuzz listsAddress: arbitrary output never crashes" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var buf: [128]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            _ = listsAddress(&buf, try parseIp("127.0.0.1"));
+        }
+    }.run, .{});
+}
+
 test "JWT kid mismatch with username claim is rejected" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2587,6 +2691,43 @@ test "login: unknown user indistinguishable from wrong password; throttle engage
         try mkParams(a, "{\"username\":\"nosuch2\",\"password\":\"bad\"}"),
         a,
     ));
+}
+
+test "max_login_attempts locks an address out until a restart" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+    ctx.max_login_attempts = 2;
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"ann\",\"password\":\"good\"}"), a);
+    const login = struct {
+        fn run(c: *AuthCtx, al: std.mem.Allocator, password: []const u8, ip: []const u8) !void {
+            _ = try handleLogin(@ptrCast(c), try mkParams(al, try al.print("{{\"username\":\"ann\",\"password\":\"{s}\",\"_remote_ip\":\"{s}\"}}", .{ password, ip })), al);
+        }
+    }.run;
+    // A login starts the count over.
+    try testing.expectError(error.InvalidPassword, login(&ctx, a, "bad", "192.0.2.1"));
+    try login(&ctx, a, "good", "192.0.2.1");
+    for (0..2) |_| try testing.expectError(error.InvalidPassword, login(&ctx, a, "bad", "192.0.2.1"));
+    for ([_][]const u8{ "192.0.2.1", "::ffff:192.0.2.1" }) |ip| {
+        error_text.clear();
+        try testing.expectError(error.Unauthorized, login(&ctx, a, "good", ip));
+        try testing.expectEqualStrings("Unauthorized, Maximum Login Attempts Reached", error_text.take(error.Unauthorized).?.text);
+    }
+    // Time does not release it, and other addresses are not concerned.
+    for ([_]u8{ 'u', 'i' }) |tag| {
+        var buf: [32]u8 = undefined;
+        dropFailureBucket(&ctx, failureKey(tag, if (tag == 'u') "ann" else "192.0.2.1", &buf).?);
+    }
+    try testing.expectError(error.Unauthorized, login(&ctx, a, "good", "192.0.2.1"));
+    try login(&ctx, a, "good", "192.0.2.2");
+    // A full table keeps the locked address.
+    for (0..max_login_failure_entries) |i| countAttempt(&ctx, try a.print("10.0.{d}.{d}", .{ i / 256, i % 256 }), false);
+    try testing.expectEqual(max_login_failure_entries, ctx.failed_in_a_row.count());
+    try testing.expect(lockedOut(&ctx, "192.0.2.1"));
 }
 
 test "validateIdentifyCredential: failed WS guesses count toward login throttle" {
@@ -3109,13 +3250,12 @@ test "a login failure that cannot be stored leaves no empty bucket" {
     }
 }
 
-test "default trusted_clients is loopback only and a configured list replaces it" {
+test "trust without an [authorization] section is loopback only and a configured list replaces it" {
     var mem = MemStore.init(testing.allocator);
     defer mem.deinit();
     var ctx = try mkCtx(testing.allocator, &mem);
     defer ctx.deinit();
-    // No config applied (the server.config reported default): loopback
-    // passes, a remote address does not.
+    // No config applied: loopback passes, a remote address does not.
     const loop = authenticateRequest(&ctx, testing.allocator, .HTTP, .{ .remote_ip = "127.0.0.1" }, true);
     try testing.expect(loop == .user);
     try testing.expectEqualStrings(trusted_user, loop.user);
@@ -3429,7 +3569,7 @@ test "horizontal escalation: regular user cannot administer other accounts or th
     try testing.expect(ctx.users.getPtr("mallory") == null);
 }
 
-test "oneshot token: only reserved principals may mint; absent identity denied" {
+test "oneshot token: carries the identity of its user until their login ends; absent identity denied" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3439,14 +3579,27 @@ test "oneshot token: only reserved principals may mint; absent identity denied" 
     defer ctx.deinit();
     _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"bob\",\"password\":\"secret\"}"), a);
 
-    // A regular user minting a token bound to their own name is denied:
-    // presented later, it would authenticate as that user.
-    try testing.expectError(error.Forbidden, handleOneshot(
-        @ptrCast(&ctx),
-        try mkParams(a, "{\"_current_user\":\"bob\",\"_remote_ip\":\"127.0.0.1\"}"),
-        a,
-    ));
+    const as_bob = "{\"_current_user\":\"bob\",\"_remote_ip\":\"127.0.0.1\"}";
+    const token = try handleOneshot(@ptrCast(&ctx), try mkParams(a, as_bob), a);
+    const creds: RequestCreds = .{ .oneshot = token.string, .remote_ip = "127.0.0.1" };
+    // Its bearer is bob, not a reserved identity.
+    const outcome = authenticateRequest(&ctx, a, .HTTP, creds, true);
+    try testing.expectEqualStrings("bob", outcome.user);
+    try testing.expectError(error.Forbidden, handleGetApiKey(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"bob\"}"), a));
     try testing.expectEqual(@as(usize, 0), ctx.oneshot.items.len);
+
+    // A logout and a deletion end the unused tokens of that user only.
+    _ = try handleOneshot(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"_API_KEY_USER_\",\"_remote_ip\":\"127.0.0.1\"}"), a);
+    for (0..2) |_| _ = try handleOneshot(@ptrCast(&ctx), try mkParams(a, as_bob), a);
+    _ = try handleLogout(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"bob\"}"), a);
+    try testing.expectEqual(@as(usize, 1), ctx.oneshot.items.len);
+    _ = try handleOneshot(@ptrCast(&ctx), try mkParams(a, as_bob), a);
+    _ = try handleUserDelete(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"bob\"}"), a);
+    try testing.expectEqual(@as(usize, 1), ctx.oneshot.items.len);
+    try testing.expectEqualStrings(api_user, ctx.oneshot.items[0].username);
+    ctx.dropOneshots(api_user);
+    try testing.expectEqual(@as(usize, 0), ctx.oneshot.items.len);
+
     // No injected identity must not silently gain the API-user principal.
     try testing.expectError(error.Forbidden, handleOneshot(
         @ptrCast(&ctx),
@@ -3478,6 +3631,54 @@ test "login auth_required=false on the route" {
 }
 
 // --- Fuzz tests ---
+
+test "fuzz lockedOut: exactly the limit of failures in a row locks" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var mem = MemStore.init(testing.allocator);
+            defer mem.deinit();
+            var ctx = try mkCtx(testing.allocator, &mem);
+            defer ctx.deinit();
+            var bytes: [16]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            ctx.max_login_attempts = 1 + bytes[0] % 4;
+            var row: u32 = 0;
+            for (bytes[1..]) |b| {
+                const success = b % 4 == 0;
+                countAttempt(&ctx, "192.0.2.1", success);
+                row = if (success) 0 else row + 1;
+                try testing.expectEqual(row >= ctx.max_login_attempts.?, lockedOut(&ctx, "192.0.2.1"));
+                try testing.expect(!lockedOut(&ctx, "192.0.2.2"));
+                countAttempt(&ctx, bytes[0 .. b % 16], false);
+                _ = lockedOut(&ctx, bytes[0 .. b % 16]);
+            }
+        }
+    }.run, .{});
+}
+
+test "fuzz dropOneshots: only the tokens of the named user go" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var mem = MemStore.init(testing.allocator);
+            defer mem.deinit();
+            var ctx = try mkCtx(testing.allocator, &mem);
+            defer ctx.deinit();
+            const names = [_][]const u8{ "ann", "bob", "eve" };
+            var bytes: [12]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const ip = try parseIp("127.0.0.1");
+            var kept: usize = 0;
+            for (bytes) |b| {
+                const name = names[b % names.len];
+                _ = try ctx.createOneshot(ip, name, 1000);
+                if (!std.mem.eql(u8, name, "bob")) kept += 1;
+            }
+            ctx.dropOneshots("bob");
+            try testing.expectEqual(kept, ctx.oneshot.items.len);
+            for (ctx.oneshot.items) |t| try testing.expect(!std.mem.eql(u8, t.username, "bob"));
+        }
+    }.run, .{});
+}
 
 test "fuzz decodeJwt: arbitrary tokens never crash" {
     try testing.fuzz({}, struct {

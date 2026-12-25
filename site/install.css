@@ -19,7 +19,8 @@
   display: block;
 }
 
-html:not(.js) :is(.reach, .start, .helper) {
+html:not(.js) :is(.ask, .reach, .start, .helper),
+.js .plain {
   display: none;
 }
 
@@ -108,6 +109,7 @@ body > svg {
   max-width: min(46ch, 78vw);
   font-size: clamp(1.0625rem, 0.95vw, 1.375rem);
   line-height: 1.35;
+  text-wrap: pretty;
 }
 
 /* Forge-X and Z-Mod do not break at their hyphen. */
@@ -177,7 +179,8 @@ body > svg {
   background: var(--dust);
 }
 
-.ask {
+.ask,
+.bench .plain {
   font-size: 1.25rem;
   font-weight: 600;
 }
@@ -566,6 +569,11 @@ samp {
   font-size: 0.9375rem;
   font-weight: 400;
   overflow-wrap: anywhere;
+  white-space: nowrap;
+}
+
+.builds thead code {
+  white-space: nowrap;
 }
 
 /* The way back */
@@ -653,6 +661,11 @@ samp {
 
 /* On a phone it is a bar along the bottom edge. */
 @media (max-width: 63.99rem) {
+  /* What gets the focus stops above the bar. */
+  html {
+    scroll-padding-bottom: 6rem;
+  }
+
   .work:has(.here) {
     display: flex;
     flex-direction: column;
@@ -697,11 +710,8 @@ samp {
     grid-row: 2;
     grid-column: 2;
     align-self: start;
-    overflow: hidden;
     font-weight: 700;
     line-height: 1.3;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .more {
@@ -745,7 +755,10 @@ samp {
   .guard :is(.run, .stop) {
     margin-inline: 0;
   }
+}
 
+/* The table of files needs 45rem. A phone does not have them, nor do the steps beside the panel at first. */
+@media (max-width: 47.99rem), (min-width: 64rem) and (max-width: 79.99rem) {
   .builds :is(table, tbody, tr, th, td) {
     display: block;
   }
@@ -756,10 +769,19 @@ samp {
 
   .builds tbody th {
     padding-bottom: 0;
+    white-space: normal;
   }
 
   .builds tbody td {
     padding-top: 0.25rem;
+  }
+
+  .builds td:has(+ td) {
+    padding-bottom: 0;
+  }
+
+  .builds td:has(+ td)::before {
+    content: "uname -m: ";
   }
 }
 
@@ -786,10 +808,6 @@ samp {
     grid-column: 1 / -1;
   }
 
-  .builds tbody th {
-    white-space: nowrap;
-  }
-
   .columns {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -810,6 +828,11 @@ samp {
     margin: 0;
   }
 
+  /* Wide letters wrap before they reach the moon. */
+  .choices {
+    max-width: 50vw;
+  }
+
   .choices span {
     max-width: min(46ch, 36vw);
   }
@@ -822,7 +845,7 @@ samp {
     padding-block: 0;
   }
 
-  .ask {
+  .bench > p {
     grid-column: 1 / -1;
   }
 }
@@ -908,6 +931,36 @@ samp {
   margin: 0;
   overflow: hidden;
   clip-path: inset(50%);
+}
+
+@media (forced-colors: active) {
+  .run,
+  .stop,
+  .answer {
+    border: 2px solid CanvasText;
+  }
+
+  /* Discs say what is chosen and done with their colors. */
+  .choices a::before,
+  .switch input,
+  .done input,
+  .here li a::before {
+    border-color: CanvasText;
+    forced-color-adjust: none;
+  }
+}
+
+@media (forced-colors: active) and (max-width: 63.99rem) {
+  .here {
+    outline: 2px solid CanvasText;
+  }
+}
+
+@media (forced-colors: active) and (min-width: 64rem) {
+  .at {
+    color: var(--basalt);
+    forced-color-adjust: none;
+  }
 }
 
 @media (prefers-reduced-motion: no-preference) {

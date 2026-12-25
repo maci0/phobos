@@ -19,7 +19,7 @@ const calls = [...document.querySelectorAll(".call")].map((el, place) => {
     place,
     home: el.parentElement,
     summary: el.firstElementChild,
-    names: [name, other ?? name],
+    names: [name, other ?? plain(el.dataset.method ?? name)],
     kind: el.parentElement.dataset.kind,
     component,
     status: el.dataset.status,
@@ -34,11 +34,26 @@ const RANKED = 60;
 let shown = calls;
 let client = "";
 
-/** Words to look for. Takes a pasted URL, request line or JSON-RPC message too. */
+/** The call that a fragment stands for. */
+const named = (fragment) => calls.find(({ el }) => el.id === fragment || encodeURI(el.id) === fragment);
+
+/** The method in a JSON-RPC message or a G-code macro. */
+const METHOD = /(?:\bmethod\\?["']?\s*:|action_call_remote_method\()\s*\\?["']([^"'\\]+)/;
+
+/** Words to look for. Takes everything the page offers to copy, and a pasted URL or request line. */
 function words(text) {
-  const message = /"method"\s*:\s*"([^"]+)"/.exec(text);
-  const line = message ? message[1] : text.replace(/\w+:\/\/[^/\s]+/, "").replace(/[?#]\S*/, "");
+  const linked = named(/api\.html\S*#(\S+)/.exec(text)?.[1]);
+  if (linked) return [linked.names[1].replace(/^\./, "")];
+  let line = METHOD.exec(text)?.[1] ?? text;
+  if (/^\s*curl\s/.test(line)) {
+    const verb = /\s(?:-X|--request)[\s=]*["']?(\w+)/.exec(line)?.[1] ?? "";
+    const url = /["']?(\w+:\/\/[^\s"']+)/.exec(line)?.[1] ?? "";
+    line = `${verb} ${url}`;
+  }
   return line
+    .replace(/\w+:\/\/[^/\s]+/, "")
+    .replace(/[?#]\S*/, "")
+    .replace(/["'`]/g, "")
     .split(/\s+/)
     .map((word) => plain(word).replace(/^\.+|\.+$/g, ""))
     .filter(Boolean);
@@ -60,8 +75,9 @@ function rank(call, sought) {
     if (best === Infinity && call.rest.includes(word)) best = 9;
     sum += best;
   }
-  // Among equals, the calls that more clients use come first.
-  return sum - call.by.filter(Boolean).length / 10;
+  // Among equals, the calls that more clients use come first. An exact name keeps the order of
+  // the list, where GET comes before POST.
+  return sum && sum - call.by.filter(Boolean).length / 10;
 }
 
 const passes = (call, skip) =>
@@ -207,14 +223,34 @@ function equip(el) {
 
 // The address stays in this browser. A shared link must not put a host into a shell command.
 const address = $("#address");
-function point() {
-  const url = URL.canParse(address.value) ? new URL(address.value) : null;
-  const good = url && /^https?:$/.test(url.protocol) && !/['\\]/.test(url.host);
-  address.setAttribute("aria-invalid", Boolean(address.value) && !good);
-  for (const host of document.querySelectorAll(".copy code > span")) {
-    host.textContent = good ? url.origin : address.placeholder;
-  }
-  return good;
+const refused = $("#refused");
+let printer = address.placeholder;
+
+/** A printer's address with Moonraker's port, from whatever part of it was typed. */
+function locate(text) {
+  const [, scheme = "http", host, port] =
+    /^(?:(https?):\/\/)?(\[[\da-f:]+\]|[a-z\d][\w.-]*)(?::(\d+))?(?:\/\S*)?$/i.exec(text.trim()) ?? [];
+  // A browser reads a lone number as an address too: 192 is 0.0.0.192.
+  if (!host || !/\D/.test(host)) return null;
+  const secure = scheme.toLowerCase() === "https";
+  const url = `${secure ? "https" : "http"}://${host}${port ? `:${port}` : secure ? "" : ":7125"}`;
+  return URL.canParse(url) ? url : null;
+}
+
+function point(url) {
+  for (const host of document.querySelectorAll(".copy code > span")) host.textContent = url;
+}
+
+/** Take the address, or say why not. */
+function settle() {
+  const text = address.value.trim();
+  const url = text ? locate(text) : address.placeholder;
+  if (url) printer = url;
+  point(printer);
+  address.setAttribute("aria-invalid", !url);
+  refused.textContent = url ? "" : `This is not an address. curl still goes to ${printer}.`;
+  if (url && text) localStorage.setItem("printer", text);
+  else if (!text) localStorage.removeItem("printer");
 }
 
 /** Go to a call, but keep the filters in view if it is on the first screen. */
@@ -225,9 +261,8 @@ function visit({ summary }) {
 }
 
 function follow() {
-  const id = decodeURIComponent(location.hash.slice(1));
-  const call = calls.find(({ el }) => el.id === id);
-  if (!call) return;
+  const call = named(location.hash.slice(1));
+  if (!call) return open(null);
   if (call.el.hidden) {
     q.value = "";
     clear();
@@ -278,9 +313,19 @@ empty.querySelector("button").addEventListener("click", () => {
   q.focus();
 });
 address.form.addEventListener("submit", (event) => event.preventDefault());
+let settling;
 address.addEventListener("input", () => {
-  if (point()) localStorage.setItem("printer", address.value);
-  else if (!address.value) localStorage.removeItem("printer");
+  // Every address starts out wrong, so complain only after a pause.
+  const url = locate(address.value);
+  if (url) point(url);
+  clearTimeout(settling);
+  settling = setTimeout(settle, 900);
+});
+address.addEventListener("change", settle);
+addEventListener("popstate", () => {
+  restore();
+  show();
+  follow();
 });
 addEventListener("hashchange", follow);
 
@@ -301,7 +346,8 @@ addEventListener("keydown", (event) => {
   } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && (at >= 0 || event.target === q)) {
     event.preventDefault();
     const from = at >= 0 ? at : shown.findIndex((call) => call.el.open);
-    const next = shown[event.key === "ArrowDown" ? from + 1 : from - 1];
+    const down = event.key === "ArrowDown";
+    const next = shown[down ? from + 1 : from - 1] ?? (down && at < 0 ? shown[from] : undefined);
     if (next) {
       next.summary.focus();
       if (wide.matches) open(next);
@@ -309,15 +355,19 @@ addEventListener("keydown", (event) => {
   }
 });
 
-const asked = new URLSearchParams(location.search);
-q.value = asked.get("q") ?? "";
-for (const [key, pick] of Object.entries(picks)) {
-  const value = asked.get(key) ?? "";
-  if ([...pick.options].some((option) => option.value === value)) pick.value = value;
+function restore() {
+  const asked = new URLSearchParams(location.search);
+  q.value = asked.get("q") ?? "";
+  for (const [key, pick] of Object.entries(picks)) {
+    const value = asked.get(key) ?? "";
+    pick.value = [...pick.options].some((option) => option.value === value) ? value : "";
+  }
+  press(clients.some((button) => button.value === asked.get("client")) ? asked.get("client") : "");
 }
-press(clients.some((button) => button.value === asked.get("client")) ? asked.get("client") : "");
+
+restore();
 address.value = localStorage.getItem("printer") ?? "";
-point();
+settle();
 if (location.search) show();
 follow();
 addEventListener("load", () => {

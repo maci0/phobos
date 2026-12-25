@@ -1,4 +1,4 @@
-"""Unit tests for the conformance replay comparison."""
+"""Unit tests of the comparison in conformance/replay.py."""
 
 from __future__ import annotations
 

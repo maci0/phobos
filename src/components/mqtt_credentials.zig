@@ -56,7 +56,7 @@ fn warnIfWorldReadable(io: std.Io, path: []const u8) void {
     const st = file.stat(io) catch return;
     if (st.kind != .file) return;
     if ((st.permissions.toMode() & 0o077) != 0) {
-        std.log.warn("credential file '{s}' is group/world-readable; restrict to 0600", .{path});
+        std.log.warn("credential file '{s}' is open to other users; set its mode to 0600", .{path});
     }
 }
 

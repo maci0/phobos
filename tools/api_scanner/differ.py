@@ -1,4 +1,4 @@
-"""Diff two API-surface scans and render a human-readable drift report."""
+"""Compare two scans of the Moonraker API and print the differences as text."""
 
 from __future__ import annotations
 
@@ -7,9 +7,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-# Fields compared when deciding whether an endpoint "changed".  Source location
-# is intentionally excluded so that moving a registration does not register as
-# behavioural drift.
+# An endpoint has changed when one of these fields differs. The place in the
+# source is not one of them, because moving a registration changes no behavior.
 _ENDPOINT_CMP_FIELDS = (
     "request_types", "transports", "wrap_result", "content_type",
     "auth_required", "is_remote", "debug_only", "jsonrpc_methods", "multi_verb",
@@ -48,7 +47,7 @@ def _diff_section(
 
 
 def diff(baseline: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
-    """Return a structured diff of two scan objects."""
+    """Return what was added, removed and changed between two scans."""
     return {
         "endpoints": _diff_section(
             baseline["endpoints"], current["endpoints"],

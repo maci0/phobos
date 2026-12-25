@@ -12,17 +12,16 @@ const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
 const PrintConfig = @import("print_config.zig").PrintConfig;
 
 /// Profile-selected print macro with a leading slash stripped and quotes escaped.
+/// `user` started it, for the history; null when not known.
 /// Core held; the Klippy request releases it while waiting.
-pub fn startPrint(k: *KlippyCtx, client: std.json.Value, filename: []const u8, alloc: std.mem.Allocator, config: PrintConfig) anyerror!std.json.Value {
-    return startPrintWithTimeout(k, client, filename, alloc, config, .none);
+pub fn startPrint(k: *KlippyCtx, client: std.json.Value, user: ?[]const u8, filename: []const u8, alloc: std.mem.Allocator, config: PrintConfig) anyerror!std.json.Value {
+    return startPrintWithTimeout(k, client, user, filename, alloc, config, .none);
 }
 
-/// Like `startPrint`, bounding how long the caller waits for Klippy's reply.
-/// Uploads use this so a slow print-start macro (heating/leveling) does not
-/// hang the HTTP upload response past proxy/browser timeouts. If Klippy already
-/// received the frame before timing out, it is recorded via `notePrint` and
-/// returns `"ok"` so the caller does not falsely queue a duplicate print.
-pub fn startPrintWithTimeout(k: *KlippyCtx, client: std.json.Value, filename: []const u8, alloc: std.mem.Allocator, config: PrintConfig, timeout: std.Io.Timeout) anyerror!std.json.Value {
+/// Like `startPrint`, but waits for Klippy's reply only until `timeout`, so that a
+/// long start macro does not hold up the answer to an upload. A script that Klippy
+/// received counts as started, and the caller does not queue the file again.
+pub fn startPrintWithTimeout(k: *KlippyCtx, client: std.json.Value, user: ?[]const u8, filename: []const u8, alloc: std.mem.Allocator, config: PrintConfig, timeout: std.Io.Timeout) anyerror!std.json.Value {
     if (!k.isConnected()) return error.KlippyDisconnected;
     if (filename.len == 0) return error.InvalidParams;
     // The upload and a following printer.print.start both arrive here. The
@@ -37,11 +36,13 @@ pub fn startPrintWithTimeout(k: *KlippyCtx, client: std.json.Value, filename: []
         if (err == error.KlippyRequestTimedOut and sent) {
             std.log.warn("print start for '{s}' still running in Klippy after timeout; assuming started", .{filename});
             k.notePrint(filename);
+            if (k.history) |history| history.setJobUser(user);
             return .{ .string = "ok" };
         }
         return err;
     };
     k.notePrint(filename);
+    if (k.history) |history| history.setJobUser(user);
     return result;
 }
 
@@ -57,7 +58,7 @@ test "fuzz startPrint: disconnected Klippy rejects any filename" {
             var bus = @import("../server/notify.zig").NotifyBus.init(&core, &conns);
             var ctx = try KlippyCtx.init(alloc, &bus);
             defer ctx.deinit();
-            _ = startPrint(&ctx, .null, buf[0..64], alloc, .{}) catch |err| {
+            _ = startPrint(&ctx, .null, null, buf[0..64], alloc, .{}) catch |err| {
                 try std.testing.expect(err == error.KlippyDisconnected or err == error.InvalidParams);
             };
         }

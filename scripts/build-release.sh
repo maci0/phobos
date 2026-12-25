@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build static ReleaseFast artifacts and check their ELF architecture and float ABI.
+# Build the static ReleaseFast binaries of a release and check the ELF
+# architecture and float ABI of each one.
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
@@ -9,29 +10,28 @@ while [[ ! -f "$BUILD_ROOT/build.zig.zon" ]]; do
     BUILD_ROOT=$(dirname -- "$BUILD_ROOT")
 done
 cd -- "$BUILD_ROOT"
-# Hermetic global cache: Zig 0.17.1 `zig build` has no --global-cache-dir
-# (only `zig test` does), so the package/stdlib global cache would
-# otherwise read/write the ambient ~/.cache/zig, host state that can
-# change what is linked. Point XDG_CACHE_HOME at a checkout-local dir
-# (verified: zig build-exe honors it). If the caller already pinned
-# XDG_CACHE_HOME, honor it. Ceiling: if Zig gains --global-cache-dir
-# on `zig build`, pin that explicitly instead. Resolved after cd so
-# an invocation from another cwd still pins the checkout, not the
-# caller's cwd (and the HEAD-derived epoch below reads this checkout).
+# Keep Zig's global cache inside this checkout. By default it is in
+# ~/.cache/zig, and what this machine has there can change what is linked.
+# `zig build` in 0.17.1 has no --global-cache-dir (only `zig test` has it), so
+# XDG_CACHE_HOME has to do it; `zig build-exe` was checked to respect it. A
+# value set by the caller is kept. If `zig build` gets --global-cache-dir in a
+# later version, use that option here.
+# This comes after the cd, so that the path, and the commit time read below,
+# belong to this checkout even when the script is called from another
+# directory.
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$BUILD_ROOT/.scratch/zig-global-cache}"
 mkdir -p -- "$XDG_CACHE_HOME"
-# Honor SOURCE_DATE_EPOCH exactly when set (including 0, per
-# reproducible-builds.org: an explicit 0 must pin the epoch, not be
-# silently replaced by HEAD time or prepare.py's unset-default 0);
-# derive from HEAD only when unset/empty.
+# A SOURCE_DATE_EPOCH that is set is used exactly as it is, also when it is 0
+# (reproducible-builds.org). Only when it is unset or empty does the time of
+# the HEAD commit take its place.
 if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
     SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD 2>/dev/null || printf '0')
     export SOURCE_DATE_EPOCH
 fi
 [[ $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]] || { echo "build-release.sh: SOURCE_DATE_EPOCH must be a non-negative integer (got '$SOURCE_DATE_EPOCH')" >&2; exit 1; }
-# Normalize artifact mtimes to SOURCE_DATE_EPOCH so two builds produce
-# identical directory metadata (ls -l, tar of the output dir), not just
-# identical bytes. GNU touch -d @epoch first; BSD fallback via touch -t.
+# Set the modification time of a file to SOURCE_DATE_EPOCH, so that `ls -l`
+# and a tar of the output directory are also identical between two builds.
+# GNU touch has -d @epoch. BSD touch needs -t.
 norm_mtime() {
     local path=$1 stamp
     if touch -d "@$SOURCE_DATE_EPOCH" -- "$path" 2>/dev/null; then return 0; fi
@@ -42,8 +42,8 @@ PINNED_ZIG_VERSION=0.17.1
 
 PROFILES=(armv6-hardfp armv7-soft armv7-softfp-c armv7-hardfp cortex-a7-hardfp aarch64 x86_64 ad5x-mipsel)
 ZIG=${ZIG:-zig}
-# Unset BUILD_JOBS leaves zig uncapped (all cores); the former -j2 default
-# measured 12-23% slower cold with no recorded rationale (see check.sh).
+# Without BUILD_JOBS, zig uses all cores. The earlier default of -j2 was
+# 12-23% slower in a cold build, and no reason for it was recorded.
 BUILD_JOBS=${BUILD_JOBS:-}
 BUILD_TIMEOUT_SECONDS=${BUILD_TIMEOUT_SECONDS:-600}
 OUTPUT=
@@ -52,8 +52,8 @@ SELECTED=()
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
-# SHA-256 tool: GNU sha256sum on Linux; BSD/macOS ship shasum(1) instead
-# (feature-probed once, not by OS name; BusyBox sha256sum also works).
+# Linux has sha256sum; the one of BusyBox also works. BSD and macOS have
+# shasum instead. The script looks for the program, not at the name of the OS.
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$@"; }
     sha256_check() { sha256sum --check "$@"; }
@@ -67,14 +67,26 @@ fi
 usage() {
     cat <<'USAGE'
 Usage: scripts/build-release.sh [--output DIR] [--verify-only] [PROFILE ...]
-Build every profile in ReleaseFast by default, or select profiles from:
+Build the release binaries in ReleaseFast. Without a PROFILE, all
+profiles are built. The profiles are:
   armv6-hardfp armv7-soft armv7-softfp-c armv7-hardfp
   cortex-a7-hardfp aarch64 x86_64 ad5x-mipsel
 
-Outputs must stay below the checkout's ignored .scratch directory.
---verify-only checks existing artifacts without compiling or executing them.
-ZIG selects the compiler (must report version 0.17.1); BUILD_JOBS unset leaves zig uncapped (set it to cap); BUILD_TIMEOUT_SECONDS to 600.
 armv7-softfp-c uses VFPv3-D32 in C and software floating point in Zig.
+
+Options:
+  --output DIR   Write to DIR. It must be below the .scratch directory of
+                 this checkout. Default: .scratch/release-v<version>.
+  --verify-only  Check binaries that are already built. Nothing is
+                 compiled and no binary is run.
+  --list         Print the names of the profiles.
+
+Environment variables:
+  ZIG                    The compiler, which must report version 0.17.1.
+                         Default: zig.
+  BUILD_JOBS             The number of parallel build jobs. When it is
+                         unset, zig uses all cores.
+  BUILD_TIMEOUT_SECONDS  The time limit for one profile. Default: 600.
 USAGE
 }
 
@@ -175,20 +187,18 @@ done < build.zig.zon
 [[ -n $VERSION ]] || fail 'package version not found'
 ((${#SELECTED[@]})) || SELECTED=("${PROFILES[@]}")
 for selected in "${SELECTED[@]}"; do profile "$selected"; done
-# GNU readelf/realpath/timeout. macOS has no readelf/timeout and its BSD
-# realpath lacks -m; Homebrew installs the GNU tools under g-prefixed names
-# (coreutils, binutils) by default, so probe both spellings instead of
-# requiring the unprefixed gnubin directory on PATH. `timeout` is absent
-# on some BSD/macOS hosts: probe it (as test.sh/check.sh do) and run
-# unbounded when missing rather than refusing to build. --verify-only
-# never builds, so a missing timeout must not block it.
+# The script needs GNU readelf and can use GNU realpath and timeout. macOS has
+# no readelf and no timeout, and its realpath has no -m. Homebrew installs the
+# GNU tools (coreutils, binutils) with a "g" before the name, so look for both
+# names. Without timeout the builds run with no time limit. --verify-only
+# builds nothing and does not need it.
 READELF=$(command -v readelf || command -v greadelf || true)
 [[ -n $READELF ]] || fail 'required command missing: GNU readelf (binutils; macOS: brew install binutils)'
 REALPATH_CMD=$(command -v realpath || command -v grealpath || true)
 TIMEOUT_CMD=
 if ! $VERIFY_ONLY; then
     TIMEOUT_CMD=$(command -v timeout || command -v gtimeout || true)
-    [[ -n $TIMEOUT_CMD ]] || echo 'build-release: warning: timeout not found; builds will run unbounded (BUILD_TIMEOUT_SECONDS ignored)' >&2
+    [[ -n $TIMEOUT_CMD ]] || echo 'build-release: warning: timeout not found; the builds run without a time limit and BUILD_TIMEOUT_SECONDS is ignored' >&2
 fi
 ZIG_VERSION=
 if ! $VERIFY_ONLY; then
@@ -196,11 +206,10 @@ if ! $VERIFY_ONLY; then
     ZIG_VERSION=$("$ZIG" version 2>/dev/null || true)
     [[ $ZIG_VERSION == "$PINNED_ZIG_VERSION" ]] || fail "compiler must be Zig $PINNED_ZIG_VERSION (found '${ZIG_VERSION:-unknown}'); set ZIG to the pinned toolchain"
 fi
-# `realpath -m` is GNU-only (BSD/macOS realpath has no -m and requires
-# the path to exist). Probe capability, not OS name: fall back to
-# creating the directory then resolving it, which works everywhere.
-# Without any realpath, anchor to $PWD so the .scratch containment
-# check below still applies to an absolute path.
+# Only GNU realpath has -m. The one of BSD and macOS needs a path that exists,
+# so if -m fails, create the directory first and then resolve it. Without any
+# realpath, put $PWD in front of a relative path, because the check below that
+# the output is in .scratch needs an absolute one.
 OUTPUT_RAW=${OUTPUT:-$BUILD_ROOT/.scratch/release-v$VERSION}
 if [[ -n $REALPATH_CMD ]] && OUTPUT=$("$REALPATH_CMD" -m -- "$OUTPUT_RAW" 2>/dev/null); then
     :
@@ -214,16 +223,16 @@ else
         *) OUTPUT=$PWD/$OUTPUT_RAW ;;
     esac
 fi
-# Compare after canonicalizing the root too: BUILD_ROOT comes from logical
-# `pwd`, which keeps a symlinked prefix (macOS /tmp -> /private/tmp, a
-# symlinked checkout) that `realpath` resolves away. Without any
-# realpath, BUILD_ROOT is already absolute (from `pwd` above).
+# BUILD_ROOT comes from `pwd`, which keeps symbolic links in the path (a linked
+# checkout, or /tmp on macOS, which is /private/tmp). `realpath` resolves
+# them, so resolve BUILD_ROOT too before the two paths are compared. Without
+# any realpath, BUILD_ROOT is already absolute.
 if [[ -n $REALPATH_CMD ]]; then
     BUILD_ROOT_REAL=$("$REALPATH_CMD" -- "$BUILD_ROOT")
 else
     BUILD_ROOT_REAL=$BUILD_ROOT
 fi
-case "$OUTPUT/" in "$BUILD_ROOT_REAL"/.scratch/*) ;; *) fail 'output must be below this checkout .scratch directory' ;; esac
+case "$OUTPUT/" in "$BUILD_ROOT_REAL"/.scratch/*) ;; *) fail 'the output directory must be below the .scratch directory of this checkout' ;; esac
 if $VERIFY_ONLY; then
     [[ -f $OUTPUT/SHA256SUMS ]] || fail 'recorded SHA256SUMS is missing'
 else
@@ -234,9 +243,9 @@ metadata=$(mktemp "$OUTPUT/.profiles.XXXXXX")
 buildinfo=$(mktemp "$OUTPUT/.buildinfo.XXXXXX")
 trap 'rm -f -- "$manifest" "$metadata" "$buildinfo"' EXIT
 printf 'profile\ttarget\tcpu\tc_softfp\tasset\n' > "$metadata"
-# Buildinfo manifest: enough to attempt a faithful rebuild (toolchain,
-# inputs, epoch). Written only on a real build; verify-only leaves the
-# recorded bundle untouched.
+# buildinfo.txt records what a rebuild needs: the toolchain, the inputs and
+# the epoch. --verify-only does not write it and leaves the recorded files as
+# they are.
 if ! $VERIFY_ONLY; then
     {
         printf 'zig_version=%s\n' "$ZIG_VERSION"
@@ -248,19 +257,18 @@ if ! $VERIFY_ONLY; then
         printf 'profiles=%s\n' "${SELECTED[*]}"
     } > "$buildinfo"
 fi
-# Verify the vendored SQLite amalgamation before compiling it: the
-# release path ships binaries built from vendor/sqlite/, so a
-# tampered sqlite3.c/h must fail here, not only in check.sh (the CI
-# build job runs this script without check.sh). Same pin as
-# tools/release/prepare.py sqlite_version_and_hash.
+# Check the vendored SQLite sources before they are compiled. check.sh does
+# this too, but the build job in CI runs this script without check.sh, and a
+# changed sqlite3.c or sqlite3.h must not get into a release. The checksums are
+# the ones that sqlite_version_and_hash in tools/release/prepare.py uses.
 if ! $VERIFY_ONLY; then
     (cd -- vendor/sqlite && sha256_check SHA256SUMS) || fail 'vendored SQLite checksum mismatch: vendor/sqlite does not match SHA256SUMS'
     rm -f -- "$OUTPUT/SHA256SUMS"
 fi
-# Per-profile build times print on exit (success or failure) so the
-# slowest profile, and any growth in it, is named in the log, like
-# check.sh's step times. SECONDS is a bash builtin (no fork per step);
-# the trap fires only after the manifest mv below or on fail().
+# The build time of each profile is printed at exit, also after a failure, like
+# the step times in check.sh. The log then shows which profile is the slowest
+# and whether it became slower. SECONDS is a bash builtin and starts no
+# process.
 declare -a STEP_NAMES=() STEP_SECS=()
 STEP_START=$SECONDS
 STEP_LABEL="preflight"

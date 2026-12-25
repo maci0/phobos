@@ -1,8 +1,8 @@
-//! Minimal RFC 6455 WebSocket *client* over `std.Io.net`.
+//! Minimal RFC 6455 WebSocket client over `std.Io.net`.
 //!
 //! Used by the Spoolman component for a live connection to a Spoolman server
 //! (ws://host/api/v1/spool): a client handshake, reading server text frames
-//! (server→client frames are unmasked), ping→pong keepalive, and masked client
+//! (which are unmasked), answering pings with pongs, and masked client
 //! writes for pong/close, with bounded message assembly.
 
 const std = @import("std");
@@ -90,8 +90,8 @@ pub const WsClient = struct {
     }
 
     /// Connect to `host:port` and complete the WS upgrade handshake for `path`.
-    /// Heap-allocated (stable address; reader/writer hold pointers into it).
-    /// `timeout` covers the whole connect + TLS + upgrade exchange.
+    /// The client is heap-allocated, because its reader and writer hold
+    /// pointers into it. `timeout` covers connect, TLS and upgrade together.
     pub fn connectBounded(gpa: std.mem.Allocator, io: Io, timeout: Io.Timeout, host: []const u8, port: u16, path: []const u8, tls_opts: ?tls_transport.Options) !*WsClient {
         const stream = try connectTcp(io, timeout, host, port);
         errdefer stream.close(io);
@@ -112,7 +112,7 @@ pub const WsClient = struct {
             .wbuf = wbuf,
             .gpa = gpa,
         };
-        // Bound the handshake exchange; rebound to plain io on success.
+        // The handshake runs with a deadline; on success the client returns to plain io.
         var handshake_deadline: socket_deadline.SocketDeadline = .{ .base_io = io, .timeout = timeout };
         const handshake_io = handshake_deadline.io();
         self.reader = stream.reader(handshake_io, self.rbuf);
@@ -352,7 +352,7 @@ test "WebSocket heartbeat detects a silent peer and accepts matching pongs" {
                 try w.interface.writeAll("\x81\x02ok");
                 try w.interface.flush();
             } else {
-                // A pong with the wrong payload must not satisfy our ping.
+                // A pong with the wrong payload must not count as the answer to our ping.
                 try w.interface.writeAll("\x8a\x00");
                 try w.interface.flush();
             }

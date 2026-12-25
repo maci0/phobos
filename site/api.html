@@ -16,7 +16,7 @@
 <link rel="preload" href="fonts/martian-mono.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="base.css">
 <link rel="stylesheet" href="api.css">
-<noscript><style>body { --strip: 0rem } .query, .slash, #count, .keyboard, .address { display: none } .pick { visibility: hidden }</style></noscript>
+<noscript><style>body { --strip: 0rem } .query, .slash, #count, .hint, .ask::after, .keyboard, .address { display: none } .pick { visibility: hidden }</style></noscript>
 <script type="module" src="api.js"></script>
 </head>
 <body>
@@ -25,12 +25,13 @@
   <search class="ask">
     <form>
       <h1 class="prompt"><label for="q">Find a call</label></h1>
-      <input class="query" id="q" name="q" type="search" placeholder=" " autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="count">
+      <input class="query" id="q" name="q" type="search" placeholder=" " autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="hint count">
       <p class="count"><kbd class="slash" aria-hidden="true">/</kbd> <span id="count" role="status">{{ call_count }} calls</span> <noscript>Use your browser’s search on this page.</noscript></p>
     </form>
   </search>
 
   <div class="heads">
+    <p class="hint" id="hint">Type a path, a method or a pasted URL</p>
     <p class="pick wide">
       <label for="kind">Kind</label>
       <select id="kind" name="kind">
@@ -100,23 +101,26 @@
       <dt class="mark missing">missing</dt>
       <dd>Not in phobos.</dd>
       <dt class="mark unlisted">not compared</dt>
-      <dd>Klipper’s own calls, timelapse, fixed addresses.</dd>
+      <dd>Timelapse and fixed addresses.</dd>
       <dt class="mark full">none known</dt>
-      <dd>No difference on record, which is not proof.</dd>
+      <dd>Nothing on record, which is not proof.</dd>
     </dl>
     <dl class="legend keyboard">
       <dt><kbd>/</kbd></dt>
-      <dd>Search. A pasted URL works too.</dd>
+      <dd>Go to the search.</dd>
       <dt><kbd>↑</kbd> <kbd>↓</kbd></dt>
       <dd>Go through the calls.</dd>
       <dt><kbd>Esc</kbd></dt>
       <dd>Back to the search.</dd>
     </dl>
-    <p class="sources">Compared with Moonraker <a href="https://github.com/Arksine/moonraker/tree/{{ moonraker_commit }}">{{ moonraker_commit }}</a> (<a href="https://github.com/maci0/phobos/blob/main/docs/api/API_COVERAGE.md">table</a>). The letters are JSON-RPC calls found in the source of Fluidd {{ fluidd_version }}, Mainsail {{ mainsail_version }}, KlipperScreen, GuppyScreen and HelixScreen (<a href="https://github.com/maci0/phobos/blob/main/docs/api/CLIENT_API_COVERAGE.md">table</a>). Their plain HTTP requests are not counted.</p>
+    <p class="sources">This is {{ phobos_revision }}, compared with Moonraker <a href="https://github.com/Arksine/moonraker/tree/{{ moonraker_commit }}">{{ moonraker_commit }}</a> (<a href="https://github.com/maci0/phobos/blob/main/docs/api/API_COVERAGE.md">table</a>). A release can be older and differ in more places.</p>
+    <p class="sources">In every call, phobos refuses a number or a list as the value of a text parameter. Moonraker turns it into text.</p>
+    <p class="sources">The letters stand for JSON-RPC calls in the source of Fluidd {{ fluidd_version }}, Mainsail {{ mainsail_version }}, KlipperScreen, GuppyScreen and HelixScreen (<a href="https://github.com/maci0/phobos/blob/main/docs/api/CLIENT_API_COVERAGE.md">table</a>), not for plain HTTP requests.</p>
   </div>
   <form class="address">
     <label for="address">curl goes to<span class="sr"> this printer address</span></label>
-    <input id="address" type="url" placeholder="{{ printer_url }}" autocomplete="off" spellcheck="false">
+    <input id="address" inputmode="url" placeholder="{{ printer_url }}" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="refused">
+    <p class="refused" id="refused" role="alert"></p>
   </form>
 </aside>
 {{ footer }}

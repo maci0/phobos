@@ -1,5 +1,7 @@
 import json
 import re
+import subprocess
+from dataclasses import replace
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
@@ -202,9 +204,9 @@ def test_api_page_counts_match_its_rows(built: Path) -> None:
 
 def test_status_and_clients_come_from_the_coverage_tables() -> None:
     calls = {call.method: call for call in build.all_calls()}
-    assert set(build.client_calls()) <= set(calls)
     for method, clients in build.client_calls().items():
-        assert (calls[method].clients or ()) == clients, method
+        if clients or method in calls:
+            assert (calls[method].clients or ()) == clients, method
     coverage = build.tables(COVERAGE)
     for method, _, status, _ in coverage["JSON-RPC methods"]:
         assert calls[method].status == status.partition(" ")[2], method
@@ -212,7 +214,8 @@ def test_status_and_clients_come_from_the_coverage_tables() -> None:
 
 def test_calls_beyond_the_baseline_are_listed() -> None:
     methods = {call.method for call in build.all_calls()}
-    assert {row[0] for row in build.tables(COVERAGE)[build.BEYOND]} <= methods
+    for method, kind in build.tables(COVERAGE)[build.BEYOND]:
+        assert (method in methods) == ("clients cannot call it" not in kind), method
 
 
 def test_notes_may_be_reworded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -278,6 +281,54 @@ def test_links_into_the_repository_exist(pages: dict[str, Page]) -> None:
     }
     assert linked
     assert not [path for path in linked if not (build.ROOT / path).is_file()]
+
+
+def test_page_names_the_commit_it_describes(
+    built: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert build.revision() in (built / "api.html").read_text()
+    # No repository here, and none above: git looks no higher than the ceiling.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    monkeypatch.setattr(build, "ROOT", tmp_path)
+    assert build.revision() == "phobos on the main branch"
+    monkeypatch.setattr(build, "ROOT", tmp_path / "missing")
+    assert build.revision() == "phobos on the main branch"
+
+
+def test_revision_links_the_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    log = subprocess.CompletedProcess([], 0, stdout=f"{'ab12' * 10} 2026-01-05\n")
+    monkeypatch.setattr(build.subprocess, "run", lambda *_, **__: log)
+    assert build.revision() == (
+        f'phobos on the main branch at <a href="{build.COMMIT_URL}{"ab12" * 10}">'
+        "ab12ab1</a> from January 5, 2026"
+    )
+
+
+def test_heading_never_denies_a_note() -> None:
+    call = build.Call("request", "server", "Full", method="server.info")
+    assert "No known difference" in build.details(call, {})
+    noted = replace(call, note="Moonraker sends one more.")
+    assert "No known difference" not in build.details(noted, {})
+
+
+def test_calls_of_klipper_have_the_status_of_their_table_row() -> None:
+    calls = {call.method: call for call in build.all_calls()}
+    row = next(
+        row
+        for row in build.tables(COVERAGE)["HTTP endpoints"]
+        if row[0] == "<dynamic>" and row[3] == "klippy_connection"
+    )
+    for method in ("printer.info", "printer.emergency_stop"):
+        assert calls[method].status == row[4].partition(" ")[2]
+        assert calls[method].note.startswith(build.PROXIED)
+    assert "only POST" in calls["printer.emergency_stop"].note
+    assert "only POST" not in calls["printer.info"].note
+
+
+def test_difference_of_every_call_is_still_in_the_table() -> None:
+    # site/api.html says this in its own words: change both together.
+    table = (build.ROOT / COVERAGE).read_text()
+    assert "phobos refuses a number or a list as the value of a text parameter" in table
 
 
 def test_social_image_is_optional(

@@ -1,25 +1,49 @@
 # phobos: status and open work
 
-Zig 0.17 Moonraker reimplementation targeting static musl on 32-bit ARM Cortex-A7. Workflow/rules: [DEVELOPMENT.md](DEVELOPMENT.md), [AGENTS.md](AGENTS.md).
+phobos reimplements Moonraker in Zig 0.17, as a static musl binary for 32-bit ARM Cortex-A7 hosts. How
+to work on it and the rules for the code are in [DEVELOPMENT.md](DEVELOPMENT.md) and
+[AGENTS.md](AGENTS.md).
 
 ## What the checks prove
 
-- `tools/coverage.sh`: checks registered endpoint, JSON-RPC, and notification names against `api/api_surface.json` (Moonraker `73e8d797660c`). Full name coverage does not guarantee full behavior; see [API_COVERAGE.md](docs/api/API_COVERAGE.md). No completeness percentage is assigned.
-- `src/oracle/replay.zig`: in-process App dispatch checks for response keys and error codes.
-- `conformance/replay.py`: replays `conformance/golden/capture.json` against a running server (depends on component config/hardware). v0.8.0 passed 54/54 events vs fresh Moonraker `73e8d797660c` capture and golden; v0.2.0 passed 47/54 (see ledger for conditions).
-- `scripts/test.sh Debug` and `ReleaseSafe`: run standalone artifacts under timeouts (real-Klippy test skips when socket absent). Versioned test totals live in [docs/PROVENANCE.md](docs/PROVENANCE.md).
+`tools/coverage.sh` compares the names of the registered endpoints, JSON-RPC methods and notifications
+with `api/api_surface.json`, which is pinned to Moonraker `73e8d797660c`. Every name must be there. A
+registered name can still behave differently in part, and the generated
+[per-call table](docs/api/API_COVERAGE.md) records those differences. There is no percentage for how
+complete phobos is.
+
+`src/oracle/replay.zig` sends requests through the App dispatcher and checks response keys and error
+codes. `conformance/replay.py` has the normalization rules and replays
+`conformance/golden/capture.json` against a running server. The capture depends on the configuration
+and the hardware it was made with, so it cannot prove identical bytes elsewhere. The last recorded run,
+for v0.8.0, passed 54/54 events against a fresh capture of Moonraker `73e8d797660c` and against the
+committed one. An earlier run for v0.2.0 passed 47/54. The ledger has the conditions of that capture
+and the differences that remained then.
+
+`scripts/test.sh Debug` and `scripts/test.sh ReleaseSafe` run the full test suites. Each builds and runs
+its own test program, with time limits. The test with a real Klippy is skipped when its socket is
+missing. The number of tests is recorded with each verified commit in
+[docs/PROVENANCE.md](docs/PROVENANCE.md) and not here.
 
 ## Deliberate limits
 
-- `machine.reboot`/`machine.shutdown` are no-ops; daemon does not invoke `apt`/`pip` (package execution requires an injected runner).
-- `server.restart` is refused during a print; `server.logs.rollover` always fails; SSDP description is always 404.
-- `notify_sudo_alert`/`notify_cpu_throttled` are never sent (no systemd check or RPi firmware flags).
-- Python-version fields remain stubs.
-- CAN discovery returns `[]` when unavailable (not a printer-specific 500).
-- Full Jinja2, LDAP, and Apprise are out of scope; daemon estimator execution is opt-in.
-- API version stays `1.5.0` (vendored Moonraker pin); default software version is `phobos` (not Forge-X's 1.4.0 / unknown).
-- Usernames must be non-empty without dots (`POST /access/user` returns 400 on dotted names; store reserves dots for nested paths; never silently renamed).
-- Registered optional components remain available even when a Forge-X config omits them.
+- `machine.reboot` and `machine.shutdown` do nothing. The daemon never runs apt or pip.
+- `server.restart` is refused during a print. `server.logs.rollover` always reports a failure, and the
+  SSDP description is always 404.
+- `notify_sudo_alert` and `notify_cpu_throttled` are never sent. phobos does not check for a systemd
+  installation and does not read the firmware flags of the Raspberry Pi.
+- The fields for the Python version are only placeholders. phobos does not claim to run CPython.
+- CAN discovery returns an empty list when CAN is not available. It does not copy the 500 error that
+  one printer gives for a missing device.
+- Full Jinja2, LDAP and Apprise are out of scope. The daemon runs the estimator only if you turn it on.
+  Package updates need an injected runner.
+- The API version is 1.5.0, that of the vendored Moonraker, and the software version is `phobos` by
+  default. phobos does not pretend to have Forge-X's older API 1.4.0 and unknown software version.
+- A new user needs a name that is not empty and has no `.`, `/`, `\` or control character.
+  `POST /access/user` returns 400 for a name with a dot, which Moonraker can store, because the store of
+  phobos uses dots for nested keys. phobos never renames a user silently.
+- An optional component that is registered stays available even if a Forge-X configuration does not load
+  it.
 
 Release notes: [v0.1.0](docs/releases/v0.1.0.md),
 [v0.1.1](docs/releases/v0.1.1.md),
@@ -42,15 +66,15 @@ Release notes: [v0.1.0](docs/releases/v0.1.0.md),
 [v0.13.1](docs/releases/v0.13.1.md), and
 [v0.13.2](docs/releases/v0.13.2.md).
 
-Versioned host and printer footprint/load measurements live
-in [MEMORY.md](docs/MEMORY.md) and [PERFORMANCE.md](docs/PERFORMANCE.md).
-The [Linux build guide](docs/BUILDS.md) records release profiles and their
-hardware verification scope. The default database embeds SQLite 3.54.1.
+Measurements of memory and load, each with its version, for a PC and for the printer, are in
+[MEMORY.md](docs/MEMORY.md) and [PERFORMANCE.md](docs/PERFORMANCE.md). The
+[Linux build guide](docs/BUILDS.md) lists the release profiles and what was verified on hardware. The
+default database is the built-in SQLite 3.54.1.
 
 ## Implemented review work
 
-The former audit items are implemented in the source below. These entries describe
-code and fixture coverage, not a new physical-printer conformance run.
+The points of an earlier review are implemented in the files below. The entries describe code that
+tests cover. They are not a new test on a physical printer.
 
 | Area | Implemented behavior and source |
 | --- | --- |
@@ -73,34 +97,52 @@ code and fixture coverage, not a new physical-printer conformance run.
 
 ## Remaining behavior limits
 
-- Previously simulated power types require explicit activation. Hardware tests
-  are still needed for electrical timing and firmware-specific replies. See [power and buttons](docs/POWER_BUTTONS.md).
-- Hostname trust requires an available system resolver and `getent hosts`.
-  IP and CIDR entries remain independent of the resolver.
-- Automatic processing covers uploads and explicit rescans. See
-  [analysis](docs/ANALYSIS.md) for installation and file handling.
-- The template engine implements a bounded subset. See [MQTT](docs/MQTT.md) and
-  [power and buttons](docs/POWER_BUTTONS.md) for the supported contexts and limits.
+- Power types that were only simulated before need `enable_native_driver: true`. Their electrical
+  timing and the answers of particular firmware still need tests on hardware. See
+  [power and buttons](docs/POWER_BUTTONS.md).
+- Trust by hostname needs a system resolver and `getent hosts`. IP and CIDR entries do not depend on
+  them.
+- Automatic processing of G-code covers uploads and explicit rescans. [Analysis](docs/ANALYSIS.md)
+  describes the installation and how files are handled.
+- The template engine implements only a part of Jinja. [MQTT](docs/MQTT.md) and
+  [power and buttons](docs/POWER_BUTTONS.md) describe where templates work and their limits.
 
 ## Open work
 
-- A move between filesystems deletes its source with Core held. The time for a folder
-  of thousands of files has not been measured.
-- Differences left as they are: an expired JWT or an untrusted proxy gets 401 on
-  login, refresh and info; PNG and JPEG downloads need authentication; uploads answer
-  200, not 201 with `Location`; `.ufp` files are refused; metadata records of files
-  deleted while phobos was stopped stay stored.
+- A move between filesystems deletes its source while it holds Core. How long that takes for a folder of
+  thousands of files has not been measured.
+- These differences stay as they are:
+  - An expired JWT or an untrusted proxy gets 401 on login, refresh and info.
+  - PNG and JPEG downloads need authentication.
+  - An uploaded `.ufp` file is stored as it is. Moonraker unpacks its G-code.
+  - The metadata records of files that were deleted while phobos was stopped stay stored.
+  - `OPTIONS` answers 204 on every path.
 - An estimator that `[analysis]` cannot start still stops phobos at startup.
-- Some incomplete options load without a warning: a GPIO power device without `pin`, an
-  HTTP power device without its URLs, a sensor without a topic, and unknown option names.
-- `notify_sudo_alert` and `notify_cpu_throttled` are never sent. The reasons are in the
-  [API table](docs/api/API_COVERAGE.md).
-- Commit `8d82b3a` runs on an AD5M. Updates from Feather's screen and a long print with
-  heat are not tested. HTTPS requests to an IPv6 address fail, and some error texts are
-  shorter than Moonraker's.
+- Some incomplete settings load without a warning: a GPIO power device without `pin`, an HTTP power device
+  without its URLs, a sensor without a topic, and unknown option names.
+- `notify_sudo_alert` and `notify_cpu_throttled` are never sent. The
+  [API table](docs/api/API_COVERAGE.md) gives the reasons.
+- v0.13.2 runs on an AD5M. Updates from Feather's screen and a long print with heat are not tested.
+- Failed requests give Moonraker's status and text, with these exceptions:
+  - Numbers and lists are refused where Moonraker turns them into text.
+  - `printer.*` answers 503 instead of 404 before Klipper connects.
+  - A login with an unknown user says "Invalid Password".
+  - Errors of Python itself have no counterpart.
+  - WLED devices report a failed switch where Moonraker says `ok`.
+- phobos is stricter than Moonraker on purpose. A logged-in user cannot list, create or delete users or
+  read the API key: that needs a trusted address or the API key. Fluidd asks for both after a login from
+  an untrusted address and gets 403. Requests over MQTT that need authentication are refused.
+- Not taken over from Moonraker:
+  - the 32x32 thumbnail when the slicer wrote none, and QOI thumbnails
+  - webcam rotations other than 0, 90, 180 and 270, when an existing webcam is changed
+  - overwriting a database backup by name
+- Templates lack Jinja's macros, assignment to several names or to an attribute, changing a list in place
+  (`l.append`) and whole numbers over 64 bits. These filters are missing: `batch`, `center`,
+  `filesizeformat`, `groupby`, `indent`, `pprint`, `random`, `striptags`, `wordcount` and `wordwrap`. A
+  tuple prints as a list.
+- A connection that a logout left without a user may identify again. Moonraker refuses it.
 
-Hardware-specific behavior still needs verification on the configured devices.
-Unit, loopback, pseudo-terminal and temporary-filesystem fixtures do not replace
-that check. The v0.2.1 printer probes exercise ARM32 builds on Cortex-A7 and
-refresh bounded read-load measurements; they do not certify optional hardware
-drivers or other printer models.
+Behavior that depends on hardware still has to be verified on the devices themselves. Unit tests and
+tests on loopback, pseudo-terminals and temporary filesystems do not replace that. The probes of v0.2.1
+on the printer ran ARM32 builds on a Cortex-A7 and repeated the measurements of a limited read load.
+They prove nothing about optional hardware drivers or other printer models.

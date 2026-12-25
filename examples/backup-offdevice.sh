@@ -1,48 +1,101 @@
 #!/usr/bin/env bash
-# Scheduled off-device backup for phobos (operator example).
-# Calls privileged backup API, validates response (mid-print refusals fail non-zero),
-# uploads artifact via .incomplete + rename, and verifies the off-device bytes via
-# pull-back + verify-backup-restore.sh (or remote SHA-256 if PHOBOS_NO_PULLBACK=1).
-# When PHOBOS_DATADIR is set, also bundles non-DB state (config/, logs/, gcodes/,
-# .moonraker.uuid, moonraker.asvc, MQTT secrets, development/announcements,
-# misc/usb.ids, and timelapse/ videos under datadir; live DB excluded; tar -h
-# dereferences symlinked roots) and verifies the uploaded tarball contains config/.
+# Example for operators: back up phobos to another machine on a schedule.
 #
-# Env (keep key file 0600; backup + bundle contain plaintext store secrets):
-#   PHOBOS_API_KEY              privileged API key (takes precedence over _FILE)
-#   PHOBOS_API_KEY_FILE         0600 file holding key (read via temp curl config)
-#   PHOBOS_BACKUP_DEST          scp destination, e.g. user@host:/backups/phobos/
-#   PHOBOS_URL                  daemon base URL (default http://127.0.0.1:7125)
-#   PHOBOS_VERIFY               verifier path (default ../scripts/verify-backup-restore.sh)
-#   PHOBOS_DATADIR              optional datadir for non-DB bundle (else DB-only)
-#   PHOBOS_ALLOW_DB_ONLY=1      required to exit 0 when PHOBOS_DATADIR is unset
-#   PHOBOS_SECRETS_FILE         optional [secrets] secrets_path override outside datadir
-#   PHOBOS_PASSWORD_FILE        optional [mqtt] password_file override outside datadir
-#   PHOBOS_TIMELAPSE_OUTPUT_DIR optional [timelapse] output_path outside datadir (excludes frame*.jpg; requires PHOBOS_DATADIR)
-#   PHOBOS_NO_PULLBACK=1        skip pull-back; compare remote SHA-256 instead
+# The script asks phobos for a database backup through its API, copies the
+# file to another machine, and checks the copy that arrived there. phobos
+# refuses a backup during a print, and the script then exits with an error, so
+# schedule it outside prints. A backup that stays in backup/database/ on the
+# printer helps when the data gets corrupted, but not when the disk is lost or
+# someone with the API key deletes the files. See docs/BACKUP_RESTORE.md.
 #
-# Schedule outside prints (cron or systemd OnCalendar=daily + Persistent=true);
-# alert on non-zero exit. Ensure destination dir is private.
+# To check the copy, the script fetches it back and runs
+# verify-backup-restore.sh on it. A check of the local file alone would not
+# notice a transfer that was cut short.
+#
+# With PHOBOS_DATADIR set, the script also copies the files that the database
+# backup does not contain and that you need to set up a new machine. It sends
+# them as one tar file, the "files bundle", and checks that file too. Both
+# uploads to a remote host use a name that ends in .incomplete and are renamed
+# when complete, so a partial file never has the final name.
+#
+# Settings (environment variables):
+#   PHOBOS_API_KEY_FILE  File with the API key on one line. It must have mode
+#                        0600 or 0400, which the script checks where stat(1)
+#                        is available. The key never appears in a process
+#                        argument: the script passes it to curl in a temporary
+#                        file with mode 0600 and removes that file on exit.
+#   PHOBOS_API_KEY       The API key itself. It wins when both are set.
+#   PHOBOS_BACKUP_DEST   Where to copy to, in scp syntax, for example
+#                        user@host:/backups/phobos/
+#   PHOBOS_URL           Address of phobos (default http://127.0.0.1:7125)
+#   PHOBOS_VERIFY        Path to verify-backup-restore.sh. By default the
+#                        script looks in ../scripts/ next to its own directory,
+#                        so set this when you copy it somewhere else.
+#   PHOBOS_DATADIR       Data directory, for example ~/printer_data. Turns on
+#                        the files bundle: config/, logs/, gcodes/,
+#                        .moonraker.uuid, moonraker.asvc, the MQTT secrets file,
+#                        development/announcements/, misc/ and timelapse/, as
+#                        far as they exist. config/ must exist. The database
+#                        directory is left out. Never tar a running SQLite
+#                        database by hand; the API backup is its consistent
+#                        copy. Links are followed, because Forge-X keeps
+#                        config, logs and gcodes outside the data directory.
+#   PHOBOS_ALLOW_DB_ONLY=1
+#                        Accept a run without PHOBOS_DATADIR. It backs up only
+#                        the database: config/, gcodes/, secrets and finished
+#                        timelapse videos stay on the printer without a copy.
+#                        Without this setting such a run ends with an error.
+#   PHOBOS_SECRETS_FILE  The file of `[secrets] secrets_path`, if you set that
+#                        option. The bundle only finds files named like
+#                        moonraker.secrets by itself. Stored as
+#                        secrets-override/<file name>.
+#   PHOBOS_PASSWORD_FILE The file of `[mqtt] password_file`, if you set that
+#                        option. Stored as password-override/<file name>.
+#   PHOBOS_TIMELAPSE_OUTPUT_DIR
+#                        The directory of `[timelapse] output_path`, if it is
+#                        outside the data directory, as the default ~/timelapse
+#                        is. Stored as timelapse-output/ without the single
+#                        frames (frameNNNNNN.jpg).
+#   PHOBOS_NO_PULLBACK=1 Do not fetch the copy back. Compare the SHA-256 sums on
+#                        both sides instead, which needs sha256sum or shasum on
+#                        the remote host, and check the local file. This is
+#                        weaker: it does not prove that the remote copy opens.
+#
+# PHOBOS_SECRETS_FILE, PHOBOS_PASSWORD_FILE and PHOBOS_TIMELAPSE_OUTPUT_DIR need
+# PHOBOS_DATADIR. Their paths may start with ~, and the run fails when one does
+# not exist. A secrets or password file that is already bundled from the top of
+# the data directory is not added twice.
+#
+# Example for cron, every day at 03:00:
+#   0 3 * * *  PHOBOS_API_KEY_FILE=/path/to/key PHOBOS_BACKUP_DEST=user@host:/backups/phobos/ examples/backup-offdevice.sh
+# With a systemd timer, use OnCalendar=daily and Persistent=true. Have the
+# system tell you when the script exits with an error. Persistent=true only
+# makes sure that the timer ran.
+#
+# The backup and the bundle contain every password and key in plain text. The
+# script sets mode 0600 on its local files. The mode of the remote copies
+# depends on the transfer and the remote umask, so use a private directory
+# there or encrypt the files.
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
 
 fail() { echo "backup-offdevice: $*" >&2; exit 1; }
 
-# POSIX-safe single-quoting for remote `sh`: bash %q output is not valid
-# POSIX sh (it can emit $'..' / \x.. escapes). Quote local words with sq().
+# Quote a word for the remote `sh`. The output of bash %q is not valid POSIX sh,
+# because it can hold $'..' and \x.. escapes.
 sq() { local v=$1; v=${v//\'/\'\\\'\'}; printf "'%s'" "$v"; }
-# Local SHA-256 via GNU sha256sum or BSD/macOS shasum (probed, like the
-# repo's other scripts); prints only the hex digest. `pipefail` (set
-# above) makes a missing/failing tool fail instead of yielding "".
+# Print the SHA-256 of a local file with GNU sha256sum or BSD/macOS shasum.
+# `pipefail` (set above) makes a missing or failing tool an error; without it
+# the result would be empty.
 local_sha256() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1"
     elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- "$1"
     else return 1; fi | awk '{print $1}'
 }
-# Remote SHA-256: probe sha256sum then shasum on the remote host (BSD
-# remotes lack sha256sum). The path travels as a positional parameter
-# ($1) to a fixed `sh -c` program, never parsed by the remote shell.
+# Print the SHA-256 of a remote file. BSD hosts have shasum and no sha256sum. The
+# path is a positional parameter ($1) of a fixed `sh -c` program, so the remote
+# shell never parses it.
 remote_sha256() {
     # shellcheck disable=SC2016 # $1 is the remote sh program's parameter, not local expansion
     local out prog='if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1"; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- "$1"; else exit 127; fi'
@@ -51,23 +104,19 @@ remote_sha256() {
     [[ -n "$out" ]] || return 1
     printf '%s' "$out"
 }
-# Remote mkdir / mv are passed a whole fixed command with every path
-# single-quoted by sq() for POSIX sh (safe: no expansion inside '...').
+# sq() puts every path of these commands in single quotes, where the remote shell
+# expands nothing.
 remote_mkdir() { ssh "${SSH_OPTS[@]}" -- "$remote_host" "mkdir -p -- $(sq "$1")"; }
 remote_mv() { ssh "${SSH_OPTS[@]}" -- "$remote_host" "mv -f -- $(sq "$1") $(sq "$2")"; }
 
-# Resolve the key without ever putting it in a process argument:
-# PHOBOS_API_KEY_FILE is the cron/systemd path (a 0600 file); a bare
-# PHOBOS_API_KEY is still accepted for interactive use. The key goes
-# into a mktemp curl config (0600, removed on exit) passed with -K.
+# Other users can read process arguments, so the key goes to curl in a mktemp
+# config file (0600, removed on exit) with -K. PHOBOS_API_KEY_FILE is meant for
+# cron and systemd, PHOBOS_API_KEY for interactive use.
 api_key=""
 if [[ -n "${PHOBOS_API_KEY_FILE:-}" ]]; then
     [[ -f "$PHOBOS_API_KEY_FILE" ]] || fail "PHOBOS_API_KEY_FILE not found: $PHOBOS_API_KEY_FILE"
-    # Owner-only check; a 0644 key file is readable by every local
-    # user, so refuse it loudly rather than sending it over loopback
-    # as if it were secret. GNU stat uses -c %a, BSD/macOS stat -f %Lp
-    # (probe both, like verify-backup-restore.sh, so the guard is not
-    # silently skipped on BSD/macOS hosts).
+    # Refuse a key file that other local users can read. GNU stat uses -c %a,
+    # BSD/macOS stat -f %Lp.
     if key_mode="$(stat -c %a -- "$PHOBOS_API_KEY_FILE" 2>/dev/null || stat -f %Lp -- "$PHOBOS_API_KEY_FILE" 2>/dev/null)"; then
         case "$key_mode" in
             600|400) ;;
@@ -75,30 +124,28 @@ if [[ -n "${PHOBOS_API_KEY_FILE:-}" ]]; then
         esac
     fi
     IFS= read -r api_key < "$PHOBOS_API_KEY_FILE" || [[ -n "$api_key" ]] || fail "cannot read PHOBOS_API_KEY_FILE: $PHOBOS_API_KEY_FILE"
-    # Trim surrounding whitespace/newline from the file's single line.
+    # Trim whitespace around the key.
     api_key="${api_key#"${api_key%%[![:space:]]*}"}"
     api_key="${api_key%"${api_key##*[![:space:]]}"}"
 fi
 [[ -n "${PHOBOS_API_KEY:-}" ]] && api_key="$PHOBOS_API_KEY"
 [[ -n "$api_key" ]] || fail "PHOBOS_API_KEY or PHOBOS_API_KEY_FILE is required (privileged API key; keep the key file 0600)"
 [[ -n "${PHOBOS_BACKUP_DEST:-}" ]] || fail "PHOBOS_BACKUP_DEST is required (e.g. user@host:/backups/phobos/)"
-# Refuse a silent database-only run early when a datadir-scoped knob was
-# configured without PHOBOS_DATADIR (the bundle those knobs feed would
-# never be built, and the operator thinks renders/secrets are covered).
+# These three settings only add to the files bundle, and without PHOBOS_DATADIR
+# there is none. Stop now, or the operator would believe that the files are
+# backed up.
 if [[ -z "${PHOBOS_DATADIR:-}" && ( -n "${PHOBOS_SECRETS_FILE:-}" || -n "${PHOBOS_PASSWORD_FILE:-}" || -n "${PHOBOS_TIMELAPSE_OUTPUT_DIR:-}" ) ]]; then
   fail "PHOBOS_SECRETS_FILE/PHOBOS_PASSWORD_FILE/PHOBOS_TIMELAPSE_OUTPUT_DIR set but PHOBOS_DATADIR is unset; no files bundle will be built and those files are NOT backed up"
 fi
-# Bound every network leg: an unbounded ssh/scp against a hung host
-# would hold the cron/systemd slot forever, and each later missed run
-# is silent. Connect timeout covers TCP/auth stalls; the outer
-# schedule should also set a job timeout (systemd TimeoutStartSec /
-# cron `timeout`) for the bulk transfer itself.
+# Without a limit, ssh or scp to a host that hangs would block this run and every
+# later one. ConnectTimeout covers the connection and the login. Also set a time
+# limit for the whole job, which covers the transfer: TimeoutStartSec in systemd,
+# or `timeout` in cron.
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=15)
 SCP_OPTS=(-o BatchMode=yes -o ConnectTimeout=15)
 curl_cfg="$(mktemp)" || fail "cannot create temp curl config"
-# Install the cleanup trap before writing the key: every fail() exit
-# after this point (bad verifier, refused backup, ...) must remove the
-# key-bearing config, not only exits after the later remote-copy setup.
+# Set the trap before the key is written, so that every later exit removes the
+# file with the key.
 remote_copy=""
 bundle_dir=""
 cleanup() {
@@ -109,8 +156,8 @@ cleanup() {
 }
 trap cleanup EXIT
 chmod 0600 "$curl_cfg" || fail "cannot restrict $curl_cfg to 0600"
-# curl config syntax: header = "Name: value"; quote the value, escape
-# embedded quotes/backslashes (keys are hex-like, but do not trust it).
+# In a curl config file (header = "Name: value"), quotes and backslashes in the
+# value need a backslash.
 escaped_key="${api_key//\\/\\\\}"
 escaped_key="${escaped_key//\"/\\\"}"
 printf 'header = "X-Api-Key: %s"\n' "$escaped_key" > "$curl_cfg" || fail "cannot write curl config"
@@ -144,7 +191,8 @@ except (AttributeError, KeyError, TypeError, ValueError):
 backup_path="$(result_field backup_path)"
 [[ -n "$backup_path" && -f "$backup_path" ]] || fail "backup API returned no usable backup_path: $response"
 prune_failed="$(result_field prune_failed)"
-# Copy first: a retention delete that fails must not cost the off-device copy.
+# When phobos could not delete an old backup, still copy the new one first. The
+# script reports the failure at the end.
 [[ -z "$prune_failed" ]] || echo "backup-offdevice: warning: local prune failed: $prune_failed" >&2
 
 chmod 0600 "$backup_path" || fail "cannot restrict $backup_path to 0600"
@@ -154,9 +202,9 @@ dest_file="${PHOBOS_BACKUP_DEST%/}/$base_name"
 
 remote_copy="$(mktemp)" || fail "cannot create temp verification copy"
 
-# Upload via a remote .incomplete + rename so a partial transfer never
-# appears under the final name; scp to a local path (no colon) is a
-# plain copy and skips the remote dance.
+# Upload under a name that ends in .incomplete and rename it afterwards, so that
+# a partial file never has the final name. A destination without a colon is a
+# local path and gets a plain copy.
 case "$PHOBOS_BACKUP_DEST" in
   *:*)
     remote_host="${PHOBOS_BACKUP_DEST%%:*}"
@@ -175,7 +223,7 @@ case "$PHOBOS_BACKUP_DEST" in
     ;;
 esac
 
-# Verify what actually arrived off-device, not the local original.
+# Check the file that arrived, not the local original.
 if [[ -z "${PHOBOS_NO_PULLBACK:-}" ]]; then
   case "$dest_file" in
     *:*)
@@ -208,12 +256,11 @@ else
     || fail "backup verification failed: $backup_path"
 fi
 
-# Optional files bundle: config/logs/content/dev-feeds/small datadir
-# files database backup does not cover. Skips the live database dir, backup dir
-# (already copied above), caches and timelapse *frames* (regenerable /
-# ephemeral; see docs/BACKUP_RESTORE.md state inventory). Rendered
-# timelapse videos kept under the datadir (e.g. output_path:
-# timelapse/) ARE bundled: they are finished user data, not frames.
+# Files bundle: what the database backup does not cover. It leaves out the
+# database directory, the backup directory (copied above), caches and single
+# timelapse frames, which can be made again (see the list of state in
+# docs/BACKUP_RESTORE.md). Finished timelapse videos in the data directory are
+# user data and are included.
 if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
   [[ -d "$PHOBOS_DATADIR" ]] || fail "PHOBOS_DATADIR is not a directory: $PHOBOS_DATADIR"
   bundle_dir="$(mktemp -d)"
@@ -226,19 +273,16 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
       echo "backup-offdevice: warning: $PHOBOS_DATADIR/$bundle_member missing; omitting from files bundle" >&2
     fi
   done
-  # config/ is the irreplaceable member (moonraker.conf lives there or in
-  # the directory named by --config). Fail before tar/upload, not after
-  # the bundle lands off-device under its final name.
+  # Nothing can recreate config/, which holds moonraker.conf unless --config
+  # names another directory. Fail before the bundle is uploaded.
   [[ -e "$PHOBOS_DATADIR/config" ]] \
     || fail "files bundle: $PHOBOS_DATADIR/config missing; refusing to ship a bundle without config/ (point PHOBOS_DATADIR at the real datadir, or bundle the --config directory separately)" 
   if [[ -e "$PHOBOS_DATADIR/moonraker.asvc" ]]; then
     bundle_tar_members+=(moonraker.asvc)
   fi
-  # MQTT secrets file: name has a dot in it; glob avoids hard-coding
-  # the credential filename literal in tooling logs while still
-  # bundling it when present (it is secret-bearing like the database).
-  # The default name matches both globs, so dedupe by basename: a
-  # repeated tar member would silently double-store the file.
+  # MQTT secrets file. The pattern keeps the literal file name out of tool logs.
+  # The default name matches both patterns, so take only the first match, or tar
+  # would store the file twice.
   seen_secret=0
   for secret_file in "$PHOBOS_DATADIR"/moonraker.*cr*ts "$PHOBOS_DATADIR"/moonraker.*cret*; do
     [[ -e "$secret_file" ]] || continue
@@ -248,8 +292,8 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
   done
   staged_overrides=()
   timelapse_output_staged=0
-  # Bundle configured [secrets] secrets_path and [mqtt] password_file
-  # overrides by basename so a restore can put them back at their paths.
+  # Store the files of [secrets] secrets_path and [mqtt] password_file under
+  # their own names, so that a restore can put them back.
   for override_dir in secrets-override password-override; do
     case "$override_dir" in
       secrets-override) override_env=PHOBOS_SECRETS_FILE ;;
@@ -267,7 +311,7 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
       || fail "$override_env is not a file: $override_path"
     override_abs="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' -- "$override_src")" \
       || fail "cannot resolve $override_env: $override_path"
-    # Only regular top-level members can already cover the override.
+    # Skip a file that is already in the bundle from the top of the datadir.
     for bundle_member in "${bundle_tar_members[@]}"; do
       [[ "$bundle_member" != */* ]] || continue
       [[ -f "$PHOBOS_DATADIR/$bundle_member" ]] || continue
@@ -283,10 +327,9 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
       || fail "cannot stage $override_env into bundle: $override_path"
     staged_overrides+=("$override_dir")
   done
-  # [timelapse] output_path outside the datadir (default ~/timelapse):
-  # symlink into the bundle staging area as timelapse-output/ so the
-  # finished renders are captured; frames stay excluded below. -h on
-  # the append dereferences the link.
+  # For a [timelapse] output_path outside the datadir (default ~/timelapse), put
+  # a link named timelapse-output/ in the staging directory. tar -h below
+  # follows it and leaves the single frames out.
   if [[ -n "${PHOBOS_TIMELAPSE_OUTPUT_DIR:-}" ]]; then
     timelapse_output_src="$PHOBOS_TIMELAPSE_OUTPUT_DIR"
     # shellcheck disable=SC2088 # pattern below matches a literal leading ~, it does not expand
@@ -300,21 +343,20 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
       || fail "cannot stage PHOBOS_TIMELAPSE_OUTPUT_DIR into bundle: $PHOBOS_TIMELAPSE_OUTPUT_DIR"
     timelapse_output_staged=1
   fi
-  # Timelapse renders under the datadir: bundle the finished videos
-  # and frame archives, but never frameNNNNNN.jpg capture frames
-  # mid-print (regenerable, ephemeral, up to ~136 MiB). The excludes
-  # are member-scoped so other frames elsewhere stay covered. Abort
-  # on tar read errors (a file vanishing mid-print) rather than
-  # shipping a silently short bundle.
+  # Bundle finished videos and frame archives in the datadir, but not the
+  # frameNNNNNN.jpg files of a running capture, which can take up to about 136 MiB.
+  # The exclude names timelapse/, so frames elsewhere are kept. When tar cannot
+  # read a file, for example because it was deleted during a print, the run
+  # fails; the bundle would be incomplete.
   if [[ -d "$PHOBOS_DATADIR/timelapse" ]]; then
     bundle_tar_members+=(timelapse)
   fi
   [[ ${#bundle_tar_members[@]} -gt 0 ]] \
     || fail "files bundle: nothing to bundle under $PHOBOS_DATADIR (no config/, logs/, gcodes/, .moonraker.uuid, moonraker.asvc, MQTT secrets, development/announcements, misc/, or timelapse/)"
-  # Only the listed members are archived, so database/ and backup/ stay out
-  # without an exclude; one would also drop config/backup or gcodes/backup.
-  # -h: dereference symlinked roots (Forge-X config/logs/gcodes point
-  # outside the datadir) so the bundle holds real content.
+  # tar only gets the listed members, so database/ and backup/ need no exclude.
+  # One would also drop config/backup or gcodes/backup.
+  # -h follows links, because on Forge-X config, logs and gcodes point outside
+  # the datadir.
   tar -h -C "$PHOBOS_DATADIR" \
       --exclude='timelapse/frame*.jpg' \
       --exclude='*.db-wal' --exclude='*.db-shm' \
@@ -333,9 +375,8 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
       || fail "files bundle append of timelapse-output failed"
   fi
   chmod 0600 "$bundle/files-$stamp.tar" || fail "cannot restrict files bundle to 0600"
-  # Fail fast, before anything ships off-device: the local tar must list
-  # readable and hold config/ content. The post-upload pull-back check
-  # below still verifies what actually arrived.
+  # Before the upload, check that the local tar can be read and contains
+  # config/. The check after the upload is for the copy that arrived.
   local_bundle_listing="$(tar -tf "$bundle/files-$stamp.tar" 2>/dev/null)" \
     || fail "files bundle is not a readable tar before upload: files-$stamp.tar"
   case "$local_bundle_listing" in
@@ -354,11 +395,10 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
         || fail "files bundle copy failed"
       ;;
   esac
-  # Verify the bundle that actually arrived, like the database copy:
-  # pull it back (or checksum it remotely) and require it to list as a
-  # readable tar holding a config/ member. A truncated transfer that
-  # lands as a short tar must fail the schedule, not read as success.
-  # Reuse the database copy's temp file: the trap removes only that one.
+  # Check the bundle that arrived, like the database copy: fetch it back, or
+  # compare its checksum, and require a readable tar with config/ in it.
+  # Use the temporary file of the database copy, because the trap removes only
+  # that one.
   bundle_copy="$remote_copy"
   bundle_name="files-$stamp.tar"
   if [[ -z "${PHOBOS_NO_PULLBACK:-}" ]]; then
@@ -390,8 +430,8 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
         fail "PHOBOS_NO_PULLBACK needs an ssh destination (host:path) for the bundle checksum"
         ;;
     esac
-    # The remote bytes match by checksum; listing the local original
-    # proves the tar structure without a pull-back.
+    # The checksum showed that both files are the same, so listing the local one
+    # is enough.
     bundle_listing="$(tar -tf "$bundle/files-$stamp.tar" 2>/dev/null)" \
       || fail "files bundle is not a readable tar: $bundle_name"
   fi
@@ -399,13 +439,11 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
     *$'\n'"config/"*|config/*) ;;
     *) fail "off-device files bundle does not hold config/: $bundle_name" ;;
   esac
-  echo "backup-offdevice: files bundle files-$stamp.tar copied and verified (config/logs/content/dev-feeds/timelapse/small datadir files; database excluded; use the API backup)"
+  echo "backup-offdevice: files bundle files-$stamp.tar copied and verified (it does not contain the database, which has its own backup)"
 else
-  # Database-only run: config/, gcodes/, logs/, MQTT secrets/password and
-  # timelapse renders on this host are NOT in the off-device copy. An
-  # operator scheduling this script without PHOBOS_DATADIR must not read
-  # the OK line below as "the printer is backed up". Refuse unless the
-  # operator explicitly opted into database-only (PHOBOS_ALLOW_DB_ONLY=1).
+  # Only the database was copied. The OK line below would look like a full
+  # backup, so end with an error unless the operator accepted this with
+  # PHOBOS_ALLOW_DB_ONLY=1.
   if [[ -z "${PHOBOS_ALLOW_DB_ONLY:-}" ]]; then
     fail "PHOBOS_DATADIR unset: only the database was copied off-device; config/, gcodes/, logs/, secrets/password and timelapse renders on this host are NOT backed up (set PHOBOS_DATADIR to bundle them, or PHOBOS_ALLOW_DB_ONLY=1 to accept a database-only backup)"
   fi

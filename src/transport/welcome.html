@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en" class="{{theme}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>phobos status</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'%3E%3Ccircle cx='100' cy='100' r='100' fill='%237db0dc'/%3E%3Cellipse cx='118' cy='86' rx='38' ry='32' fill='%2314110f'/%3E%3C/svg%3E">
+<style>
+/* Colors of the project's website. The sky is the state: sunset blue is fine, daylight
+   needs attention, night has no contact. */
+html {
+  --sky: #7db0dc;
+  --disc: #fff6dc;
+  --ink: #14110f;
+  --ground: #d9a77f;
+  --text: #14110f;
+  --edge: clamp(1.25rem, 4vw, 3.5rem);
+  --d: min(88vw, 58vh, 36rem);
+  background: var(--ground);
+  color: var(--text);
+  font: 1.0625rem / 1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  text-size-adjust: 100%;
+}
+.day {
+  --sky: #d9a77f;
+  --ground: #8a4f2c;
+  --text: #fff6dc;
+}
+.night {
+  --sky: #12234f;
+  --disc: #22407f;
+  --ink: #fff6dc;
+  --ground: #14110f;
+  --text: #fff6dc;
+}
+body {
+  margin: 0;
+}
+header,
+main > div,
+footer {
+  padding: 1.5rem var(--edge) 2.5rem;
+}
+header {
+  overflow: hidden;
+  background: var(--sky);
+  color: var(--ink);
+}
+svg {
+  display: block;
+  fill: currentColor;
+}
+.name {
+  position: relative;
+  z-index: 1;
+  width: 7rem;
+}
+.transit {
+  width: var(--d);
+  margin: -2.25rem calc(var(--d) * -.1) calc(var(--d) * -.33) auto;
+  overflow: visible;
+}
+.transit circle {
+  fill: var(--disc);
+}
+.transit use {
+  fill: #14110f;
+}
+h1,
+h2 {
+  margin: 0;
+  letter-spacing: -.03em;
+  line-height: 1.1;
+  text-wrap: balance;
+}
+h1 {
+  position: relative;
+  max-width: 13em;
+  font-size: clamp(2.5rem, 7.2vw, 5.75rem);
+  font-weight: 800;
+}
+h2 {
+  margin-bottom: 1rem;
+  font-size: 1.75rem;
+}
+p {
+  max-width: 38rem;
+  margin: 1.25rem 0 0;
+  text-wrap: pretty;
+}
+a {
+  color: inherit;
+  text-underline-offset: .2em;
+}
+:focus-visible {
+  outline: 3px solid;
+  outline-offset: 3px;
+}
+code,
+pre {
+  font: .9em / 1.5 ui-monospace, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+pre,
+blockquote {
+  max-width: 36rem;
+  margin: 1.25rem 0 0;
+  padding-left: 1rem;
+  border-left: 5px solid;
+  overflow-wrap: anywhere;
+}
+pre {
+  white-space: pre-wrap;
+}
+b,
+small {
+  display: block;
+}
+.again {
+  display: inline-block;
+  margin-top: 1.5rem;
+  padding: .75rem 1.5rem;
+  border-radius: 9rem;
+  background: var(--ink);
+  color: var(--sky);
+  font-weight: 600;
+  text-decoration: none;
+}
+main > div {
+  display: grid;
+  gap: 2.5rem;
+  padding-top: 2.5rem;
+}
+dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: 1.25rem 2.5rem;
+  margin: 0;
+}
+dd {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+small {
+  font-size: 1rem;
+  font-weight: 400;
+}
+ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+li {
+  max-width: 48rem;
+  padding: .75rem 0;
+  border-top: 2px solid;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+footer {
+  padding-top: 0;
+}
+footer a {
+  display: inline-block;
+  padding: .625rem 1.5rem .625rem 0;
+}
+a:hover {
+  text-decoration: underline .16em;
+}
+footer p {
+  margin-top: .75rem;
+  font-size: .9375rem;
+}
+@media (min-width: 48rem) {
+  .transit {
+    margin-right: 4vw;
+  }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+<svg class="name" viewBox="0 -88 1270 376" role="img" aria-label="phobos"><defs><path id="m" d="M37.1 0.5C37.2-2.1 37.3-4.8 37-7.4S36.5-12.9 35.3-15.2S32.1-19.7 30.2-21.4S25.8-24.4 23.6-25.6S19.2-28 17-28.9S12.4-30.1 10.1-30.6S5.7-31.4 3.4-31.7S-1.1-32.5-3.4-32.4S-8.1-31.9-10.3-31.2S-14.5-29.3-16.5-28.1S-20.4-25.6-22.1-24.2S-25.5-21-27.1-19.2S-30.2-15.7-31.7-13.7S-35-9.6-36.3-7.2S-38.8-2.2-39.1 0.5S-39 6.1-38.1 8.6S-35.4 13.5-33.7 15.5S-29.8 19.1-27.9 20.8S-24.4 24.1-22.5 25.5S-18.9 28.6-16.8 29.7S-12.5 31.6-10.2 32.1S-5.6 32.5-3.3 32.4S1.1 31.9 3.3 31.6S7.6 31 9.8 30.5S14.2 29.5 16.3 28.6S20.1 26.2 21.9 24.7S25 21.5 26.7 19.8S30.5 16.7 32 14.7S35.2 10.5 36.1 8.1S36.9 3.1 37.1 0.5Z"/><mask id="k"><path fill="#fff" d="M0-88h1270v376H0z"/><use href="#m" x="75" y="111"/><use href="#m" x="526" y="104"/><use href="#m" x="762" y="96"/><use href="#m" x="987" y="89"/></mask></defs>
+<path mask="url(#k)" d="M0 100A100 100 0 1 1 62 192.5V288H0ZM219-88H281V7.5A100 100 0 0 1 419 100V197H360.1V162.5C360.1 159.7 360.3 156.8 359.7 154S358.1 148.4 356.4 146.2S352 142.3 349.8 140.7S345.1 137.9 342.7 136.8S337.9 134.9 335.5 134.3S330.7 133.5 328.3 133.1S323.5 132.2 321 132.1S316 132.3 313.7 133S309.1 134.9 306.9 136.1S302.8 138.7 300.9 140.3S297.3 143.7 295.6 145.6S292.3 149.4 290.7 151.6S287.1 156.1 285.9 158.7S283.8 164.4 283.8 167.2V197H219ZM653-88H715V7.5A100 100 0 1 1 653 100ZM1254.2 46H1171A15 15 0 0 0 1171 76H1267.1A100 100 0 0 1 1082.3 148H1169A15 15 0 0 0 1169 118H1071.6A100 100 0 0 1 1254.2 46ZM434 100a100 100 0 1 1 200 0a100 100 0 1 1-200 0ZM862 100a100 100 0 1 1 200 0a100 100 0 1 1-200 0Z"/></svg>
+<svg class="transit" viewBox="0 0 200 200" aria-hidden="true"><circle cx="100" cy="100" r="100"/><use href="#m" transform="translate({{moon}})"/></svg>
+{{state}}
+</header>
+<div>
+{{details}}
+</div>
+</main>
+<footer>
+<a href="https://maci0.github.io/phobos/">Website</a>
+<a href="https://github.com/maci0/phobos/tree/main/docs">Documentation</a>
+<a href="https://github.com/maci0/phobos/issues">Report a problem</a>
+<p>The picture is to scale. The moon is phobos v0.2.3 with 4,512 KiB of memory, the disc is Moonraker with 37,536 KiB, both idle on the same printer in October 2026.</p>
+</footer>
+</body>
+</html>

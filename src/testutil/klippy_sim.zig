@@ -2,11 +2,13 @@
 //!
 //! Runs as an owned task with a `std.Io.Threaded` backend, creates a
 //! Unix-domain socket, accepts a single connection, and speaks the
-//! \x03-delimited JSON-RPC 2.0 protocol that the real Klippy uses.  The
+//! \x03-delimited JSON-RPC 2.0 protocol that the real Klippy uses. The
 //! simulator answers the bridge handshake (`info` polls, `objects/subscribe`,
 //! `objects/list` without `pause_resume`, `objects/query`,
-//! `gcode/subscribe_output`), then answers gcode, print and query requests with
-//! fixed results. It never pushes unsolicited status.
+//! `list_endpoints`, `gcode/subscribe_output`), then answers gcode, print and
+//! query requests and its own endpoint `sim/echo` with fixed results. It pushes
+//! status only for the object `sim_changing`, before and after it answers the
+//! subscription.
 //!
 //! Usage:
 //!   var sim = try KlippySim.init(alloc, ".zig-cache/tmp/<sub_path>/klippy.sock");
@@ -41,7 +43,7 @@ pub const KlippySim = struct {
 
     task: ?Io.Future(void) = null,
 
-    /// Atomic flags for synchronisation with the test thread.
+    /// Atomic flags for synchronization with the test thread.
     ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -260,6 +262,8 @@ pub const KlippySim = struct {
                 "\"result\":{\"eventtime\":1.0,\"status\":{\"heaters\":{\"available_sensors\":[],\"available_monitors\":[]}}}"
             else if (std.mem.eql(u8, request.method, "objects/list"))
                 "\"result\":{\"objects\":[\"webhooks\",\"display_status\",\"virtual_sdcard\"]}"
+            else if (std.mem.eql(u8, request.method, "list_endpoints"))
+                "\"result\":{\"endpoints\":[\"emergency_stop\",\"gcode/script\",\"register_remote_method\",\"sim/echo\"]}"
             else if (std.mem.eql(u8, request.method, "gcode/subscribe_output")) gcode: {
                 gcode_done = true;
                 break :gcode "\"result\":{}";
@@ -301,6 +305,12 @@ pub const KlippySim = struct {
                     "\"result\":{\"eventtime\":2,\"status\":{\"sim_changing\":{\"value\":2}}}"
                 else
                     "\"result\":{\"eventtime\":1,\"status\":{}}"
+            else if (std.mem.eql(u8, request.method, "sim/echo"))
+                "\"result\":{\"echo\":true}"
+            else if (std.mem.eql(u8, request.method, "objects/query") and request.params.objects == null)
+                "\"error\":{\"error\":\"WebRequestError\",\"message\":\"Missing Argument [objects]\"}"
+            else if (std.mem.eql(u8, request.method, "objects/query") and request.params.objects.? == .object and request.params.objects.?.object.contains("mcu"))
+                "\"result\":{\"eventtime\":2,\"status\":{\"mcu\":{\"mcu_version\":\"sim\",\"freq\":1}}}"
             else if (std.mem.eql(u8, request.method, "objects/query") or std.mem.eql(u8, request.method, "register_remote_method"))
                 "\"result\":null"
             else

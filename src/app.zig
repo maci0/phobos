@@ -195,7 +195,18 @@ const klippy_remote_methods = feather_updates_component.remote_methods ++ timela
     "publish_mqtt_topic",
     "notify",
     "paneldue_beep",
+    "pause_job_queue",
+    "start_job_queue",
+    "shutdown_machine",
+    "reboot_machine",
 };
+
+/// The JSON-RPC methods of remote methods that go by another name.
+const remote_method_targets: std.StaticStringMap([]const u8) = .initComptime(.{
+    .{ "publish_mqtt_topic", "server.mqtt.publish_mqtt_topic" },
+    .{ "shutdown_machine", "machine.shutdown" },
+    .{ "reboot_machine", "machine.reboot" },
+});
 
 /// Klippy `RemoteHandler`, run on the Klippy reader under Core. Queues the
 /// call for `remoteWorker`.
@@ -340,8 +351,8 @@ fn paneldueBeep(ctx: *anyopaque, params: std.json.Value, _: std.mem.Allocator) !
 
 /// The JSON-RPC request for Klipper remote method `method`, gpa-owned, or
 /// null for an unknown method or a `set_device_power` state Moonraker ignores.
-/// `publish_mqtt_topic` maps to `server.mqtt.publish_mqtt_topic`; the others,
-/// Feather's included, keep their names and kwargs.
+/// Names outside `remote_method_targets`, Feather's included, are kept, and so
+/// are the kwargs.
 fn remoteMethodRequest(alloc: std.mem.Allocator, method: []const u8, params: std.json.Value) error{OutOfMemory}!?[]u8 {
     const kwargs: std.json.Value = if (params == .object) params else .{ .object = .empty };
     if (std.mem.eql(u8, method, "set_device_power")) {
@@ -350,7 +361,7 @@ fn remoteMethodRequest(alloc: std.mem.Allocator, method: []const u8, params: std
         if (device != .string) return null;
     }
     if (!contains(&(klippy_remote_methods ++ timelapse_component.internal_methods), method)) return null;
-    const target = if (std.mem.eql(u8, method, "publish_mqtt_topic")) "server.mqtt.publish_mqtt_topic" else method;
+    const target = remote_method_targets.get(method) orelse method;
     return try std.json.Stringify.valueAlloc(alloc, .{ .jsonrpc = "2.0", .method = target, .params = kwargs }, .{});
 }
 
@@ -757,7 +768,6 @@ pub const App = struct {
             .store = db_ctx.store,
             .bus = bus,
             .io = null,
-            .job_user = "No User",
             .gpa = alloc,
         };
 
@@ -975,6 +985,8 @@ pub const App = struct {
         // can proxy requests through the Unix-domain socket bridge.
         printer_ctx.klippy = klippy_ctx;
         printer_ctx.job_state = job_state_ctx;
+        klippy_ctx.on_endpoints = printer_component.addEndpoints;
+        klippy_ctx.on_endpoints_ctx = printer_ctx;
 
         // Wire Klippy dispatch into the job queue so it can start/pause prints.
         job_queue_ctx.setKlippyDispatch(@ptrCast(klippy_ctx), &jobQueueKlippyDispatch);
@@ -983,6 +995,13 @@ pub const App = struct {
         job_queue_ctx.file_check_ctx = file_ctx;
         job_queue_ctx.printing_check = JobStateCtx.isActiveErased;
         job_queue_ctx.printing_ctx = job_state_ctx;
+        job_queue_ctx.on_started = struct {
+            fn started(ctx: *anyopaque, user: ?[]const u8) void {
+                const history: *HistoryCtx = @ptrCast(@alignCast(ctx));
+                history.setJobUser(user);
+            }
+        }.started;
+        job_queue_ctx.on_started_ctx = history_ctx;
         server_misc_ctx.printing_check = JobStateCtx.isActiveErased;
         server_misc_ctx.printing_ctx = job_state_ctx;
         server_misc_ctx.update_busy = &update_ctx.busy;
@@ -1139,20 +1158,20 @@ pub const App = struct {
         if (try optional(cfg.getInt("server", "max_websocket_connections"))) |n| {
             // Present-but-non-positive is a startup error, not a silent
             // default: 0 would refuse every WebSocket.
-            if (n <= 0) return error.InvalidValue;
-            self.max_websocket_connections = std.math.cast(usize, n) orelse return error.InvalidValue;
+            if (n <= 0) return cfg.refuse("server", "max_websocket_connections", error.InvalidValue);
+            self.max_websocket_connections = std.math.cast(usize, n) orelse return cfg.refuse("server", "max_websocket_connections", error.InvalidValue);
         }
         if (try optional(cfg.getInt("server", "http_header_timeout"))) |n| {
             // Seconds, bounded: below 1 s would race real clients, above the
             // old 3600 s Tornado default reopens the slow-loris pin. A
             // present-but-out-of-range value fails startup like every other
             // validated key; silently keeping the default inverts intent.
-            if (n < 1 or n > 3600) return error.InvalidValue;
+            if (n < 1 or n > 3600) return cfg.refuse("server", "http_header_timeout", error.InvalidValue);
             self.http_header_timeout = .fromSeconds(@intCast(n));
         }
         if (try optional(cfg.getInt("server", "http_body_timeout"))) |n| {
             // Same bounds rationale as http_header_timeout.
-            if (n < 1 or n > 3600) return error.InvalidValue;
+            if (n < 1 or n > 3600) return cfg.refuse("server", "http_body_timeout", error.InvalidValue);
             self.http_body_timeout = .fromSeconds(@intCast(n));
         }
 
@@ -1170,18 +1189,18 @@ pub const App = struct {
         // System provider for machine.services.* ([machine] provider): selects
         // systemctl vs supervisorctl vs in-memory. Default stays systemd_dbus.
         if (cfg.get("machine", "provider")) |p| {
-            if (machine_component.parseProvider(p) == null) return error.InvalidValue;
+            if (machine_component.parseProvider(p) == null) return cfg.refuse("machine", "provider", error.InvalidValue);
             try self.machine_ctx.setProvider(p);
         }
-        if (cfg.get("machine", "supervisord_config_path")) |path| try self.machine_ctx.setSupervisordConfigPath(path);
+        if (cfg.get("machine", "supervisord_config_path")) |path| self.machine_ctx.setSupervisordConfigPath(path) catch |err| return cfg.refuse("machine", "supervisord_config_path", err);
         // Forge-X `[machine] script_path` is the directory SimpleProvider runs.
         // reboot and shutdown stay no-ops; this path is only a service script.
-        if (cfg.get("machine", "script_path")) |p| try self.machine_ctx.setScriptPath(p);
+        if (cfg.get("machine", "script_path")) |p| self.machine_ctx.setScriptPath(p) catch |err| return cfg.refuse("machine", "script_path", err);
         if (try optional(cfg.getFloat("machine", "script_timeout"))) |t| {
             // `t <= 0` is false for NaN, so finiteness needs its own gate:
             // NaN would become a 0ns deadline (instant kill) and +inf a
             // year-long one.
-            if (!std.math.isFinite(t) or t <= 0) return error.InvalidValue;
+            if (!std.math.isFinite(t) or t <= 0) return cfg.refuse("machine", "script_timeout", error.InvalidValue);
             self.machine_ctx.script_timeout_s = t;
         }
 
@@ -1220,21 +1239,23 @@ pub const App = struct {
             // not a silently-kept default, for the same reason.
             if (try optional(cfg.getInt("authorization", "login_timeout"))) |days| {
                 // Bound to avoid i64 overflow in `days * 86400` and `now + exp`.
-                if (days <= 0 or days > 365_000) return error.InvalidValue;
+                if (days <= 0 or days > 365_000) return cfg.refuse("authorization", "login_timeout", error.InvalidValue);
                 self.auth_ctx.login_timeout_days = days;
+            }
+            if (try optional(cfg.getInt("authorization", "max_login_attempts"))) |attempts| {
+                if (attempts <= 0) return cfg.refuse("authorization", "max_login_attempts", error.InvalidValue);
+                self.auth_ctx.max_login_attempts = std.math.lossyCast(u32, attempts);
             }
             // default_source names the source assumed at login when the
             // request omits one; an empty present value fails startup like
             // the other present-but-invalid values above.
             if (cfg.get("authorization", "default_source")) |src| {
-                try self.auth_ctx.setDefaultSource(src);
+                self.auth_ctx.setDefaultSource(src) catch |err| return cfg.refuse("authorization", "default_source", err);
             }
-            if (cfg.get("authorization", "trusted_clients")) |raw| {
-                // Fail fast like the neighbouring security keys: a present
-                // value with no usable entry must not silently install an
-                // empty trust table (or keep a stale one) behind a warning.
-                try self.auth_ctx.setTrustedClients(raw);
-            }
+            // As in Moonraker the section without this option trusts nobody.
+            // A value with no usable entry fails startup.
+            self.auth_ctx.setTrustedClients(cfg.get("authorization", "trusted_clients") orelse "") catch |err|
+                return cfg.refuse("authorization", "trusted_clients", err);
         }
 
         // Also without its section: Moonraker and Klipper have built-in sources.
@@ -1258,14 +1279,14 @@ pub const App = struct {
             // 0 is Moonraker's "keep default" sentinel (conformance configs
             // use it); a negative present value is a startup error.
             if (try optional(cfg.getInt("data_store", "gcode_store_size"))) |n| {
-                if (n < 0) return error.InvalidValue;
-                if (n > 0) self.data_store_ctx.setGcodeStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err|
-                    return if (err == error.InvalidCapacity) error.InvalidValue else err;
+                if (n < 0) return cfg.refuse("data_store", "gcode_store_size", error.InvalidValue);
+                if (n > 0) self.data_store_ctx.setGcodeStoreSize(std.math.cast(usize, n) orelse return cfg.refuse("data_store", "gcode_store_size", error.InvalidValue)) catch |err|
+                    return cfg.refuse("data_store", "gcode_store_size", if (err == error.InvalidCapacity) error.InvalidValue else err);
             }
             if (try optional(cfg.getInt("data_store", "temperature_store_size"))) |n| {
-                if (n < 0) return error.InvalidValue;
-                if (n > 0) self.data_store_ctx.setTemperatureStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err|
-                    return if (err == error.InvalidCapacity) error.InvalidValue else err;
+                if (n < 0) return cfg.refuse("data_store", "temperature_store_size", error.InvalidValue);
+                if (n > 0) self.data_store_ctx.setTemperatureStoreSize(std.math.cast(usize, n) orelse return cfg.refuse("data_store", "temperature_store_size", error.InvalidValue)) catch |err|
+                    return cfg.refuse("data_store", "temperature_store_size", if (err == error.InvalidCapacity) error.InvalidValue else err);
             }
         }
 
@@ -1280,16 +1301,16 @@ pub const App = struct {
             } else if (std.ascii.eqlIgnoreCase(raw, "none")) {
                 self.file_ctx.observer_kind = .none;
             } else {
-                return error.InvalidValue;
+                return cfg.refuse("file_manager", "file_system_observer", error.InvalidValue);
             }
         }
 
         if (cfg.get("file_manager", "excludes")) |raw| {
-            try self.file_ctx.setExcludes(raw);
+            self.file_ctx.setExcludes(raw) catch |err| return cfg.refuse("file_manager", "excludes", err);
         }
 
         if (cfg.get("klippy_apis", "hidden_objects")) |raw| {
-            try self.printer_ctx.setHiddenObjects(self.alloc, raw);
+            self.printer_ctx.setHiddenObjects(self.alloc, raw) catch |err| return cfg.refuse("klippy_apis", "hidden_objects", err);
         }
 
         try self.loadOptional(aio, .octoprint_compat, loadOctoPrint);
@@ -1305,7 +1326,7 @@ pub const App = struct {
             // silently clamp it to 0: the operator's delay never applies.
             // Fail fast like other bounded keys; absent keeps Moonraker's
             // 0.01 s default (the value `server.config` reports).
-            if (td < 0 or !std.math.isFinite(td)) return error.InvalidValue;
+            if (td < 0 or !std.math.isFinite(td)) return cfg.refuse("job_queue", "job_transition_delay", error.InvalidValue);
             self.job_queue_ctx.setTransitionConfig(tg, td);
             // Moonraker defaults: both false.
             self.job_queue_ctx.setAutomaticTransition(try optional(cfg.getBoolean("job_queue", "automatic_transition")) orelse false);
@@ -1386,6 +1407,9 @@ pub const App = struct {
         self.spoolman_ctx.setSyncRate(sync_rate) catch |err| return cfg.reject("sync_rate", err);
         // Last: a server starts the workers.
         self.spoolman_ctx.setServerUrl(server) catch |err| return cfg.reject("server", err);
+        try self.history_ctx.trackSpools(self.spoolman_ctx.active_spool);
+        self.spoolman_ctx.on_active_spool = activeSpoolSet;
+        self.spoolman_ctx.on_active_spool_ctx = self.history_ctx;
     }
 
     /// `[update_manager]` and its `[update_manager <name>]` sections. Paths are
@@ -1532,6 +1556,8 @@ pub const App = struct {
     }
 
     fn addHistoryFieldSection(self: *App, section: Section, name: []const u8) !void {
+        // `[spoolman]` provides this field without a section.
+        if (std.mem.eql(u8, name, "spool_ids") and std.mem.eql(u8, section.text("provider") orelse "", "spoolman") and self.history_ctx.spoolField() != null) return;
         const strategy = history_component.AuxStrategy.parse(section.text("strategy") orelse "basic") catch |err| return section.cfg.reject("strategy", err);
         try self.history_ctx.registerAuxFieldOptions(try section.required("provider"), name, try section.required("parameter"), section.text("units"), strategy, .{
             .description = section.text("description"),
@@ -2209,6 +2235,12 @@ fn mqttApiDispatch(ctx: *anyopaque, request: std.json.Value, alloc: std.mem.Allo
     }, request, alloc);
 }
 
+/// The active spool changed. Runs under Core.
+fn activeSpoolSet(ctx: *anyopaque, spool_id: ?i64) void {
+    const history: *HistoryCtx = @ptrCast(@alignCast(ctx));
+    history.recordSpool(spool_id);
+}
+
 /// Spoolman WS spool-deletion hook: clear the active spool (if it was the
 /// deleted one) under the Core lock. Runs off the WS supervisor thread.
 fn spoolmanSpoolDeleted(ctx: *anyopaque, spool_id: i64) void {
@@ -2260,6 +2292,19 @@ pub const SensorMqttBridge = struct {
             return;
         };
         for (drivers) |d| app.mqtt_ctx.subscribeTopicLive(d.topic, d.qos);
+        publishMissedStatus(app, io, arena.allocator()) catch |err|
+            std.log.warn("MQTT: Klipper's status not published on connect: {}", .{err});
+    }
+
+    /// Klipper gave its first status before the broker was connected: ask again.
+    pub fn publishMissedStatus(app: *App, io: std.Io, alloc: std.mem.Allocator) !void {
+        const selectors = try app.mqtt_ctx.missedStatus(alloc) orelse return;
+        var params: std.json.ObjectMap = .empty;
+        try params.put(alloc, "objects", selectors);
+        const reply = try app.klippy_ctx.requestQuiet("objects/query", .{ .object = params }, alloc);
+        if (reply != .object) return error.InvalidStatus;
+        const status = reply.object.get("status") orelse return error.InvalidStatus;
+        try app.core.run(io, MqttCtx.klippyStatus, .{ app.mqtt_ctx, status, reply.object.get("eventtime") orelse return error.InvalidStatus });
     }
 
     /// A `qos` of 0 selects `[mqtt] default_qos` (see `MqttCtx.subscribeTopicLive`).
@@ -2393,6 +2438,8 @@ test "setConfig rejects invalid security and server values, valid values apply" 
         "[authorization]\nenable_api_key: maybe\n",
         "[authorization]\nlogin_timeout: -5\n",
         "[authorization]\nlogin_timeout: soon\n",
+        "[authorization]\nmax_login_attempts: 0\n",
+        "[authorization]\nmax_login_attempts: few\n",
         "[server]\nuse_xheaders: perhap\n",
         "[server]\nmax_websocket_connections: many\n",
         "[server]\nmax_websocket_connections: 0\n",
@@ -2422,14 +2469,17 @@ test "setConfig rejects invalid security and server values, valid values apply" 
     }
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(aio, .{ .sub_path = "good.cfg", .data = "[authorization]\nforce_logins: true\nlogin_timeout: 30\n[server]\nuse_xheaders: false\nhttp_header_timeout: 120\n" });
+    try tmp.dir.writeFile(aio, .{ .sub_path = "good.cfg", .data = "[authorization]\nforce_logins: true\nlogin_timeout: 30\nmax_login_attempts: 4\n[server]\nuse_xheaders: false\nhttp_header_timeout: 120\n" });
     const path = try tmp.dir.realPathFileAlloc(aio, "good.cfg", alloc);
     defer alloc.free(path);
     var app = try testApp(alloc, aio, &tmp);
     defer app.deinit(aio);
     try app.setConfig(aio, path);
     try std.testing.expect(app.auth_ctx.force_logins);
+    // The section without `trusted_clients` trusts nobody.
+    try std.testing.expect(!app.auth_ctx.trusted.isTrusted(try std.Io.net.IpAddress.parse("127.0.0.1", 0)));
     try std.testing.expectEqual(@as(i64, 30), app.auth_ctx.login_timeout_days);
+    try std.testing.expectEqual(4, app.auth_ctx.max_login_attempts.?);
     try std.testing.expect(!app.use_xheaders);
     try std.testing.expectEqual(@as(i64, 120), app.http_header_timeout.toSeconds());
     try std.testing.expectEqual(@as(i64, 120), app.httpServer(aio).http_header_timeout.toSeconds());
@@ -4650,6 +4700,35 @@ test "Klipper remote methods map to Moonraker's JSON-RPC requests" {
     try std.testing.expectEqualStrings("toggle", devicePowerAction(.{ .string = "Toggle" }).?);
     try std.testing.expectEqualStrings("off", devicePowerAction(.{ .bool = false }).?);
     try std.testing.expect(devicePowerAction(.{ .integer = 1 }) == null);
+}
+
+test "Klipper macros control the job queue and may ask for a shutdown" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var app = try testApp(alloc, io, &tmp);
+    defer app.deinit(io);
+    app.bindFeather();
+    app.remote_calls = .init(&app.remote_call_buf);
+    app.klippy_ctx.io = io;
+    for ([_]struct { []const u8, bool }{ .{ "pause_job_queue", true }, .{ "start_job_queue", false } }) |case| {
+        try std.testing.expect(contains(app.klippy_ctx.remote_methods, case[0]));
+        try app.klippy_ctx.dispatchRemoteMethod(io, case[0], .null);
+        var queued: [1][]u8 = undefined;
+        try std.testing.expectEqual(1, try app.remote_calls.get(io, &queued, 0));
+        runRemoteCall(&app, queued[0]);
+        try std.testing.expectEqual(case[1], app.job_queue_ctx.pause_requested);
+    }
+    for ([_][2][]const u8{ .{ "shutdown_machine", "machine.shutdown" }, .{ "reboot_machine", "machine.reboot" } }) |case| {
+        try std.testing.expect(contains(app.klippy_ctx.remote_methods, case[0]));
+        const request = (try remoteMethodRequest(alloc, case[0], .null)).?;
+        defer alloc.free(request);
+        const want = try alloc.print("{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{{}}}}", .{case[1]});
+        defer alloc.free(want);
+        try std.testing.expectEqualStrings(want, request);
+        try std.testing.expect(app.dispatcher.methods.contains(case[1]));
+    }
 }
 
 test "fuzz remoteMethodRequest: any method and kwargs give valid JSON or null" {

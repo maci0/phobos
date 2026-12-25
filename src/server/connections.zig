@@ -65,8 +65,8 @@ pub const Connection = struct {
     subs: std.json.ObjectMap = .empty,
     /// Guarded by the registry mutex, like `held`.
     updates: Updates = .sent,
-    /// Monotonic generation bumped on every `dropUpdates` so stale/invalid
-    /// subscribe requests cannot release updates held for a newer subscribe.
+    /// Counts `dropUpdates`, so that the reply to an older subscribe request
+    /// does not release the updates held for a newer one.
     sub_gen: u64 = 0,
     /// Status frames for after the subscribe reply, owned by `Connections.alloc`.
     held: std.ArrayList([]const u8) = .empty,
@@ -274,7 +274,7 @@ pub const Connections = struct {
         conn.held.clearAndFree(self.alloc);
     }
 
-    /// Send `conn` no status update until `holdUpdates` and `releaseUpdates`.
+    /// Send `conn` no status update until `holdUpdates` and `releaseUpdatesFor`.
     pub fn dropUpdates(self: *Connections, io: Io, conn: *Connection) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -289,7 +289,8 @@ pub const Connections = struct {
         return conn.sub_gen;
     }
 
-    /// Release held updates only if `gen` still matches the latest `dropUpdates`.
+    /// The reply is sent: send the updates kept for `conn`, and every later one.
+    /// Does nothing when a later request has called `dropUpdates` since `gen`.
     pub fn releaseUpdatesFor(self: *Connections, io: Io, conn: *Connection, gen: u64) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -307,17 +308,6 @@ pub const Connections = struct {
         for (self.list.items) |conn| if (conn.id == id and conn.updates == .dropped) {
             conn.updates = .held;
         };
-    }
-
-    /// The reply is sent: send the updates kept for `conn`, and every later one.
-    /// Of overlapping subscribe requests the first reply after the last answer counts.
-    pub fn releaseUpdates(self: *Connections, io: Io, conn: *Connection) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (conn.updates != .held) return;
-        conn.updates = .sent;
-        for (conn.held.items) |frame| conn.outbox.send(io, .text, frame, .queue) catch break;
-        self.dropHeld(conn);
     }
 
     /// Append owned object names from all live connections to an aggregate.
@@ -424,20 +414,6 @@ pub const Connections = struct {
         conn.need_auth.store(false, .release);
     }
 
-    /// Restore a connection's prior user and `need_auth` state on failed identify.
-    pub fn restoreUser(self: *Connections, io: Io, conn: *Connection, prev_user: ?[]const u8, prev_need_auth: bool) void {
-        var need_auth = prev_need_auth;
-        const owned = if (prev_user) |u| self.alloc.dupe(u8, u) catch blk: {
-            need_auth = true;
-            break :blk null;
-        } else null;
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (conn.user) |old| self.alloc.free(old);
-        conn.user = owned;
-        conn.need_auth.store(need_auth, .release);
-    }
-
     /// Register a bridge that `user` opened. Caller holds Core since before the
     /// authentication, so a logout or deletion cannot fall in between.
     pub fn addBridge(self: *Connections, io: Io, bridge: *Bridge, user: ?[]const u8) !void {
@@ -517,56 +493,16 @@ pub const Connections = struct {
         conn.identified = true;
     }
 
-    /// Snapshot `conn.client` into `alloc` (caller owns the duped slices).
-    pub fn snapshotClient(self: *Connections, io: Io, alloc: std.mem.Allocator, conn: *Connection) !ClientData {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const name = try alloc.dupe(u8, conn.client.name);
-        errdefer alloc.free(name);
-        const version = try alloc.dupe(u8, conn.client.version);
-        errdefer alloc.free(version);
-        const ctype = try alloc.dupe(u8, conn.client.type);
-        errdefer alloc.free(ctype);
-        const url = try alloc.dupe(u8, conn.client.url);
-        return .{ .name = name, .version = version, .type = ctype, .url = url };
-    }
-
-    /// Restore `conn.client` and `conn.identified` under `self.mutex`. On OOM
-    /// while copying `prev`, clears `client` to empty slices and `identified`
-    /// to false rather than leaving freed or failed state behind.
-    pub fn restoreClient(self: *Connections, io: Io, conn: *Connection, prev_identified: bool, prev: ClientData) void {
-        const owned: ?ClientData = blk: {
-            const name = self.alloc.dupe(u8, prev.name) catch break :blk null;
-            const version = self.alloc.dupe(u8, prev.version) catch {
-                self.alloc.free(name);
-                break :blk null;
-            };
-            const ctype = self.alloc.dupe(u8, prev.type) catch {
-                self.alloc.free(name);
-                self.alloc.free(version);
-                break :blk null;
-            };
-            const url = self.alloc.dupe(u8, prev.url) catch {
-                self.alloc.free(name);
-                self.alloc.free(version);
-                self.alloc.free(ctype);
-                break :blk null;
-            };
-            break :blk .{ .name = name, .version = version, .type = ctype, .url = url };
-        };
+    /// Undo `identify`, so that the connection may identify again.
+    pub fn forgetClient(self: *Connections, io: Io, conn: *Connection) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.alloc.free(conn.client.name);
         self.alloc.free(conn.client.version);
         self.alloc.free(conn.client.type);
         self.alloc.free(conn.client.url);
-        if (owned) |c| {
-            conn.client = c;
-            conn.identified = prev_identified;
-        } else {
-            conn.client = .{};
-            conn.identified = false;
-        }
+        conn.client = .{};
+        conn.identified = false;
     }
 };
 
@@ -1027,7 +963,7 @@ test "status updates around a subscribe request are dropped, then held, then sen
     conns.dropUpdates(io, conn);
     try conns.replaceSubscriptions(io, conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"o\":null}", .{}));
     try testUpdate(&conns, a, 1);
-    conns.releaseUpdates(io, conn); // The reply to an earlier request.
+    conns.releaseUpdatesFor(io, conn, conns.subscribeGen(io, conn)); // The reply to an earlier request.
     try testUpdate(&conns, a, 2);
     conns.holdUpdates(io, conn.id + 1);
     try testUpdate(&conns, a, 3);
@@ -1036,7 +972,7 @@ test "status updates around a subscribe request are dropped, then held, then sen
     try testUpdate(&conns, a, 5);
     try conns.broadcast(io, a, .{ .frame = "other" }, null);
     try std.testing.expectEqual(@as(usize, 1), rec.frames.items.len);
-    conns.releaseUpdates(io, conn);
+    conns.releaseUpdatesFor(io, conn, conns.subscribeGen(io, conn));
     try testUpdate(&conns, a, 6);
     try std.testing.expectEqual(@as(usize, 4), rec.frames.items.len);
     for (rec.frames.items[1..], 4..) |frame, n| {
@@ -1048,7 +984,7 @@ test "status updates around a subscribe request are dropped, then held, then sen
     conns.holdUpdates(io, conn.id);
     try testUpdate(&conns, a, 7);
     conns.clearSubscriptions(io, conn);
-    conns.releaseUpdates(io, conn);
+    conns.releaseUpdatesFor(io, conn, conns.subscribeGen(io, conn));
     try std.testing.expectEqual(@as(usize, 4), rec.frames.items.len);
     // A reply that never leaves does not hold updates without end.
     try conns.replaceSubscriptions(io, conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"o\":null}", .{}));
@@ -1099,7 +1035,7 @@ test "fuzz status updates around subscribe requests: none is lost, doubled or ou
                     if (state == .dropped) state = .held;
                 },
                 .release => {
-                    conns.releaseUpdates(io, conn);
+                    conns.releaseUpdatesFor(io, conn, conns.subscribeGen(io, conn));
                     if (state == .held) {
                         try expected.appendSlice(a, held.items);
                         held.clearRetainingCapacity();
@@ -1404,46 +1340,53 @@ test "Fluidd subscriptions accept 262 printer objects and preserve the limit" {
     try std.testing.expectEqual(max_subscription_objects, conn.subs.count());
 }
 
-test "restoreClient, restoreUser, and releaseUpdatesFor guard against partial rollback and stale gens" {
+test "a forgotten client may identify again, and an old reply releases no updates" {
     const aio = std.testing.io;
     var core = Core.init();
     var conns = Connections.init(std.testing.allocator, &core);
     defer conns.deinit(aio);
     const conn = try conns.add(aio, true);
-    try conns.identify(aio, conn, .{ .name = "old", .version = "1", .type = "web", .url = "http://old" });
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const prev = try conns.snapshotClient(aio, arena.allocator(), conn);
-    try conns.setUser(aio, conn, "alice");
-    try conns.identify(aio, conn, .{ .name = "new", .version = "2", .type = "agent", .url = "http://new" });
-    conns.restoreClient(aio, conn, true, prev);
-    try std.testing.expectEqualStrings("old", conn.client.name);
-    try std.testing.expectEqualStrings("web", conn.client.type);
-    try std.testing.expect(conn.identified);
-    conns.restoreUser(aio, conn, null, true);
-    try std.testing.expect(conn.user == null);
-    try std.testing.expect(conn.need_auth.load(.acquire));
+    try conns.identify(aio, conn, .{ .name = "a", .version = "1", .type = "agent", .url = "http://a" });
+    conns.forgetClient(aio, conn);
+    try std.testing.expect(!conn.identified);
+    try std.testing.expectEqualStrings("", conn.client.type);
+    try conns.identify(aio, conn, .{ .name = "b", .version = "2", .type = "web", .url = "http://b" });
+    try std.testing.expectEqualStrings("b", conn.client.name);
 
-    // OOM in restoreUser must drop auth rather than retaining the newly granted user.
-    try conns.setUser(aio, conn, "bob");
-    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    const orig_alloc = conns.alloc;
-    conns.alloc = fail.allocator();
-    conns.restoreUser(aio, conn, "alice", false);
-    conns.alloc = orig_alloc;
-    try std.testing.expect(conn.user == null);
-    try std.testing.expect(conn.need_auth.load(.acquire));
-
-    // Stale generation must not release held updates after a new dropUpdates.
     conns.dropUpdates(aio, conn);
-    const gen1 = conns.subscribeGen(aio, conn);
-    conns.holdUpdates(aio, conn.id);
+    const old = conns.subscribeGen(aio, conn);
     conns.dropUpdates(aio, conn);
-    const gen2 = conns.subscribeGen(aio, conn);
-    try std.testing.expect(gen1 != gen2);
+    const new = conns.subscribeGen(aio, conn);
     conns.holdUpdates(aio, conn.id);
-    conns.releaseUpdatesFor(aio, conn, gen1);
+    conns.releaseUpdatesFor(aio, conn, old);
     try std.testing.expectEqual(.held, conn.updates);
-    conns.releaseUpdatesFor(aio, conn, gen2);
+    conns.releaseUpdatesFor(aio, conn, new);
     try std.testing.expectEqual(.sent, conn.updates);
+}
+
+test "fuzz releaseUpdatesFor and forgetClient: only the latest request releases, and nothing leaks" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const aio = std.testing.io;
+            var core = Core.init();
+            var conns = Connections.init(std.testing.allocator, &core);
+            defer conns.deinit(aio);
+            const conn = try conns.add(aio, false);
+            var old: u64 = 0;
+            for (0..16) |_| switch (smith.valueRangeAtMostWithHash(u8, 0, 4, 0)) {
+                0 => {
+                    old = conns.subscribeGen(aio, conn);
+                    conns.dropUpdates(aio, conn);
+                },
+                1 => conns.holdUpdates(aio, conn.id),
+                2 => {
+                    const before = conn.updates;
+                    conns.releaseUpdatesFor(aio, conn, old);
+                    if (old != conns.subscribeGen(aio, conn)) try std.testing.expectEqual(before, conn.updates);
+                },
+                3 => try conns.identify(aio, conn, .{ .name = "n", .version = "1", .type = "web", .url = "u" }),
+                else => conns.forgetClient(aio, conn),
+            };
+        }
+    }.run, .{});
 }

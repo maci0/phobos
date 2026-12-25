@@ -185,9 +185,9 @@ fn compare(alloc: std.mem.Allocator, wire: []const u8) !void {
 }
 
 test "long strings keep every byte at each vector width" {
-    // Exact-output contract vs std.json. Shipped widths are compile-time
-    // (16 on x86_64/aarch64 baseline and cortex_a7, 32 on a native host,
-    // none on several ARM/MIPS profiles): cover every candidate boundary.
+    // The output must equal std.json's. The shipped widths are fixed at compile
+    // time (16 on x86_64/aarch64 baseline and cortex_a7, 32 on a native host,
+    // none on several ARM/MIPS profiles), so cover every candidate boundary.
     const a = std.testing.allocator;
     var text: [2049]u8 = @splat('x');
     for ([_]usize{ 16, 32 }) |width| {
@@ -204,13 +204,13 @@ test "long strings keep every byte at each vector width" {
             }
         }
     }
-    // Escaped pair straddling each width boundary (short batch + split escape).
+    // An escaped pair that crosses each width boundary (short batch and split escape).
     inline for ([_]usize{ 16, 32 }) |width| {
         for ([_]usize{ width - 1, width, 1024 }) |position| {
             var raw: [2048]u8 = @splat('x');
             raw[position] = '\\';
             raw[position + 1] = 'n';
-            const wire = try a.print("{{\"message\":\"{s}{s}\",\"after\":true}}", .{ raw[0..position], raw[position + 2 ..][0..64] });
+            const wire = try a.print("{{\"message\":\"{s}{s}\",\"after\":true}}", .{ raw[0 .. position + 2], raw[position + 2 ..][0..64] });
             defer a.free(wire);
             try compare(a, wire);
         }
@@ -241,16 +241,16 @@ test "long strings preserve every byte, validation and trailing document checks"
 }
 
 test "long string escape lanes land on the compiled width and scalar tail" {
-    // Exact-output contract vs std.json at the width this binary was built
+    // The output must equal std.json's at the width this binary was built
     // with (shipped x86_64/aarch64 baseline and cortex_a7: 16; native host:
-    // 32; no-vector profiles: scalar tail only). Width-derived positions
-    // pin the last/first lane and the short batch for any target; fixed
-    // 16/32 lists cannot do so for a differently-built binary.
+    // 32; no-vector profiles: scalar tail only). Positions derived from the
+    // width cover the last and first lane and the short batch on any target;
+    // fixed 16/32 lists cannot do so for a binary built for another width.
     const a = std.testing.allocator;
     const width = std.simd.suggestVectorLength(u8) orelse 16;
     for ([_]u8{ 'n', '"', '\\', '/', 'b', 'f', 'r', 't', 0, 'x' }) |esc| {
         for ([_]usize{ width - 1, width, width + 1, 2 * width - 1, 2 * width, 1023, 1024, 1025 }) |position| {
-            // Build the wire as bytes: a.print would interpret "\b" etc.
+            // Build the wire as bytes. a.print would interpret "\b" etc.
             // in the substituted text as a format escape and drop the
             // backslash, so the lane unescape would never run.
             const prefix = "{\"message\":\"";
@@ -270,13 +270,13 @@ test "long string escape lanes land on the compiled width and scalar tail" {
 }
 
 test "raw non-ASCII and control bytes in long strings keep the scalar error" {
-    // Exact-output contract vs std.json. Wires built through
+    // The output must equal std.json's. Wires built through
     // Stringify.valueAlloc never carry a raw 0x80/control byte inside a
     // string (std.json escapes controls and emits invalid UTF-8 as a
-    // byte array), so they cannot pin the asciiString lane mask: a
+    // byte array), so they cannot test the asciiString lane mask. A
     // mask that lets one byte kind through (e.g. `> 0x80` instead of
-    // `>= 0x80`) then accepts the string and returns raw bytes instead
-    // of std.json's SyntaxError. Hand-assemble the wire so the byte
+    // `>= 0x80`) accepts the string and returns raw bytes instead of
+    // std.json's SyntaxError. Build the wire by hand, so that the byte
     // reaches the lanes, over 'a' filler, at the compiled width edges.
     const a = std.testing.allocator;
     const width = std.simd.suggestVectorLength(u8) orelse 16;

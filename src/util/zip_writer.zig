@@ -81,9 +81,9 @@ pub const Archive = struct {
             crc.update(chunk);
             try destination.writeAll(chunk);
             read_offset += n;
-            // Fail before writing a whole >ZIP32 file: position only grows,
-            // so once current position + remaining input would cross u32
-            // the archive can never be representable.
+            // Fail before writing a whole file that does not fit ZIP32. The
+            // position only grows, so once it and the remaining input pass
+            // u32, the archive cannot be represented.
             if (read_offset != st.size and @as(u64, try position(self.output)) + (st.size - read_offset) >= std.math.maxInt(u32)) return error.ArchiveTooLarge;
         }
         if (!self.store_only) try self.compressor.?.finish();

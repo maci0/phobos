@@ -2,7 +2,7 @@
 """Draw the phobos wordmark and symbol, and the pictures made from them.
 
 Inputs: site/moon/radius.bin, the shape of Phobos that moon.py makes from the elevation
-model, and the colours in site/tokens.css. The moon is seen from Mars, as in moon.js.
+model, and the colors in site/tokens.css. The moon is seen from Mars, as in moon.js.
 
 Writes assets/brand/*.svg, site/favicon.svg and site/partials/wordmark.html. With
 --pictures also the PNG files: assets/brand/pictures.html in headless Chromium.
@@ -61,7 +61,7 @@ PICTURES = (
     ("social", "site/social.png", 1280, 640, 1),
     ("icon", "site/icon-180.png", 180, 180, 1),
     ("mark", "assets/brand/mark.png", 880, 340, 2),
-    ("colours", "assets/brand/colours.png", 880, 420, 2),
+    ("colors", "assets/brand/colors.png", 880, 420, 2),
 )
 
 Point = tuple[float, float]
@@ -69,7 +69,7 @@ Curve = tuple[Point, Point, Point, Point]
 
 
 def silhouette(bins: int = 720) -> list[float]:
-    """Distance from the centre to the outline, counterclockwise from the right."""
+    """Distance from the center to the outline, counterclockwise from the right."""
     heights = struct.unpack(f"<{GRID_W * GRID_H}H", SHAPE.read_bytes())
 
     def seen(row: int, col: int) -> Point:
@@ -114,7 +114,7 @@ def ring(p: list[Point]) -> list[Curve]:
     return [bend(p[i - 1], p[i], p[(i + 1) % n], p[(i + 2) % n]) for i in range(n)]
 
 
-def area_and_centre(curves: list[Curve], steps: int = 24) -> tuple[float, Point]:
+def area_and_center(curves: list[Curve], steps: int = 24) -> tuple[float, Point]:
     points = []
     for curve in curves:
         for i in range(steps):
@@ -142,7 +142,7 @@ def drawn_share(curves: list[Curve]) -> float:
         return round(p[0], 1), round(p[1], 1)
 
     drawn = [(cut(a), cut(b), cut(c), cut(d)) for a, b, c, d in curves]
-    return area_and_centre(drawn)[0] / (math.pi * R * R)
+    return area_and_center(drawn)[0] / (math.pi * R * R)
 
 
 class Moon:
@@ -158,8 +158,8 @@ class Moon:
             )
             for k in range(WAVES + 1)
         ]
-        self.scale, self.centre = 1.0, (0.0, 0.0)
-        area, self.centre = area_and_centre(self.curves(0, 0))
+        self.scale, self.center = 1.0, (0.0, 0.0)
+        area, self.center = area_and_center(self.curves(0, 0))
         self.scale = math.sqrt(SHARE * math.pi * R * R / area)
 
     def at(self, angle: float) -> Point:
@@ -170,7 +170,7 @@ class Moon:
             if k
         )
         x, y = r * math.cos(angle), -r * math.sin(angle)
-        return (x - self.centre[0]) * self.scale, (y - self.centre[1]) * self.scale
+        return (x - self.center[0]) * self.scale, (y - self.center[1]) * self.scale
 
     def curves(self, cx: float, cy: float) -> list[Curve]:
         spots = [self.at(math.tau * i / POINTS) for i in range(POINTS)]
@@ -235,7 +235,7 @@ def letter_s(x: float) -> str:
 
 
 def wordmark(moon: Moon) -> tuple[list[tuple[str, str]], list[Point], float]:
-    """Letters without their moons, the centres of the moons, and the width."""
+    """Letters without their moons, the centers of the moons, and the width."""
     x = [0.0]
     for gap in GAPS:
         x.append(x[-1] + 2 * R + gap)
@@ -267,7 +267,7 @@ def wordmark(moon: Moon) -> tuple[list[tuple[str, str]], list[Point], float]:
     return letters, moons, s + 2 * R
 
 
-def colour(name: str) -> str:
+def color(name: str) -> str:
     tokens = (ROOT / "site/tokens.css").read_text()
     match = re.search(rf"--{name}: (#[0-9a-f]{{6}});", tokens)
     if match is None:
@@ -299,7 +299,7 @@ def drawings() -> tuple[dict[str, str], dict[str, object]]:
     word = "".join(d for _, d in letters) + "".join(moon.path(*at) for at in moons)
     crossing = moon.path(*SYMBOL_MOON)
     symbol, square = disc(R, R) + crossing, f"0 0 {num(2 * R, 2 * R)}"
-    sky, sun, basalt = colour("sky"), colour("sun"), colour("basalt")
+    sky, sun, basalt = color("sky"), color("sun"), color("basalt")
     transit = shape(sun, disc(R, R)) + shape(basalt, crossing)
     # The disc is 14 of 16 pixels wide, so its edges fall on whole pixels in a tab.
     ground = f'<path fill="{sky}" d="M0 0h16v16H0z"/>'
@@ -309,7 +309,7 @@ def drawings() -> tuple[dict[str, str], dict[str, object]]:
         "assets/brand/wordmark-on-dark.svg": file(view, shape(sun, word)),
         "assets/brand/symbol.svg": file(square, shape(basalt, symbol)),
         "assets/brand/symbol-on-dark.svg": file(square, shape(sun, symbol)),
-        "assets/brand/symbol-colour.svg": file(square, transit),
+        "assets/brand/symbol-color.svg": file(square, transit),
         "site/favicon.svg": file("0 0 16 16", tab),
         "site/partials/wordmark.html": (
             f'<svg class="wordmark" viewBox="{view}" role="img" aria-label="phobos">'

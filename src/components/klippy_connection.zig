@@ -34,6 +34,7 @@ const MessageBuffer = @import("../util/ws_message.zig").MessageBuffer;
 const connections = @import("../server/connections.zig");
 const json_parse = @import("../json/parse.zig");
 const unicode_case = @import("../util/unicode_case.zig");
+const error_text = @import("../util/error_text.zig");
 const read_buffer_size = 64 * 1024;
 
 /// Who sent an `objects/subscribe`. Klippy reports what changed since its last
@@ -377,6 +378,10 @@ pub const KlippyCtx = struct {
 
     /// Written only by the Klippy task, under Core.
     state: State = .disconnected,
+    /// Klippy's `state_message`, cut to fit: the reason for an error or a
+    /// shutdown. Empty while disconnected. Guarded by Core.
+    state_message: [1024]u8 = undefined,
+    state_message_len: usize = 0,
     /// True from handshake completion until the reader fails, in any Klippy
     /// state. Changed under `pending_mutex`, so a waiter can never register
     /// after `failAllWaiters`.
@@ -410,6 +415,10 @@ pub const KlippyCtx = struct {
     /// The slice is borrowed; the handler must copy it before returning.
     on_klipper_paths: ?*const fn (*anyopaque, klipper_path: []const u8, log_file: []const u8) void = null,
     on_klipper_paths_ctx: ?*anyopaque = null,
+    /// Called off Core with Klippy's `list_endpoints` result at every connect.
+    /// The result is borrowed; `alloc` is `gpa`.
+    on_endpoints: ?*const fn (ctx: *anyopaque, alloc: std.mem.Allocator, result: std.json.Value) void = null,
+    on_endpoints_ctx: ?*anyopaque = null,
     event_ctx: ?*anyopaque = null,
     /// Called with a status before Core is taken to process it, for file reads
     /// that the callbacks below must not do. The status is borrowed.
@@ -647,6 +656,7 @@ pub const KlippyCtx = struct {
     ///   2. `objects/subscribe` with `response_template` for status pushes.
     ///   3. When ready: the objects Moonraker requires, then heater sensors
     ///      for the temperature store.
+    ///      Then `list_endpoints`, for the clients.
     ///   4. `gcode/subscribe_output` for gcode responses.
     ///   5. When ready: register remote methods, then `notify_klippy_ready`.
     /// `shutdown` and `error` keep the connection, as in Moonraker. A Klippy
@@ -671,6 +681,7 @@ pub const KlippyCtx = struct {
             try self.checkRequirements(io);
             try self.subscribeTemperatureSensors(io);
         }
+        try self.requestEndpoints(io);
         self.gpa.free(try self.handshakeRequest(io, "gcode/subscribe_output", gcode_subscribe_params));
         if (self.state == .ready) {
             for (self.remote_methods) |name| {
@@ -734,7 +745,7 @@ pub const KlippyCtx = struct {
                 if (parseKlippyState(result)) |state| {
                     params = "{}";
                     self.reportKlipperPaths(result);
-                    _ = self.bus.core.run(io, setState, .{ self, state });
+                    self.bus.core.run(io, applyInfo, .{ self, state, result });
                     if (state != .startup) return;
                 }
             } else |err| switch (err) {
@@ -744,6 +755,22 @@ pub const KlippyCtx = struct {
             }
             try std.Io.sleep(io, self.startup_poll_delay, .awake);
         }
+    }
+
+    fn applyInfo(self: *KlippyCtx, state: State, result: std.json.Value) void {
+        self.noteStateMessage(result);
+        _ = self.setState(state);
+    }
+
+    /// Keep the `state_message` of an `info` result or a `webhooks` status, which
+    /// omits it when it did not change. Core held.
+    fn noteStateMessage(self: *KlippyCtx, source: std.json.Value) void {
+        if (source != .object) return;
+        const message = source.object.get("state_message") orelse return;
+        if (message != .string) return;
+        const text = unicode_case.truncateUtf8(message.string, self.state_message.len);
+        @memcpy(self.state_message[0..text.len], text);
+        self.state_message_len = text.len;
     }
 
     fn reportKlipperPaths(self: *KlippyCtx, result: std.json.Value) void {
@@ -773,6 +800,18 @@ pub const KlippyCtx = struct {
                 std.log.warn("klippy handshake dispatch skipped frame during '{s}': {s}", .{ method, @errorName(err) });
         }
         return error.KlippyRequestFailed;
+    }
+
+    /// Like Moonraker, serve no further endpoints when Klippy sends no list.
+    fn requestEndpoints(self: *KlippyCtx, io: std.Io) !void {
+        const callback = self.on_endpoints orelse return;
+        const response = try self.handshakeRequest(io, "list_endpoints", "{}");
+        defer self.gpa.free(response);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const result = parseKlippyResult(arena.allocator(), response) catch |err|
+            return std.log.warn("klippy endpoint list not read: {s}", .{@errorName(err)});
+        callback(self.on_endpoints_ctx orelse return, self.gpa, result);
     }
 
     /// Report the required objects missing from `objects/list` in
@@ -1026,6 +1065,7 @@ pub const KlippyCtx = struct {
     /// client but `exclude`, feed job state and the temperature store. Core held.
     fn applyStatus(self: *KlippyCtx, io: std.Io, status_dict: std.json.Value, eventtime: std.json.Value, exclude: ?u64) !void {
         if (status_dict.object.get("webhooks")) |wh| {
+            self.noteStateMessage(wh);
             const st: std.json.Value = if (wh == .object) wh.object.get("state") orelse .null else .null;
             if (st == .string) {
                 if (klippy_state_map.get(st.string)) |new_state| {
@@ -1218,11 +1258,19 @@ pub const KlippyCtx = struct {
         if (elapsed_ms >= slow_klippy_ms) std.log.warn("klippy request '{s}' (id {d}) took {d} ms", .{ method, id, elapsed_ms });
     }
 
+    /// After a shutdown or an error Klipper prints nothing until it restarts,
+    /// though print_stats keeps its last state. Under Core.
+    pub fn isHalted(self: *const KlippyCtx) bool {
+        return self.state == .shutdown or self.state == .@"error";
+    }
+
     /// True when `filename` is the print already accepted. That stays true while
     /// the job is printing or paused, and for two seconds before print_stats
-    /// moves. The `.gcode.3mf` archive name matches the extracted gcode.
+    /// moves, but not once Klipper halts. The `.gcode.3mf` archive name matches
+    /// the extracted gcode.
     pub fn repeatPrint(self: *KlippyCtx, filename: []const u8) bool {
         const io = self.io orelse return false;
+        if (self.isHalted()) return false;
         self.recent_print_mutex.lockUncancelable(io);
         defer self.recent_print_mutex.unlock(io);
         const recent = self.recent_print[0..self.recent_print_len];
@@ -1345,7 +1393,7 @@ pub const KlippyCtx = struct {
     /// Replace one client's subscription and resubscribe Klippy to the active
     /// aggregate. Return only its requested fields. Called off Core; serialized
     /// with other subscription requests and bounded to Moonraker's 20 seconds.
-    /// The client gets no update before `releaseUpdates`, which follows its reply.
+    /// The client gets no update before `releaseUpdatesFor`, which follows its reply.
     /// A client whose request fails is left without a subscription. `client` holds
     /// the params of its request (see `CallOptions`).
     pub fn subscribe(self: *KlippyCtx, client: std.json.Value, conn: *connections.Connection, objects: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -1355,7 +1403,11 @@ pub const KlippyCtx = struct {
         if (!self.isConnected()) return error.KlippyDisconnected;
         errdefer self.bus.conns.clearSubscriptions(io, conn);
         self.bus.conns.dropUpdates(io, conn);
-        try self.bus.conns.replaceSubscriptions(io, conn, objects);
+        // Klipper's answer to objects or fields of another type.
+        self.bus.conns.replaceSubscriptions(io, conn, objects) catch |err| return switch (err) {
+            error.InvalidParams => error_text.fail(error.InvalidParams, "Invalid argument", .{}),
+            else => |e| e,
+        };
         const params_json = try self.buildSubscribeParams(io, alloc);
         defer alloc.free(params_json);
         return self.call("objects/subscribe", params_json, .{ .timeout = internal_timeout, .client = client, .subscriber = .{ .connection_id = conn.id, .objects = objects.object } }, alloc);
@@ -1397,6 +1449,7 @@ pub const KlippyCtx = struct {
         // per drop, not per retry (connect failures never reach setState).
         if (changed) std.log.info("klippy state {s} -> {s}", .{ @tagName(self.state), @tagName(new_state) });
         self.state = new_state;
+        if (new_state == .disconnected) self.state_message_len = 0;
         if (self.server_info) |info| {
             if (self.io) |io| info.state_mutex.lockUncancelable(io);
             defer if (self.io) |io| info.state_mutex.unlock(io);
@@ -1586,6 +1639,13 @@ test "repeatPrint/notePrint: concurrent starts never tear the recent-print entry
     ctx.notePrint("final.gcode");
     try std.testing.expect(ctx.repeatPrint("final.gcode"));
     try std.testing.expect(!ctx.repeatPrint("other.gcode"));
+    // A halted Klipper does not print: the next start is a new request.
+    for ([_]State{ .shutdown, .@"error" }) |state| {
+        ctx.state = state;
+        try std.testing.expect(!ctx.repeatPrint("final.gcode"));
+    }
+    ctx.state = .ready;
+    try std.testing.expect(ctx.repeatPrint("final.gcode"));
 }
 
 test "KlippyCtx notePrint truncates on a UTF-8 boundary" {
@@ -1888,6 +1948,49 @@ test "setState mirrors Moonraker klippy_connected and klippy_state" {
     ctx.connected.store(true, .release);
     try std.testing.expect(!ctx.setState(.ready));
     try std.testing.expectEqualStrings("ready", info.klippy_state);
+}
+
+test "Klippy's state message follows info results and webhooks and ends with the connection" {
+    const alloc = std.testing.allocator;
+    const nb = try NullBus.init(alloc);
+    defer nb.deinit(alloc);
+    var ctx = try KlippyCtx.init(alloc, &nb.bus);
+    defer ctx.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    ctx.applyInfo(.@"error", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"state_message\":\"Option 'x' is not valid\"}", .{}));
+    try std.testing.expectEqual(State.@"error", ctx.state);
+    try std.testing.expectEqualStrings("Option 'x' is not valid", ctx.state_message[0..ctx.state_message_len]);
+    const pushed = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"webhooks\":{\"state\":\"shutdown\",\"state_message\":\"Timer too close\"}}", .{});
+    try ctx.applyStatus(std.testing.io, pushed, .{ .float = 0 }, null);
+    try std.testing.expectEqualStrings("Timer too close", ctx.state_message[0..ctx.state_message_len]);
+    for ([_]std.json.Value{ .null, .{ .object = .empty }, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"state_message\":7}", .{}) }) |source| ctx.noteStateMessage(source);
+    try std.testing.expectEqualStrings("Timer too close", ctx.state_message[0..ctx.state_message_len]);
+    _ = ctx.setState(.disconnected);
+    try std.testing.expectEqual(@as(usize, 0), ctx.state_message_len);
+}
+
+test "fuzz noteStateMessage and applyInfo keep a valid UTF-8 prefix that fits" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const nb = try NullBus.init(std.testing.allocator);
+            defer nb.deinit(std.testing.allocator);
+            var ctx = try KlippyCtx.init(std.testing.allocator, &nb.bus);
+            defer ctx.deinit();
+            var buf: [1200]u8 = undefined;
+            const text = buf[0..smith.valueRangeAtMostWithHash(u16, 0, buf.len, 0)];
+            smith.bytesWithHash(text, 1);
+            var result: std.json.ObjectMap = .empty;
+            defer result.deinit(std.testing.allocator);
+            try result.put(std.testing.allocator, "state_message", .{ .string = text });
+            ctx.applyInfo(.shutdown, .{ .object = result });
+            const kept = ctx.state_message[0..ctx.state_message_len];
+            try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+            try std.testing.expect(std.mem.startsWith(u8, text, kept));
+        }
+    }.run, .{});
 }
 
 test "fuzz state publication never exposes ready before the proxy gate opens" {
@@ -2615,6 +2718,38 @@ test "request releases Core before a socket write needs the reader to drain" {
     try std.testing.expectEqualStrings("ok", (try result).string);
 }
 
+test "the handshake hands over Klippy's endpoints, and goes on without a list" {
+    const io = std.testing.io;
+    const nb = try NullBus.init(std.testing.allocator);
+    defer nb.deinit(std.testing.allocator);
+    const Seen = struct {
+        calls: usize = 0,
+        fn endpoints(raw: *anyopaque, _: std.mem.Allocator, result: std.json.Value) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (result == .object) self.calls += 1;
+        }
+    };
+    for ([_]bool{ false, true }) |reject| {
+        var ctx = try KlippyCtx.init(std.heap.smp_allocator, &nb.bus);
+        defer ctx.deinit();
+        ctx.setIo(io);
+        var seen: Seen = .{};
+        ctx.on_endpoints = Seen.endpoints;
+        ctx.on_endpoints_ctx = &seen;
+        var fake: FakeKlippy = .{ .server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{}), .state = "shutdown", .reject_endpoints = reject };
+        defer fake.server.deinit(io);
+        ctx.stream = try fake.server.socket.address.connect(io, .{ .mode = .stream });
+        var deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+        ctx.reader = ctx.stream.?.reader(deadline.io(), &ctx.read_buffer);
+        var task = try io.concurrent(FakeKlippy.run, .{ &fake, io });
+        defer task.cancel(io) catch {};
+        try ctx.handshake(io);
+        try std.testing.expect(ctx.isConnected());
+        try std.testing.expect(fake.saw("list_endpoints"));
+        try std.testing.expectEqual(@as(usize, if (reject) 0 else 1), seen.calls);
+    }
+}
+
 test "pollInfo waits out a long startup and a reply without a state" {
     const io = std.testing.io;
     const nb = try NullBus.init(std.testing.allocator);
@@ -3109,6 +3244,7 @@ const FakeKlippy = struct {
     seen_count: usize = 0,
     /// Report a heater sensor and reject the second `objects/subscribe`.
     reject_sensors: bool = false,
+    reject_endpoints: bool = false,
     subscribes: u32 = 0,
 
     fn saw(self: *const FakeKlippy, method: []const u8) bool {
@@ -3147,7 +3283,9 @@ const FakeKlippy = struct {
                     try std.mem.print(&out, "{{\"id\":\"{s}\",\"error\":{{\"message\":\"rejected\"}}}}", .{id})
                 else
                     try std.mem.print(&out, "{{\"id\":\"{s}\",\"result\":{{\"eventtime\":1,\"status\":{{}}}}}}", .{id});
-            } else if (self.reject_sensors and std.mem.eql(u8, method, "objects/query"))
+            } else if (self.reject_endpoints and std.mem.eql(u8, method, "list_endpoints"))
+                try std.mem.print(&out, "{{\"id\":\"{s}\",\"error\":{{\"message\":\"rejected\"}}}}", .{id})
+            else if (self.reject_sensors and std.mem.eql(u8, method, "objects/query"))
                 try std.mem.print(&out, "{{\"id\":\"{s}\",\"result\":{{\"status\":{{\"heaters\":{{\"available_sensors\":[\"extruder\"]}}}}}}}}", .{id})
             else
                 try std.mem.print(&out, "{{\"id\":\"{s}\",\"result\":{{}}}}", .{id});

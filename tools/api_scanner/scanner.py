@@ -1,4 +1,4 @@
-"""Walk a Moonraker source tree and assemble the deterministic API surface."""
+"""Read a Moonraker source tree and collect its API in a fixed order."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from . import extractor as ex
 
 
 def _read_version_literal(ver_path: str) -> Any:
-    """Parse ``__version__ = "..."`` from a file without importing it."""
+    """Read ``__version__ = "..."`` from a file without importing it."""
     try:
         with open(ver_path, encoding="utf-8") as fh:
             source = fh.read()
@@ -22,9 +22,10 @@ def _read_version_literal(ver_path: str) -> Any:
 
 
 def discover_version(source_root: str) -> dict[str, Any]:
-    """Best-effort Moonraker version/commit discovery.
+    """Find the version and the commit of Moonraker.
 
-    Reads ``__version__.py`` and the git HEAD of the enclosing checkout.
+    They come from ``__version__.py`` and from the git HEAD of the checkout. A
+    value that cannot be read is None.
     """
     info: dict[str, Any] = {"version": None, "commit": None}
     ver_path = os.path.join(source_root, "__version__.py")
@@ -53,7 +54,7 @@ def _iter_py_files(source_root: str) -> list[str]:
 
 
 def scan(source_root: str) -> dict[str, Any]:
-    """Scan ``source_root`` and return the deterministic API-surface object."""
+    """Scan ``source_root`` and return its API. Equal sources give equal results."""
     source_root = os.path.abspath(source_root)
     endpoints: list[dict[str, Any]] = []
     remote_methods: list[dict[str, Any]] = []
@@ -62,7 +63,8 @@ def scan(source_root: str) -> dict[str, Any]:
     router_routes: list[dict[str, Any]] = []
 
     for path in _iter_py_files(source_root):
-        # An unreadable file fails the scan: its endpoints would vanish.
+        # A file that cannot be read stops the scan. Without this, its endpoints
+        # would be missing and nobody would notice.
         with open(path, encoding="utf-8") as fh:
             source = fh.read()
         v = ex.extract_from_source(source, path, source_root)
@@ -72,7 +74,7 @@ def scan(source_root: str) -> dict[str, Any]:
         notifications.extend(n.to_dict() for n in v.notifications)
         router_routes.extend(r.to_dict() for r in v.router_routes)
 
-    # JSON-RPC methods: flatten every rpc method from every endpoint.
+    # Collect the JSON-RPC methods of all endpoints, each name once.
     rpc_seen: dict[str, dict[str, Any]] = {}
     for e in endpoints:
         for m in e["jsonrpc_methods"]:

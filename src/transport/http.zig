@@ -24,6 +24,7 @@ const turn = @import("../server/turn.zig");
 const jv = @import("../json/value.zig");
 const connections = @import("../server/connections.zig");
 const ws = @import("ws.zig");
+const welcome = @import("welcome.zig");
 const authz = @import("../components/authorization.zig");
 const file_manager = @import("../components/file_manager.zig");
 const klippy_connection = @import("../components/klippy_connection.zig");
@@ -32,6 +33,7 @@ const ExtensionsCtx = @import("../components/extensions.zig").ExtensionsCtx;
 const SocketDeadline = @import("../util/socket_deadline.zig").SocketDeadline;
 const clock = @import("../util/clock.zig");
 const decodeUriPart = @import("../util/uri_decode.zig").decodeUriPart;
+const error_text = @import("../util/error_text.zig");
 
 const Registry = registry.Registry;
 const RequestType = registry.RequestType;
@@ -40,6 +42,8 @@ const Route = registry.Route;
 
 /// The JSON-RPC bridge path. POSTs here are dispatched as JSON-RPC.
 pub const jsonrpc_path = "/server/jsonrpc";
+const upload_path = "/server/files/upload";
+const octoprint_upload_path = "/api/files/local";
 
 /// Moonraker `[server] max_websocket_connections` default.
 pub const default_max_websocket_connections = 50;
@@ -101,6 +105,8 @@ fn authenticateCached(srv: *Server, transport: TransportType, creds: HttpCreds, 
 pub const Response = struct {
     status: std.http.Status,
     body: []const u8,
+    /// Sent in place of the JSON and CORS headers.
+    headers: ?[]const std.http.Header = null,
     /// `Allow` header value for a 405 response (RFC 9110 §15.5.6). Null on every
     /// other response; the transport appends it from here so the header is
     /// derived once, in `handleParsed`, where the route is known.
@@ -108,6 +114,8 @@ pub const Response = struct {
     /// `Retry-After` header value (seconds) for a 429, arena-owned like
     /// `allow`. Null on every other response.
     retry_after: ?[]const u8 = null,
+    /// `Location` header value of a stored upload, arena-owned.
+    location: ?[]const u8 = null,
     /// When set, the transport streams this file from disk in fixed-size chunks
     /// instead of sending `body`, so large gcode downloads use constant memory
     /// rather than buffering the whole file in the request arena. `body` is
@@ -116,8 +124,6 @@ pub const Response = struct {
     /// Authenticated username for the access log; null for anonymous or
     /// unrouted requests.
     user: ?[]const u8 = null,
-    /// Optional `Location` header (set on HTTP 201 upload responses).
-    location: ?[]const u8 = null,
 };
 
 /// Context bundling the shared state a connection needs.
@@ -179,12 +185,14 @@ pub const HttpCreds = struct {
     proxy_ip: ?[]const u8 = null,
     x_real_ip: ?[]const u8 = null,
     x_forwarded_for: ?[]const u8 = null,
-    x_forwarded_proto: ?[]const u8 = null,
     /// `Origin` header, else `Sec-WebSocket-Origin`.
     origin: ?[]const u8 = null,
     /// `Idempotency-Key` header. Empty value is treated as absent.
     idempotency_key: ?[]const u8 = null,
     host: ?[]const u8 = null,
+    /// `X-Scheme` and `X-Forwarded-Proto`, the scheme a proxy was reached by.
+    x_scheme: ?[]const u8 = null,
+    x_forwarded_proto: ?[]const u8 = null,
     /// `Content-Type` header.
     content_type: ?[]const u8 = null,
     /// `Range`, `If-Range` and `If-Modified-Since`, used by file downloads.
@@ -249,6 +257,56 @@ fn addQueryArgs(alloc: std.mem.Allocator, args: *std.json.ObjectMap, target: []c
     }
 }
 
+/// Moonraker `_object_parser`: `?heater_bed&toolhead=position,status` names the
+/// objects `{"objects":{"heater_bed":null,"toolhead":["position","status"]}}`.
+fn objectArgs(alloc: std.mem.Allocator, args: std.json.ObjectMap) error{OutOfMemory}!std.json.ObjectMap {
+    var objects: std.json.ObjectMap = .empty;
+    for (args.keys(), args.values()) |name, value| {
+        var fields: std.json.Array = .init(alloc);
+        var parts = std.mem.splitScalar(u8, value.string, ',');
+        while (parts.next()) |part| try fields.append(.{ .string = part });
+        try objects.put(alloc, name, if (value.string.len == 0) .null else .{ .array = fields });
+    }
+    var wrapped: std.json.ObjectMap = .empty;
+    try wrapped.put(alloc, "objects", .{ .object = objects });
+    return wrapped;
+}
+
+test "objectArgs maps query names to Klipper objects" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "/printer/objects/query", "{\"objects\":{}}" },
+        .{ "/printer/objects/query?heater_bed&toolhead=position,status&token=x", "{\"objects\":{\"heater_bed\":null,\"toolhead\":[\"position\",\"status\"]}}" },
+    }) |case| {
+        var args: std.json.ObjectMap = .empty;
+        try addQueryArgs(a, &args, case[0], false);
+        const json = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = try objectArgs(a, args) }, .{});
+        try std.testing.expectEqualStrings(case[1], json);
+    }
+}
+
+test "fuzz objectArgs: every query name becomes one object" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var text: [16]u8 = undefined;
+            smith.bytesWithHash(&text, 0);
+            var args: std.json.ObjectMap = .empty;
+            for (0..text.len / 2) |i| try args.put(a, text[i .. i + 1], .{ .string = text[i..][0 .. text[i] % 8] });
+            const objects = (try objectArgs(a, args)).get("objects").?.object;
+            try std.testing.expectEqual(args.count(), objects.count());
+            for (args.keys(), args.values()) |name, value| {
+                const fields = objects.get(name).?;
+                if (value.string.len == 0) try std.testing.expect(fields == .null) else try std.testing.expectEqual(std.mem.countScalar(u8, value.string, ',') + 1, fields.array.items.len);
+            }
+        }
+    }.run, .{});
+}
+
 fn convertArg(alloc: std.mem.Allocator, text: []const u8, hint: []const u8) error{OutOfMemory}!std.json.Value {
     const number = std.mem.trim(u8, text, " \t\r\n");
     if (std.mem.eql(u8, hint, "int")) {
@@ -278,6 +336,15 @@ fn errorResponse(alloc: std.mem.Allocator, status: std.http.Status, message: []c
     return .{ .status = status, .body = try errorBody(alloc, @backingInt(status), message) };
 }
 
+/// The verb of a route the transport serves itself, outside the registry.
+fn transportRouteVerb(srv: *const Server, path: []const u8) ?RequestType {
+    if (std.mem.eql(u8, path, jsonrpc_path)) return .POST;
+    if (std.mem.eql(u8, path, upload_path)) return if (srv.file_ctx != null) .POST else null;
+    if (std.mem.eql(u8, path, octoprint_upload_path)) return if (srv.file_ctx != null and srv.octoprint_upload) .POST else null;
+    for ([_][]const u8{ "/", "/server/redirect", "/websocket", "/klippysocket" }) |name| if (std.mem.eql(u8, path, name)) return .GET;
+    return null;
+}
+
 /// `Allow` value for the verbs the path serves over HTTP, in `alloc`; null when
 /// no HTTP route serves it. File downloads and deletes are matched by prefix and
 /// never enter the registry. OPTIONS is answered on every path.
@@ -287,6 +354,7 @@ fn allowedMethodsForPath(srv: *Server, path: []const u8, alloc: std.mem.Allocato
         const served = blk: {
             if (srv.reg.lookup(v, path)) |r| if (routeHasTransport(r, .HTTP)) break :blk true;
             if (srv.reg.lookupPattern(v, path)) |m| if (routeHasTransport(m.route, .HTTP)) break :blk true;
+            if (transportRouteVerb(srv, path)) |verb| break :blk v == verb;
             break :blk srv.file_ctx != null and isFileServePath(path) and v != .POST;
         };
         if (served) try out.print(alloc, "{t}, ", .{v});
@@ -338,8 +406,8 @@ fn handleJsonRpc(srv: *Server, transport: TransportType, body: []const u8, creds
         try srv.dispatcher.handleParsedRoot(caller, root, alloc)
     else |_|
         try jv.errorResponse(alloc, .null, -32700, "Parse error");
-    // Nothing to send (e.g. an id-less request): keep the body valid JSON.
-    return .{ .status = .ok, .body = if (bytes.len == 0) "{}" else bytes };
+    // A request without an id has no reply: the body is empty, as Moonraker's.
+    return .{ .status = .ok, .body = bytes };
 }
 
 /// Core request handling, independent of sockets, so it can be unit- and
@@ -356,6 +424,7 @@ pub fn handleParsed(
     alloc: std.mem.Allocator,
 ) !Response {
     const path = pathOf(target);
+    error_text.clear();
 
     if (method == .POST and std.mem.eql(u8, path, jsonrpc_path)) return handleJsonRpc(srv, transport, body, creds, alloc);
 
@@ -365,6 +434,14 @@ pub fn handleParsed(
     if (method == .GET and std.mem.eql(u8, path, "/server/redirect")) {
         return handleRedirect(target, body, alloc);
     }
+
+    // serveConnInner handles upgrades; these are plain requests.
+    if (method == .GET and (std.mem.eql(u8, path, "/websocket") or std.mem.eql(u8, path, "/klippysocket")))
+        return errorResponse(alloc, .bad_request, "Can \"Upgrade\" only to \"WebSocket\".");
+
+    // The page answers a client without access too, but tells it less.
+    if (method == .GET and std.mem.eql(u8, path, "/"))
+        return welcome.response(srv, creds, authenticate(srv, transport, creds, alloc, true) != .unauthorized, alloc);
 
     // File manager download / delete: /server/files/<root>/<path...>. Matched by
     // prefix so the dynamic tail is captured. Skips the named sub-routes
@@ -424,6 +501,7 @@ fn routeResponse(
     // typo in it is never hidden by the query string. Any body that parses as
     // form pairs is form data: handleParsed receives no Content-Type.
     var args: std.json.ObjectMap = .empty;
+    var fields: std.json.ObjectMap = .empty;
     // `objects/` routes name Klipper objects, which may contain a colon.
     const typed = !std.mem.startsWith(u8, path, "/printer/objects/");
     addQueryArgs(alloc, &args, target, typed) catch |err| return fileErrResponse(alloc, err);
@@ -431,10 +509,7 @@ fn routeResponse(
         if (std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{})) |parsed| {
             if (jv.exceedsDepth(parsed, jv.max_value_depth)) return errorResponse(alloc, .bad_request, "Request body nested too deeply");
             switch (parsed) {
-                .object => |fields| {
-                    var it = fields.iterator();
-                    while (it.next()) |field| try args.put(alloc, field.key_ptr.*, field.value_ptr.*);
-                },
+                .object => |object| fields = object,
                 .null => {},
                 else => return errorResponse(alloc, .bad_request, "Invalid params"),
             }
@@ -448,6 +523,8 @@ fn routeResponse(
             addQueryArgs(alloc, &args, try alloc.print("?{s}", .{body}), typed) catch |err| return fileErrResponse(alloc, err);
         }
     }
+    if (std.mem.eql(u8, path, "/printer/objects/query")) args = try objectArgs(alloc, args);
+    for (fields.keys(), fields.values()) |key, value| try args.put(alloc, key, value);
     var params = try jsonrpc.requestParams(alloc, args, verb, caller, route.identity);
     if (pattern) |m| try params.object.put(alloc, m.name, .{ .string = m.value });
 
@@ -465,7 +542,7 @@ fn routeResponse(
     if (!route.off_core) srv.core.lock(srv.io);
     defer if (!route.off_core) srv.core.unlock(srv.io);
     const result = callHandler(route.handler, route.ctx, params, alloc) catch |err| {
-        const reply = try jsonrpc.errorReply(err, params, alloc);
+        const reply = try jsonrpc.handlerErrorReply(err, params, alloc);
         jsonrpc.logFault(transport, path, err, reply, .{});
         const retry_after: ?[]const u8 = if (reply.retry_after) |secs| try alloc.print("{d}", .{secs}) else null;
         if (reply.data) |data| return .{ .status = reply.status, .retry_after = retry_after, .body = try std.json.Stringify.valueAlloc(alloc, .{ .@"error" = .{ .code = @backingInt(reply.status), .message = reply.message, .data = data } }, .{}) };
@@ -643,10 +720,9 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         // Streaming upload: handle POST /server/files/upload before reading the
         // body, so a large gcode streams to disk in constant memory instead of
         // buffering the whole multipart blob in the request arena.
-        // `/api/files/local` is the OctoPrint slicer-upload alias (different
-        // response shape; same streaming multipart body).
-        const is_octo_upload = std.mem.eql(u8, path, "/api/files/local");
-        if (req.head.method == .POST and (std.mem.eql(u8, path, "/server/files/upload") or is_octo_upload)) {
+        // `/api/files/local` is the OctoPrint slicer-upload alias.
+        const is_octo_upload = std.mem.eql(u8, path, octoprint_upload_path);
+        if (req.head.method == .POST and (std.mem.eql(u8, path, upload_path) or is_octo_upload)) {
             if (srv.file_ctx) |fctx| {
                 // File upload is a write primitive and must pass the same auth
                 // chain as every other REST route (Moonraker's upload handler is
@@ -655,18 +731,12 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
                 const outcome = authenticate(srv, .HTTP, creds, alloc, true);
                 if (outcome == .unauthorized) return refuseRequest(io, &req, alloc, headers, .unauthorized, "Unauthorized", target, creds, started_ns);
                 if (is_octo_upload and !srv.octoprint_upload) return refuseRequest(io, &req, alloc, headers, .not_found, "Not Found", target, creds, started_ns);
-                const reply = handleUploadStreaming(srv, fctx, &req, creds, alloc, is_octo_upload) catch |err|
+                const reply = handleUploadStreaming(srv, fctx, &req, creds, alloc, if (outcome == .user) outcome.user else null, if (is_octo_upload) "api/files/local" else "server/files") catch |err|
                     return std.log.warn("streaming upload failed for {s}: {s}", .{ path, @errorName(err) });
-                var resp_headers = headers;
-                if (reply.location) |location| {
-                    const with_location = try alloc.alloc(std.http.Header, headers.len + 1);
-                    @memcpy(with_location[0..headers.len], headers);
-                    with_location[headers.len] = .{ .name = "Location", .value = location };
-                    resp_headers = with_location;
-                }
                 // The body may hold unread bytes past the closing boundary or
                 // the point of failure, so the connection cannot be reused.
-                req.respond(reply.body, .{ .status = reply.status, .extra_headers = resp_headers, .keep_alive = false }) catch |err|
+                const reply_headers = if (reply.location) |location| try std.mem.concat(alloc, std.http.Header, &.{ headers, &.{.{ .name = "Location", .value = location }} }) else headers;
+                req.respond(reply.body, .{ .status = reply.status, .extra_headers = reply_headers, .keep_alive = false }) catch |err|
                     return std.log.warn("upload response to {s} failed ({s})", .{ creds.remote_ip orelse "?", @errorName(err) });
                 logAccess(reply.status, req.head.method, target, creds, if (outcome == .user) outcome.user else null, started_ns, io);
                 // Half-close cleanly so the peer reads the response before the
@@ -725,7 +795,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         } else {
             // A 405 carries its Allow list as a real header, not just fields
             // in the body: clients discover the supported verbs from it.
-            var resp_headers = headers;
+            var resp_headers = resp.headers orelse headers;
             const extra: usize = @intFromBool(resp.allow != null) + @intFromBool(resp.retry_after != null);
             if (extra > 0) {
                 const with_extra = try alloc.alloc(std.http.Header, headers.len + extra);
@@ -1303,12 +1373,36 @@ fn attachmentHeader(alloc: std.mem.Allocator, name: []const u8) ![]const u8 {
         else => try w.writeByte(c),
     };
     try w.writeAll("\"; filename*=UTF-8''");
-    try std.Uri.Component.percentEncode(w, name, struct {
+    try std.Uri.Component.percentEncode(w, name, isUnreserved);
+    return out.toOwnedSlice();
+}
+
+fn isUnreserved(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~';
+}
+
+/// URL of the stored upload `rel` of `root` below `prefix`, on the host the
+/// client named.
+fn uploadLocation(alloc: std.mem.Allocator, creds: HttpCreds, use_xheaders: bool, prefix: []const u8, root: []const u8, rel: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.print("{s}://{s}/{s}/{s}/", .{ requestScheme(creds, use_xheaders), creds.host orelse "127.0.0.1", prefix, root });
+    try std.Uri.Component.percentEncode(w, rel, struct {
         fn plain(c: u8) bool {
-            return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~';
+            return c == '/' or isUnreserved(c);
         }
     }.plain);
     return out.toOwnedSlice();
+}
+
+/// `https` when a trusted proxy header says so. The last of a list counts, as
+/// in tornado: the nearest proxy wrote it.
+fn requestScheme(creds: HttpCreds, use_xheaders: bool) []const u8 {
+    if (!use_xheaders) return "http";
+    const header = creds.x_scheme orelse creds.x_forwarded_proto orelse return "http";
+    const last = if (std.mem.findScalarLast(u8, header, ',')) |comma| header[comma + 1 ..] else header;
+    return if (std.mem.eql(u8, std.mem.trim(u8, last, " \t"), "https")) "https" else "http";
 }
 
 /// Stream a file from disk to the HTTP response in 64 KB chunks, with
@@ -1323,7 +1417,7 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
         if (err != error.FileNotFound and err != error.NotFound and err != error.NotDir) {
             std.log.warn("file download open failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
         }
-        return sendError(req, alloc, headers, .not_found, "File not found");
+        return sendError(req, alloc, headers, .not_found, "Not Found");
     };
     defer f.close(io);
     const st = f.stat(io) catch |err| {
@@ -1486,7 +1580,7 @@ fn trustedOriginIP(trusted: *const authz.TrustedConfig, origin: []const u8) bool
 /// `origin`) when it is permitted. Allocated in `alloc`; `origin` is borrowed.
 fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const u8, origin: ?[]const u8, auth: ?*const authz.AuthCtx) ![]const std.http.Header {
     const base = [_]std.http.Header{
-        .{ .name = "content-type", .value = "application/json" },
+        .{ .name = "content-type", .value = "application/json; charset=UTF-8" },
         // An uploaded file served by a download route must not be sniffed into
         // active content, and no other origin may frame a response.
         .{ .name = "X-Content-Type-Options", .value = "nosniff" },
@@ -1535,9 +1629,10 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
             .{ "x-api-key", "api_key" },
             .{ "x-real-ip", "x_real_ip" },
             .{ "x-forwarded-for", "x_forwarded_for" },
-            .{ "x-forwarded-proto", "x_forwarded_proto" },
             .{ "origin", "origin" },
             .{ "host", "host" },
+            .{ "x-scheme", "x_scheme" },
+            .{ "x-forwarded-proto", "x_forwarded_proto" },
             .{ "content-type", "content_type" },
             .{ "range", "range" },
             .{ "if-range", "if_range" },
@@ -1668,20 +1763,25 @@ fn handleFileServe(
     // consumers of the Response (tests / INTERNAL transport) see an empty body.
     const log_file = file_manager.resolveLogFile(fctx, srv.io, alloc, request_path) catch |err| return fileErrResponse(alloc, err);
     const resolved = if (log_file) |log| log else file_manager.resolveRequestPath(fctx, alloc, request_path) catch |err| {
+        // The text and status are for the file requests, not for a download.
+        error_text.clear();
+        if (err == error.InvalidParams) return errorResponse(alloc, .not_found, "Not Found");
         return fileErrResponse(alloc, err);
     };
     // Verify the file exists here so the 404 is correct for ALL consumers, not
     // only the streaming HTTP path (which opens it again).
     const probe = resolved.openFile(srv.io, alloc) catch |err| {
         if (err == error.Forbidden or err == error.InvalidParams) return fileErrResponse(alloc, err);
-        return errorResponse(alloc, .not_found, "File not found");
+        const found = resolved.stat(srv.io, alloc) catch null;
+        if (found != null and found.?.kind == .directory and std.mem.findScalar(u8, request_path, '/') != null) return errorResponse(alloc, .forbidden, "Forbidden");
+        return errorResponse(alloc, .not_found, "Not Found");
     };
     probe.close(srv.io);
     return .{ .status = .ok, .body = "", .file_request = resolved };
 }
 
 fn fileErrResponse(alloc: std.mem.Allocator, err: anyerror) !Response {
-    const reply = try jsonrpc.errorReply(err, .null, alloc);
+    const reply = try jsonrpc.handlerErrorReply(err, .null, alloc);
     return errorResponse(alloc, reply.status, reply.message);
 }
 
@@ -1756,10 +1856,10 @@ fn handleUploadStreaming(
     req: *std.http.Server.Request,
     creds: HttpCreds,
     alloc: std.mem.Allocator,
-    /// true for the OctoPrint `/api/files/local` slicer-upload endpoint, which
-    /// returns the OctoPrint response shape (raw, wrap_result=false) instead of
-    /// Moonraker's upload object.
-    octoprint: bool,
+    /// The sender, for the history of the print; null when not known.
+    user: ?[]const u8,
+    /// Path below which the `Location` header names the file.
+    location_prefix: []const u8,
 ) !Response {
     const io = srv.io;
     var rbuf: [64 * 1024]u8 = undefined;
@@ -1939,11 +2039,13 @@ fn handleUploadStreaming(
             return errorResponse(alloc, .unprocessable_entity, message);
         }
     }
+    error_text.clear();
     const res = file_manager.finishUpload(fctx, alloc, &staged.?, staged_destination, root_field orelse "gcodes", path_field orelse "", filename, plate_index) catch |err| {
         const status: std.http.Status, const message: []const u8 = switch (err) {
             error.FileInUse => .{ .forbidden, "File currently in use" },
             error.Forbidden => .{ .forbidden, "Path forbidden" },
             error.InvalidParams => .{ .bad_request, "Invalid upload path" },
+            error.IsDir => .{ .bad_request, "A directory has the name of the upload" },
             error.UploadChanged => .{ .conflict, "Upload storage changed during upload" },
             // std.zip rejected the client's packaged (.gcode.3mf) upload.
             error.ZipNoEndRecord,
@@ -1972,7 +2074,7 @@ fn handleUploadStreaming(
             => .{ .bad_request, "Invalid archive" },
             // errorReply maps the other packaged-upload errors to 4xx.
             else => mapped: {
-                const reply = try jsonrpc.errorReply(err, .null, alloc);
+                const reply = try jsonrpc.handlerErrorReply(err, .null, alloc);
                 if (reply.status.class() == .client_error) break :mapped .{ reply.status, reply.message };
                 std.log.warn("finishUpload failed: {s}", .{@errorName(err)});
                 break :mapped .{ .internal_server_error, "Write error" };
@@ -1986,53 +2088,17 @@ fn handleUploadStreaming(
         fctx.promptUpload(alloc, "close", filename, "");
     }
     // notify_filelist_changed + result build run under Core (emitLocked assumes it).
-    const result = srv.core.run(io, file_manager.buildUploadResult, .{ fctx, alloc, res, print_requested }) catch |err| {
+    const result = srv.core.run(io, file_manager.buildUploadResult, .{ fctx, alloc, res, print_requested, user }) catch |err| {
         std.log.warn("upload '{s}' post-write failed: {s}", .{ filename, @errorName(err) });
         return errorResponse(alloc, .internal_server_error, "Write error");
     };
     if (packaged and print_requested and !result.object.get("print_started").?.bool and !result.object.get("print_queued").?.bool)
         fctx.promptUpload(alloc, "failed", filename, "Print did not start. The file was saved.");
-    if (octoprint) {
-        // OctoPrint upload response (wrap_result=false): slicers ("Upload to
-        // OctoPrint") expect { files: { local: { name, path, origin } }, done }.
-        const name = std.Io.Dir.path.basename(res.rel);
-        var local: std.json.ObjectMap = .empty;
-        try local.put(alloc, "name", .{ .string = name });
-        try local.put(alloc, "path", .{ .string = res.rel });
-        try local.put(alloc, "origin", .{ .string = "local" });
-        var files: std.json.ObjectMap = .empty;
-        try files.put(alloc, "local", .{ .object = local });
-        var out: std.json.ObjectMap = .empty;
-        try out.put(alloc, "files", .{ .object = files });
-        try out.put(alloc, "done", .{ .bool = true });
-        return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = out }, .{}) };
-    }
-    const location = blk: {
-        const host = creds.host orelse break :blk null;
-        if (host.len == 0) break :blk null;
-        for (host) |c| if (std.ascii.isControl(c) or std.ascii.isWhitespace(c) or c == '/' or c == '?' or c == '#' or c == '@') break :blk null;
-        const proto = if (srv.use_xheaders and creds.proxy_ip != null and creds.x_forwarded_proto != null and std.ascii.eqlIgnoreCase(creds.x_forwarded_proto.?, "https")) "https" else "http";
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        errdefer out.deinit();
-        const w = &out.writer;
-        try w.print("{s}://{s}/server/files/{s}/", .{ proto, host, res.root.name });
-        var parts = std.mem.splitScalar(u8, res.rel, '/');
-        var first_part = true;
-        while (parts.next()) |part| {
-            if (!first_part) try w.writeByte('/');
-            first_part = false;
-            try std.Uri.Component.percentEncode(w, part, struct {
-                fn unreserved(c: u8) bool {
-                    return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~';
-                }
-            }.unreserved);
-        }
-        break :blk try out.toOwnedSlice();
-    };
+    // Moonraker's upload replies are not wrapped in `result`.
     return .{
         .status = .created,
         .body = try std.json.Stringify.valueAlloc(alloc, jv.StringifyValue{ .value = result }, .{}),
-        .location = location,
+        .location = try uploadLocation(alloc, creds, srv.use_xheaders, location_prefix, res.root.name, res.rel),
     };
 }
 
@@ -3473,7 +3539,7 @@ test "file downloads and deletes name their user for the access log" {
     const creds: HttpCreds = .{ .api_key = &ts.app.auth_ctx.api_key, .remote_ip = "127.0.0.1" };
     for ([_]RequestType{ .GET, .DELETE }) |verb| {
         const resp = try handleParsed(ts.srv, .HTTP, verb, "/server/files/gcodes/absent.gcode", "", creds, arena.allocator());
-        try std.testing.expectEqual(std.http.Status.not_found, resp.status);
+        try std.testing.expectEqual(if (verb == .GET) std.http.Status.not_found else .bad_request, resp.status);
         try std.testing.expectEqualStrings(authz.api_user, resp.user orelse return error.TestUnexpectedResult);
     }
 }
@@ -4257,6 +4323,115 @@ test "upload responses announce the connection close" {
         }
         try std.testing.expect(closes);
     }
+}
+
+test "uploads answer 201 with the location of the file, unwrapped" {
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    try ts.tmp.dir.createDirPath(ts.io, "gcodes/dir/taken");
+    for ([_]struct { path: []const u8 = upload_path, header: []const u8 = "", root: []const u8 = "gcodes", name: []const u8, status: []const u8 = "201 Created", location: []const u8 = "", printable: bool = true }{
+        .{ .name = "a b.gcode", .location = "http://printer:80/server/files/gcodes/dir/a%20b.gcode" },
+        .{ .path = octoprint_upload_path, .name = "o.gcode", .location = "http://printer:80/api/files/local/gcodes/dir/o.gcode" },
+        .{ .header = "X-Forwarded-Proto: https\r\n", .name = "\xc3\xa4.gcode", .location = "https://printer:80/server/files/gcodes/dir/%C3%A4.gcode" },
+        .{ .root = "config", .name = "x.cfg", .location = "http://printer:80/server/files/config/dir/x.cfg", .printable = false },
+        .{ .name = "taken", .status = "400 Bad Request" },
+    }) |case| {
+        const body = try alloc.print("--b\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\n{s}\r\n--b\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\ndir\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{s}\"\r\n\r\nG28\n\r\n--b--\r\n", .{ case.root, case.name });
+        defer alloc.free(body);
+        const stream = try (try net.IpAddress.parse("127.0.0.1", ts.port())).connect(ts.io, .{ .mode = .stream });
+        defer stream.close(ts.io);
+        var deadline: SocketDeadline = .{ .base_io = ts.io, .timeout = .{ .deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+        var wb: [512]u8 = undefined;
+        var writer = stream.writer(deadline.io(), &wb);
+        try writer.interface.print("POST {s} HTTP/1.1\r\nHost: printer:80\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{ case.path, case.header, body.len, body });
+        try writer.interface.flush();
+        var rb: [4096]u8 = undefined;
+        var reader = stream.reader(deadline.io(), &rb);
+        const reply = try reader.interface.allocRemaining(alloc, .limited(4096));
+        defer alloc.free(reply);
+        errdefer std.debug.print("{s}\n", .{reply});
+        try std.testing.expectStringStartsWith(reply["HTTP/1.1 ".len..], case.status);
+        try std.testing.expect(std.mem.find(u8, reply, "content-type: application/json; charset=UTF-8\r\n") != null);
+        const location = if (std.mem.find(u8, reply, "Location: ")) |at| std.mem.sliceTo(reply[at + "Location: ".len ..], '\r') else "";
+        try std.testing.expectEqualStrings(case.location, location);
+        if (case.location.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, reply[std.mem.find(u8, reply, "\r\n\r\n").? + 4 ..], .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("create_file", parsed.value.object.get("action").?.string);
+        try std.testing.expectEqualStrings(case.root, parsed.value.object.get("item").?.object.get("root").?.string);
+        try std.testing.expectEqual(case.printable, parsed.value.object.contains("print_started"));
+        try std.testing.expectEqual(case.printable, parsed.value.object.contains("print_queued"));
+    }
+}
+
+test "requestScheme trusts the nearest proxy, and only with use_xheaders" {
+    for ([_]struct { HttpCreds, bool, []const u8 }{
+        .{ .{}, true, "http" },
+        .{ .{ .x_scheme = "https" }, true, "https" },
+        .{ .{ .x_scheme = "https" }, false, "http" },
+        .{ .{ .x_scheme = "http", .x_forwarded_proto = "https" }, true, "http" },
+        .{ .{ .x_forwarded_proto = "http, https" }, true, "https" },
+        .{ .{ .x_forwarded_proto = "https,http" }, true, "http" },
+        .{ .{ .x_forwarded_proto = "javascript" }, true, "http" },
+    }) |case| try std.testing.expectEqualStrings(case[2], requestScheme(case[0], case[1]));
+}
+
+test "fuzz uploadLocation: any name and header give one line that names the file" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const alloc = std.testing.allocator;
+            var buf: [64]u8 = undefined;
+            const name = buf[0..smith.sliceWithHash(&buf, 0)];
+            var header: [16]u8 = undefined;
+            const proto = header[0..smith.sliceWithHash(&header, 1)];
+            const location = try uploadLocation(alloc, .{ .host = "h", .x_forwarded_proto = proto }, true, "server/files", "gcodes", name);
+            defer alloc.free(location);
+            for (location) |c| try std.testing.expect(c > 0x20 and c < 0x7f);
+            const tail = location[std.mem.find(u8, location, "/gcodes/").? + "/gcodes/".len ..];
+            const decoded = try alloc.dupe(u8, tail);
+            defer alloc.free(decoded);
+            try std.testing.expectEqualStrings(name, std.Uri.percentDecodeInPlace(decoded));
+        }
+    }.run, .{});
+}
+
+test "routes outside the registry answer wrong verbs, plain socket requests and notifications" {
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const creds: HttpCreds = .{ .api_key = &ts.app.auth_ctx.api_key, .remote_ip = "127.0.0.1" };
+    try ts.tmp.dir.createDirPath(ts.io, "gcodes/sub");
+    for ([_]struct { ?RequestType, []const u8, []const u8, u10, ?[]const u8 }{
+        .{ .GET, upload_path, "", 405, "POST, OPTIONS" },
+        .{ null, upload_path, "", 405, "POST, OPTIONS" },
+        .{ .DELETE, octoprint_upload_path, "", 405, "POST, OPTIONS" },
+        .{ .GET, jsonrpc_path, "", 405, "POST, OPTIONS" },
+        .{ .POST, "/server/redirect", "", 405, "GET, OPTIONS" },
+        .{ .POST, "/websocket", "", 405, "GET, OPTIONS" },
+        .{ .POST, "/", "", 405, "GET, OPTIONS" },
+        .{ null, "/", "", 405, "GET, OPTIONS" },
+        .{ .GET, "/websocket", "", 400, null },
+        .{ .GET, "/klippysocket", "", 400, null },
+        .{ .GET, "/server/files/gcodes/sub", "", 403, null },
+        .{ .GET, "/server/files/gcodes/", "", 403, null },
+        .{ .GET, "/server/files/gcodes", "", 404, null },
+        .{ .GET, "/server/files/gcodes/none", "", 404, null },
+        .{ .GET, "/server/files/none/x", "", 404, null },
+        .{ .GET, "/server/files/gcodes/../../x", "", 403, null },
+        .{ .POST, jsonrpc_path, "{\"jsonrpc\":\"2.0\",\"method\":\"server.info\"}", 200, null },
+    }) |case| {
+        errdefer std.debug.print("{any} {s}\n", .{ case[0], case[1] });
+        const reply = try handleParsed(ts.srv, .HTTP, case[0], case[1], case[2], creds, a);
+        try std.testing.expectEqual(case[3], @backingInt(reply.status));
+        if (case[4]) |allow| try std.testing.expectEqualStrings(allow, reply.allow.?) else try std.testing.expect(reply.allow == null);
+        try std.testing.expectEqual(case[3] == 200, reply.body.len == 0);
+    }
+    ts.srv.octoprint_upload = false;
+    try std.testing.expectEqual(.not_found, (try handleParsed(ts.srv, .HTTP, .GET, octoprint_upload_path, "", creds, a)).status);
 }
 
 test "an oversized body gets 413 and the connection closes before its remainder" {

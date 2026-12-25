@@ -304,10 +304,10 @@ pub const Ctx = struct {
         }
         var client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
         defer client.deinit();
-        // Validators ride `extra_headers` (the only tier stdlib emits);
-        // with validators present, redirects are not followed so they
-        // cannot leak to a cross-origin target (a 3xx fails as HttpStatus).
-        // "Accept" is always present and may follow a redirect.
+        // The cache validators go into `extra_headers`, the only tier the
+        // stdlib sends. With validators present, redirects are not followed, so
+        // the validators cannot leak to a cross-origin target (a 3xx fails as
+        // HttpStatus). "Accept" is always present and may follow a redirect.
         const has_validator = headers.items.len > 1;
         var request = try client.request(.GET, try std.Uri.parse(self.url), .{ .headers = http_get.identity_headers, .extra_headers = headers.items, .keep_alive = false, .redirect_behavior = if (has_validator) .unhandled else @fromBackingInt(3) });
         defer request.deinit();

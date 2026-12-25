@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Draw where phobos differs from Moonraker, from the per-call API table.
 
 Counts the reviewed statuses in docs/api/API_COVERAGE.md per component. The

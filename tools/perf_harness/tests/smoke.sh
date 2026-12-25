@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Exercise measurement setup and teardown with command doubles, without profiling.
+# Test how the measuring scripts start and stop. This file also plays the part
+# of zig, vegeta, perf and the other commands (see the links made below), so
+# nothing is built, loaded or profiled.
 set -euo pipefail
 
 COMMAND=$(basename -- "$0")
 case "$COMMAND" in
     zig)
-        # check_pinned_zig probes `zig version` before building; report
-        # the pinned version so the timing scripts' guard passes hermetically.
+        # check_pinned_zig asks for the version first and must get 0.17.1.
         if [[ ${1:-} == version ]]; then printf '0.17.1\n'; exit 0; fi
         [[ ${PERF_FAKE_BUILD_FAIL:-0} == 0 ]] || exit 42
         while [[ $# -gt 0 ]]; do
@@ -110,9 +111,8 @@ mkdir -p .scratch
 TEST_DIR=$(mktemp -d .scratch/measurement-smoke-XXXXXX)
 PERF_FAKE_SCRIPT="$ROOT/tools/perf_harness/tests/smoke.sh"
 PERF_REAL_UV=$(command -v uv)
-# Resolve real sleep before PATH is shadowed with the fake-sleep symlink:
-# sleep may live at /bin/sleep (BusyBox/Alpine), /usr/bin/sleep, or a
-# Nix store path, so never hardcode /usr/bin/sleep.
+# Find the real sleep before the fake one comes first in PATH. Its place depends
+# on the system: /usr/bin, /bin (BusyBox, Alpine) or the Nix store.
 PERF_REAL_SLEEP=$(command -v sleep)
 PERF_FAKE_PIDS="$ROOT/$TEST_DIR/pids"
 export PERF_FAKE_SCRIPT PERF_REAL_UV PERF_REAL_SLEEP PERF_FAKE_PIDS
@@ -121,7 +121,7 @@ for name in zig phobos uv curl sleep sudo vegeta perf bpftrace stackcollapse-bpf
     ln -s "$PERF_FAKE_SCRIPT" "$TEST_DIR/bin/$name"
 done
 export PATH="$ROOT/$TEST_DIR/bin:$PATH"
-# The fake zig stands in only when the harness resolves zig from PATH.
+# The fake zig is used only if the scripts look for zig in PATH.
 unset ZIG
 export MOONRAKER_PYTHON="$ROOT/$TEST_DIR/bin/uv"
 export FLAMEGRAPH_DIR="$ROOT/$TEST_DIR/bin"

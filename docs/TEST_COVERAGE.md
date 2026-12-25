@@ -1,43 +1,37 @@
 # Moonraker test coverage map
 
-Source root: `vendor/moonraker/moonraker/`
-Test root: `vendor/moonraker/tests/` (in the Moonraker checkout; `vendor/moonraker/`
-is gitignored and absent from a fresh phobos checkout)
+This page maps the tests of Moonraker itself, not those of phobos. The
+[API name gate](api/COVERAGE_HEATMAP.md) and the [build matrix](BUILDS.md) describe separate
+checks of registration and targets. They do not assign a percentage to behavioral parity.
 
-Line counts are `wc -l` at vendored commit `900848584374`.
-
-This maps Moonraker's upstream tests, not phobos's own suite. The
-[API name gate](api/COVERAGE_HEATMAP.md) and [build matrix](BUILDS.md) describe
-separate registration and target checks. They do not assign a percentage to
-behavioral parity.
+The sources are in `vendor/moonraker/moonraker/` and the tests in `vendor/moonraker/tests/`.
+Both belong to the Moonraker checkout: `vendor/moonraker/` is gitignored and absent from a
+fresh phobos checkout. Line counts (LOC) are `wc -l` at the vendored commit `900848584374`.
 
 ## Status
 
-- The recorded 2026-06-01 upstream run collected 473 tests across 4 files
-  (`test_config.py`, `test_database.py`, `test_klippy_connection.py`, `test_server.py`).
-- CI does not run it: `.github/workflows/test_code.yaml` runs only flake8 and mypy.
-- That run had 1 pass, 6 failures and 466 fixture setup errors. The `event_loop`
-  fixture in `conftest.py` and `EventLoop` usage no longer match the asyncio API
-  the source calls. See [`TEST_RUN_FINDINGS.md`](TEST_RUN_FINDINGS.md).
-- The failed run does not measure behavioral coverage. The tables record what
-  the suite nominally targets, not what runs green.
+- The recorded run of 2026-06-01 collected 473 tests in 4 files (`test_config.py`,
+  `test_database.py`, `test_klippy_connection.py` and `test_server.py`).
+- Moonraker's CI does not run them. `.github/workflows/test_code.yaml` runs only flake8 and
+  mypy.
+- That run had 1 pass, 6 failures and 466 fixture setup errors. The `event_loop` fixture in
+  `conftest.py` and the use of `EventLoop` no longer match the asyncio API that the source
+  calls. See [`TEST_RUN_FINDINGS.md`](TEST_RUN_FINDINGS.md).
+- The failed run does not measure behavioral coverage. The tables record what the suite is
+  meant to test, not what passes.
 
 ## Classification
 
-- **Direct**: a test file imports the module and references its symbols.
-- **Indirect**: no test imports the module, but a test server instantiates it,
-  either because it is in `CORE_COMPONENTS` (`moonraker/server.py:61`) or
-  because `assets/moonraker/base_server.conf` declares its section (`[database]
-  [machine] [file_manager] [secrets]`). It runs only through construction,
+- Direct: a test file imports the module and references its symbols.
+- Indirect: no test imports the module, but a test server instantiates it, either because it
+  is in `CORE_COMPONENTS` (`moonraker/server.py:61`) or because
+  `assets/moonraker/base_server.conf` declares its section
+  (`[database] [machine] [file_manager] [secrets]`). It runs only through construction,
   `component_init` and `close`, with no behavioral assertions.
-- **Untested**: no test loads or references it.
+- Untested: no test loads or references it.
 
 `CORE_COMPONENTS` (always loaded by `load_components()`):
-`dbus_manager, database, file_manager, authorization, klippy_apis, machine, data_store,
-shell_command, proc_stats, job_state, job_queue, history, http_client, announcements,
-webcam, extensions`.
-
----
+`dbus_manager, database, file_manager, authorization, klippy_apis, machine, data_store, shell_command, proc_stats, job_state, job_queue, history, http_client, announcements, webcam, extensions`.
 
 ## Top-level modules (`moonraker/`)
 
@@ -70,21 +64,19 @@ webcam, extensions`.
 | `utils/sysfs_devs.py` | 467 | Untested |  |  |
 | `utils/versions.py` | 420 | Untested |  | Git/version parsing for update_manager. |
 
----
-
 ## Components (`moonraker/components/`)
 
 | Component | LOC | Tested? | By which test | Notes |
 |---|---|---|---|---|
-| `database.py` | 1743 | **Direct** | test_database | Most thorough behavioral suite: insert/get/update/delete/batch, nested keys, namespaces, threaded variants, encode/decode errors, drop. `MoonrakerDatabase` exercised heavily (also configured in base_server.conf). |
-| `klippy_connection.py` | 852 | **Direct** | test_klippy_connection, test_server | `KlippyRequest`, connect/reconnect/shutdown, UDS access errors, read/write errors+cancel, process unknown/invalid request, remote method call, missing requirements. Strong nominal coverage. |
+| `database.py` | 1743 | Direct | test_database | Most thorough behavioral suite: insert/get/update/delete/batch, nested keys, namespaces, threaded variants, encode/decode errors, drop. `MoonrakerDatabase` exercised heavily (also configured in base_server.conf). |
+| `klippy_connection.py` | 852 | Direct | test_klippy_connection, test_server | `KlippyRequest`, connect/reconnect/shutdown, UDS access errors, read/write errors+cancel, process unknown/invalid request, remote method call, missing requirements. Strong nominal coverage. |
 | `klippy_apis.py` | 302 | Direct | test_server, test_klippy_connection | `KlippyAPI` imported directly; used via `klippy_connection.klippy_apis` for status updates. |
 | `gpio.py` | 275 | Direct | test_config | Imported directly; gpio-out config parsing tested against `MockGpiod`. |
 | `websockets.py` | 498 | Direct | test_server | `lookup_component("websockets")`, endpoint registration check, websocket server.info/server.config requests via WebsocketClient fixture. |
 | `application.py` | 1185 | Direct (lookup) | test_server | `lookup_component("application")`, http/ssl server presence, endpoint registration (`/server/info`, `/server/config`). Not in CORE list but loaded as the HTTP app. |
 | `authorization.py` | 941 | Indirect | (CORE) | Loaded as core; no auth behavior asserted. |
 | `machine.py` | 2172 | Indirect | (CORE + configured) | Loaded; no behavior asserted. |
-| `file_manager/file_manager.py` | 2649 | Indirect | (CORE + configured) | Loaded; **no file ops, upload, metadata, or roots tested**. |
+| `file_manager/file_manager.py` | 2649 | Indirect | (CORE + configured) | Loaded; no file ops, upload, metadata, or roots tested. |
 | `file_manager/metadata.py` | 1467 | Untested |  | Slicer metadata parser, never invoked by tests. |
 | `secrets.py` | 90 | Indirect | (configured) | `[secrets]` in base_server.conf; assets `secrets.ini`/`secrets.json` present but no assertions. |
 | `data_store.py` | 174 | Indirect | (CORE) |  |
@@ -110,7 +102,7 @@ webcam, extensions`.
 | `simplyprint.py` | 1671 | Untested |  |  |
 | `spoolman.py` | 427 | Untested |  |  |
 | `td1.py` | 309 | Untested |  |  |
-| `template.py` | 113 | Untested* |  | Jinja templates exercised indirectly through confighelper `get_template` tests, but the component file itself isn't loaded by tests. |
+| `template.py` | 113 | Untested |  | Jinja templates exercised indirectly through confighelper `get_template` tests, but the component file itself isn't loaded by tests. |
 | `wled.py` | 635 | Untested |  |  |
 | `zeroconf.py` | 420 | Untested |  |  |
 
@@ -127,148 +119,172 @@ webcam, extensions`.
 | `update_manager/base_deploy.py` | 119 | Untested |  |
 | `update_manager/common.py` | 113 | Untested |  |
 
----
-
-## Per-test-file summary
+## Summary per test file
 
 ### `test_config.py` (496 LOC, 79 tests)
-Targets `confighelper.ConfigHelper` and `confighelper.ConfigError`. Exercises:
-- Generic accessors: section lookup, `get_name`, `has_option`, `__contains__`, get_hash.
-- Typed getters with full pass/fail/default/min-max/deprecation matrices:
-  string, int, float, boolean, list, int-list, float-list, multi-list, dict.
-- Template getters (`get_template`, async render, render-fail, `load_template`, deprecation).
-- GPIO-out parsing (`TestGetGpioOut`) against the `MockGpiod` mock: chip/invert/initial-value/invalid.
-- Supplemental config loading (`supplemental.conf`, prefix sections), missing/error handling.
-- `get_configuration` no-exist / no-access / no-server paths.
-- Config backup: find/create/skip backup file (`.moonraker.conf.bkp`).
-Directly imports `moonraker.components.gpio` and `moonraker.server.Server`.
+
+It tests `confighelper.ConfigHelper` and `confighelper.ConfigError`, and imports
+`moonraker.components.gpio` and `moonraker.server.Server` directly. It covers:
+
+- general accessors: section lookup, `get_name`, `has_option`, `__contains__` and get_hash;
+- typed getters for string, int, float, boolean, list, int-list, float-list, multi-list and
+  dict, each with pass, fail, default, min/max and deprecation;
+- template getters: `get_template`, async render, a failing render, `load_template` and
+  deprecation;
+- GPIO outputs (`TestGetGpioOut`) against the mock `MockGpiod`: chip, inversion, initial value
+  and invalid values;
+- supplemental configuration (`supplemental.conf`, sections with a prefix), and how missing
+  files and errors are handled;
+- `get_configuration` for a file that does not exist, cannot be read or has no server section;
+- the backup of the configuration (`.moonraker.conf.bkp`): finding, creating and skipping it.
 
 ### `test_database.py` (1461 LOC, 310 tests)
-Targets `MoonrakerDatabase` (database component). Class hierarchy with threaded and
-non-threaded variants (`ThreadedTest`/`BaseTest`). Exercises CRUD end-to-end:
-- Instantiation/initial state, invalid namespace wrap, encode/decode errors, nonetype insert.
-- Insert: record, nested, nested-invalid-assign, reduce-failure, overwrite, batch, batch-overwrite.
-- Get: record, namespace (+fail/default), nested (+no-key/default), key-list, invalid key/type.
-- Update: record, nested, replace-nested, replace-nested-dict, namespace/record/key fail paths.
-- Delete: nested item, nested dict, record, last-nested, drop-db, fail paths.
-- Core-server-loaded vs preloaded state, unallowed-method registration guard, namespace wrapping.
-The fixtures include legacy lmdb assets. The pinned Moonraker source uses SQLite
-and includes lmdb migration; phobos supports SQLite and its file backend.
+
+It tests `MoonrakerDatabase`, the database component, in classes with and without threads
+(`ThreadedTest`, `BaseTest`), from inserting to deleting:
+
+- the first state after creation, invalid namespace wrappers, encoding and decoding errors,
+  and inserting None;
+- insert: a record, a nested record, an invalid nested assignment, a failing reduce,
+  overwriting, a batch, and a batch that overwrites;
+- get: a record, a namespace (also failing and with a default), a nested record (also without
+  the key and with a default), a list of keys, and an invalid key or type;
+- update: a record, a nested record, replacing a nested value or dict, and failures of
+  namespace, record and key;
+- delete: a nested item, a nested dict, a record, the last nested item, the whole database,
+  and failures;
+- the state with loaded core components and with preloaded data, the guard against registering
+  methods that are not allowed, and namespace wrappers.
+
+The fixtures include old lmdb assets. The pinned Moonraker source uses SQLite and can migrate
+from lmdb. phobos supports SQLite and its file backend.
 
 ### `test_klippy_connection.py` (260 LOC, 24 tests)
-Targets `klippy_connection.KlippyConnection` + `KlippyRequest`, against a **real Klipper
-subprocess** (`KlippyProcess` fixture). Exercises:
-- Startup, gcode response, shutdown, reconnect, status updates (via `klippy_apis`).
-- Klippy error state, missing-requirements detection.
-- Connection close idempotency, init error, connect/wait-connect failure.
-- UDS socket missing / no-access (`_do_connect`).
-- Write paths: not-connected, write error, cancellation.
-- Read paths: read error, cancellation, decode error.
-- Process: unknown method, unknown request, invalid request, remote-method call.
+
+It tests `klippy_connection.KlippyConnection` and `KlippyRequest` against a real Klipper
+process (the fixture `KlippyProcess`). It covers:
+
+- startup, G-code responses, shutdown, reconnect, and status updates (via `klippy_apis`);
+- the error state of Klippy, and missing requirements;
+- closing a connection twice, an error at the start, and failures to connect or to wait for
+  the connection;
+- a Unix socket that is missing or not accessible (`_do_connect`);
+- writing without a connection, a write error and a cancellation;
+- a read error, a cancellation and a decoding error;
+- an unknown method, an unknown request, an invalid request, and a call to a remote method.
 
 ### `test_server.py` (518 LOC, 60 tests)
-Targets `server.Server` lifecycle + `application` (HTTP) + `websockets`. Exercises:
-- Bad-config and config/log warning handling; unparsed config items.
-- File logger, signal handler.
-- `TestInstantiation`: app args, API version, pending tasks, klippy info/state/host info,
-  klippy_connection presence, loaded component list, endpoint-registered check, notification dispatch.
-- `TestLoadComponent`: load/lookup success+fail, defaults, failed-component set, component_attr.
-- `TestCoreServer` / `TestServerInit`: http servers up, warnings, failed components,
-  lookups across all core/loaded components, remote-method registration.
-- `TestServerStart` / `TestSecureServerStart`: plain and SSL server start (uses generated
-  `ssl_certs` fixture + `base_server_ssl.conf`).
-- `TestEndpoints`: `/server/info`, `/server/config` over both HTTP (`HttpClient`) and
-  WebSocket (`WebsocketClient`); server.info/server.config JSON-RPC.
-- `main` entry: normal, config-error, restore-config (`.moonraker.conf.bkp`).
-- Event system: register sync/async event, send sync/async event, remote method running.
-- Server restart and websocket restart.
 
----
+It tests the life of `server.Server`, `application` (HTTP) and `websockets`. It covers:
 
-## Gaps: important components with no behavioral coverage
+- a bad configuration, warnings about configuration and log, and items of the configuration
+  that nothing parsed;
+- the file logger and the signal handler;
+- `TestInstantiation`: app arguments, API version, pending tasks, the information, state and
+  host information of Klippy, the presence of klippy_connection, the list of loaded
+  components, the check for registered endpoints, and the dispatch of notifications;
+- `TestLoadComponent`: load and lookup with success and failure, defaults, the set of failed
+  components, and component_attr;
+- `TestCoreServer` and `TestServerInit`: running HTTP servers, warnings, failed components,
+  lookups of all core and loaded components, and the registration of remote methods;
+- `TestServerStart` and `TestSecureServerStart`: the start of a plain and of an SSL server
+  (with the generated `ssl_certs` fixture and `base_server_ssl.conf`);
+- `TestEndpoints`: `/server/info` and `/server/config` over HTTP (`HttpClient`) and over
+  WebSocket (`WebsocketClient`), and server.info and server.config over JSON-RPC;
+- `main`: a normal start, a configuration error, and restoring the configuration
+  (`.moonraker.conf.bkp`);
+- events: registering and sending synchronous and asynchronous events, and running a remote
+  method;
+- restarts of the server and of the WebSocket.
 
-Ranked by importance for a faithful reimplementation (API surface area × client
-reliance × logic complexity). "Indirect-load only" means a test server constructs
-the module but asserts no behavior, so it is a conformance gap.
+## Important components without behavioral coverage
 
-1. **`file_manager/file_manager.py` (2649)**: file/dir CRUD, uploads, gcode roots,
-   inotify, move/copy. Central to every UI client. *Indirect-load only; zero behavior tested.*
-2. **`file_manager/metadata.py` (1467)**: slicer metadata extraction (thumbnails,
-   print time, filament). Output is consumed verbatim by clients. *Untested.*
-3. **`update_manager/*` (4277 total)**: git/app/python/system/net deploy + orchestrator.
-   Large, stateful, security-sensitive. *Untested.*
-4. **`power.py` (1693)**: device power control (many backends: gpio, tasmota, shelly,
-   http, mqtt, etc.). Big API surface, high client usage. *Untested.*
-5. **`machine.py` (2172)**: system/service control, shutdown/reboot, sudo, provider
-   detection. *Indirect-load only.*
-6. **`authorization.py` (941)**: API-key/JWT/trusted-network auth, the security gate
-   for every endpoint. *Indirect-load only; no auth flows tested.*
-7. **`mqtt.py` (883)**: MQTT transport + bridge; whole alternative API path. *Untested.*
-8. **`history.py` (654)**: job history persistence and totals. *Indirect-load only.*
-9. **`job_queue.py` (357)**: print queue ordering/transitions. *Indirect-load only.*
-10. **`http_client.py` (531)**: outbound HTTP used by many components; note the test
-    `HttpClient` fixture is unrelated (it's a tornado test client). *Indirect-load only.*
-11. **`websockets.py` (498)**: only `server.info`/`server.config` round-trips covered;
-    subscription/notification/connection-management logic untested.
-12. **`announcements.py` (556)**, **`webcam.py` (466)**, **`extensions.py` (257)**:
-    core-loaded but behavior untested.
-13. **`spoolman.py` (427)**, **`sensor.py` (345)**, **`notifier.py` (217)**,
-    **`octoprint_compat.py` (413)**, **`simplyprint.py` (1671)**, **`wled.py` (635)**,
-    **`zeroconf.py` (420)**, **`ldap.py` (147)**, **`paneldue.py` (742)**,
-    **`td1.py` (309)**, **`analysis.py` (546)**, **`button.py` (125)**: fully untested
-    optional integrations.
+The list is ordered by importance for a faithful reimplementation, that is by the size of the
+API, by how much clients rely on it, and by the complexity of the logic. "Loaded only" means
+that a test server constructs the module and no test checks its behavior, so this is a gap in
+conformance. The numbers in parentheses are lines.
 
-Nominal behavioral coverage exists only for `database`, `klippy_connection`/`klippy_apis`,
-`confighelper`, `server` lifecycle, `application`/`websockets` (server.info/config only),
-`gpio` parsing. Everything else is indirect-load-only or untested.
+1. `file_manager/file_manager.py` (2649) creates, reads, changes and deletes files and
+   directories, and handles uploads, the G-code roots, inotify, moves and copies. Every client
+   with a user interface depends on it. Loaded only, no behavior tested.
+2. `file_manager/metadata.py` (1467) extracts slicer metadata: thumbnails, print time and
+   filament. Clients use its output unchanged. Untested.
+3. `update_manager/*` (4277 in total) deploys from git, apps, Python, the system and the
+   network, and coordinates that. It is large, keeps state and matters for security. Untested.
+4. `power.py` (1693) controls power devices with many backends, among them gpio, tasmota,
+   shelly, http and mqtt. It has a large API that clients use a lot. Untested.
+5. `machine.py` (2172) controls the system and its services: shutdown, reboot, sudo, and the
+   detection of the provider. Loaded only.
+6. `authorization.py` (941) handles API keys, JWTs and trusted networks, and guards every
+   endpoint. Loaded only, no login is tested.
+7. `mqtt.py` (883) is the MQTT transport and bridge, a complete second way to use the API.
+   Untested.
+8. `history.py` (654) stores the job history and its totals. Loaded only.
+9. `job_queue.py` (357) orders the print queue and moves between jobs. Loaded only.
+10. `http_client.py` (531) sends the HTTP requests of many components. The test fixture
+    `HttpClient` has nothing to do with it, it is a tornado test client. Loaded only.
+11. `websockets.py` (498) is covered only for requests to `server.info` and `server.config`.
+    Subscriptions, notifications and the management of connections are untested.
+12. `announcements.py` (556), `webcam.py` (466) and `extensions.py` (257) are loaded as core
+    components, and their behavior is untested.
+13. `spoolman.py` (427), `sensor.py` (345), `notifier.py` (217), `octoprint_compat.py` (413),
+    `simplyprint.py` (1671), `wled.py` (635), `zeroconf.py` (420), `ldap.py` (147),
+    `paneldue.py` (742), `td1.py` (309), `analysis.py` (546) and `button.py` (125) are
+    optional and completely untested.
 
----
+Behavioral tests exist on paper only for `database`, `klippy_connection` and `klippy_apis`,
+`confighelper`, the life of `server`, `application` and `websockets` (server.info and
+server.config only), and the parsing of `gpio`. Everything else is only loaded, or untested.
 
 ## Test fixtures and mocks (`tests/`)
 
 ### `tests/conftest.py` (244 lines)
-- `ssl_certs` (session, autouse): generates self-signed cert/key for SSL server tests.
-- `event_loop` (class): provides the asyncio loop; the cause of the mass
-  fixture errors.
-- `session_args` (session): copies config assets into a tmp tree, returns path map
-  (`moonraker.conf`, `moonraker.log`, db path, etc.).
-- `klippy_session` (session) / `klippy` (class): start a real `KlippyProcess`.
-- `path_args` (class): per-class path map, honors `@pytest.mark.run_paths(...)`.
-- `base_server` (class): constructs a `Server` without loading components.
-- `full_server` (class): `base_server` + `load_components()`.
-- `ready_server` (class): `full_server` + connected `klippy`.
-- `http_client` / `websocket_client` (async): provide the client fixtures below.
-- Also `core_server` (in test_server) loads only CORE_COMPONENTS.
+
+- `ssl_certs` (session, autouse) generates a self-signed certificate and key for the SSL
+  tests.
+- `event_loop` (class) provides the asyncio loop. It causes the 466 setup errors.
+- `session_args` (session) copies configuration assets into a temporary tree and returns a map
+  of paths (`moonraker.conf`, `moonraker.log`, the path of the database and others).
+- `klippy_session` (session) and `klippy` (class) start a real `KlippyProcess`.
+- `path_args` (class) is a map of paths per class and respects `@pytest.mark.run_paths(...)`.
+- `base_server` (class) constructs a `Server` without loading components.
+- `full_server` (class) is `base_server` with `load_components()`.
+- `ready_server` (class) is `full_server` with a connected `klippy`.
+- `http_client` and `websocket_client` (async) provide the client fixtures below.
+- `core_server`, which is in test_server, loads only CORE_COMPONENTS.
 
 ### `tests/fixtures/`
-- `klippy_process.py`, **`KlippyProcess`**: launches a real Klipper instance against
-  `assets/klipper/*.cfg` + `klipper.dict`; `start/stop/restart/send_gcode/get_paths`.
-  Requires a Klipper checkout/venv to run.
-- `http_client.py`, **`HttpClient`**: tornado `AsyncHTTPClient` wrapper with
-  `get/post/delete/_do_request`, captures response headers. (Test client, not the
-  `http_client` component.)
-- `websocket_client.py`, **`WebsocketClient`**: JSON-RPC-over-WS client;
-  `connect(token)`, `request(method, params)`, notify-callback registration,
-  `WebsocketError` decoding. Used for the `server.info`/`server.config` WS tests.
+
+- `klippy_process.py` has `KlippyProcess`, which starts a real Klipper with
+  `assets/klipper/*.cfg` and `klipper.dict` and offers
+  `start/stop/restart/send_gcode/get_paths`. It needs a Klipper checkout with its virtual
+  environment.
+- `http_client.py` has `HttpClient`, a wrapper around tornado's `AsyncHTTPClient` with
+  `get/post/delete/_do_request`, which keeps the response headers. It is a test client and not
+  the `http_client` component.
+- `websocket_client.py` has `WebsocketClient`, a client for JSON-RPC over WebSocket with
+  `connect(token)`, `request(method, params)`, callbacks for notifications, and decoding of
+  `WebsocketError`. The WebSocket tests of `server.info` and `server.config` use it.
 
 ### `tests/mocks/`
-- `mock_gpio.py`, **`MockGpiod`** + `MockChip`/`MockLine`/`MockLineEvent`/`MockChipWrapper`:
-  in-memory libgpiod replacement (request/release/set/get value, simulate line events).
-  Enables `gpio`/config gpio-out tests without hardware.
+
+- `mock_gpio.py` has `MockGpiod` with `MockChip`, `MockLine`, `MockLineEvent` and
+  `MockChipWrapper`. It replaces libgpiod in memory: request, release, set and read values,
+  and simulate line events. With it the tests of `gpio` and of GPIO outputs in the
+  configuration need no hardware.
 
 ### `tests/assets/`
-- `klipper/`: `base_printer.cfg`, `error_printer.cfg`, `missing_reqs.cfg`, `klipper.dict`.
-- `moonraker/`: `base_server.conf`, `base_server_ssl.conf`, `invalid_config.conf`,
-  `unparsed_server.conf`, `supplemental.conf`, `secrets.ini`, `secrets.json`,
-  plus the lmdb store assets (`data.mdb`, `lock.mdb`, `bare_db.cdb`).
 
----
+- `klipper/`: `base_printer.cfg`, `error_printer.cfg`, `missing_reqs.cfg` and `klipper.dict`.
+- `moonraker/`: `base_server.conf`, `base_server_ssl.conf`, `invalid_config.conf`,
+  `unparsed_server.conf`, `supplemental.conf`, `secrets.ini`, `secrets.json`, and the lmdb
+  assets `data.mdb`, `lock.mdb` and `bare_db.cdb`.
 
 ## Totals
 
-Counts of the module rows in the tables above. The tables omit the
-package `__init__.py` files of `components/`, `file_manager/` and
-`update_manager/`, so the vendored tree has 69 `.py` files and the tables list 66.
+These are the counts of the module rows in the tables above. The tables omit the package
+`__init__.py` files of `components/`, `file_manager/` and `update_manager/`, so the vendored
+tree has 69 `.py` files and the tables list 66.
 
 | Classification | Modules |
 |---|---|

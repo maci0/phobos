@@ -191,7 +191,7 @@ pub const TestServer = struct {
         // interactions that deadlock the test harness.
         self.app.machine_ctx.no_proc_stat_timer = true;
         // Test clients connect from loopback without credentials. A config
-        // with `[authorization] trusted_clients` replaces this table.
+        // with an `[authorization]` section replaces this table.
         try self.app.auth_ctx.setTrustedClients("127.0.0.1 ::1");
         if (config_path) |path| try self.app.setConfig(self.io, path);
 
@@ -534,6 +534,46 @@ test "use_xheaders false ignores X-Real-Ip and X-Forwarded-For on the live serve
     defer alloc.free(on_body);
     // Same headers rewrite the client to 8.8.8.8, which is not trusted.
     try std.testing.expect(std.mem.find(u8, on_body, "\"code\":401") != null);
+}
+
+test "a user logged in from an untrusted address uploads and downloads with one-time tokens" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.cfg", .data = "[authorization]\nforce_logins: true\n" });
+    const cfg_path = try tmp.dir.realPathFileAlloc(io, "m.cfg", alloc);
+    defer alloc.free(cfg_path);
+    const ts = try TestServer.initWithConfig(alloc, cfg_path);
+    defer ts.stop();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Reply = struct {
+        fn string(al: std.mem.Allocator, body: []const u8, field: ?[]const u8) ![]const u8 {
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, al, body, .{});
+            const result = parsed.object.get("result") orelse return error.TestUnexpectedResult;
+            return if (field) |name| result.object.get(name).?.string else result.string;
+        }
+    };
+
+    // The section names no trusted client, so loopback needs credentials too.
+    try std.testing.expect(std.mem.find(u8, try ts.get(a, "/server/info"), "\"code\":401") != null);
+    const key = try a.dupe(u8, &ts.app.auth_ctx.api_key);
+    const created = try ts.postJsonWithHeaders(a, "/access/user", "{\"username\":\"ann\",\"password\":\"pw\"}", &.{.{ .name = "X-Api-Key", .value = key }});
+    const login: std.http.Header = .{ .name = "Authorization", .value = try a.print("Bearer {s}", .{try Reply.string(a, created, "token")}) };
+    const config = try ts.getWithHeaders(a, "/server/config", &.{login});
+    try std.testing.expect(std.mem.find(u8, config, "\"trusted_clients\":[]") != null);
+
+    try ts.tmp.dir.createDirPath(ts.io, "gcodes");
+    const token = try Reply.string(a, try ts.getWithHeaders(a, "/access/oneshot_token", &.{login}), null);
+    const path = try a.print("/server/files/list?token={s}", .{token});
+    try std.testing.expect(std.mem.find(u8, try ts.get(a, path), "\"result\"") != null);
+    // Used up.
+    try std.testing.expect(std.mem.find(u8, try ts.get(a, path), "\"code\":401") != null);
+    // The token of a regular user does not read the API key.
+    const second = try Reply.string(a, try ts.getWithHeaders(a, "/access/oneshot_token", &.{login}), null);
+    try std.testing.expect(std.mem.find(u8, try ts.get(a, try a.print("/access/api_key?token={s}", .{second})), "\"code\":403") != null);
 }
 
 test "a peer outside trusted_clients gets 401 on the live server" {
@@ -1007,7 +1047,7 @@ test "database: POST to forbidden namespace returns 403 error" {
     defer parsed.deinit();
     const err = parsed.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 403), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Forbidden", err.get("message").?.string);
+    try std.testing.expectEqualStrings("Read/Write access to namespace 'database' is forbidden", err.get("message").?.string);
 }
 
 test "database: POST to protected namespace (moonraker) returns error" {
@@ -1024,7 +1064,7 @@ test "database: POST to protected namespace (moonraker) returns error" {
     defer parsed.deinit();
     const err = parsed.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 403), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Forbidden", err.get("message").?.string);
+    try std.testing.expectEqualStrings("Write access to namespace 'moonraker' is forbidden", err.get("message").?.string);
 }
 
 test "database: POST /server/database/compact returns previous_size and new_size" {
@@ -1139,6 +1179,84 @@ test "REST and JSON-RPC preserve public missing-argument and namespace messages"
         const rpc_err = rpc.value.object.get("error").?.object;
         try std.testing.expectEqualStrings(case.message, rpc_err.get("message").?.string);
         try std.testing.expectEqual(case.code, rpc_err.get("code").?.integer);
+    }
+}
+
+test "failed requests give Moonraker's status, code and reason" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    alloc.free(try ts.uploadFile(alloc, "gcodes", null, "part.gcode", "G28\n"));
+    // Some of the methods are not served over HTTP.
+    const client = try @import("ws_client.zig").connect(ts, alloc);
+    defer client.close();
+    const Case = struct { []const u8, []const u8, i64, []const u8 };
+    for ([_]Case{
+        .{ "access.login", "{\"username\":\"u\",\"password\":\"p\",\"source\":\"x\"}", 400, "Invalid 'source': x" },
+        .{ "access.refresh_jwt", "{\"refresh_token\":\"x\"}", -32602, "Invalid Refresh Token" },
+        .{ "access.delete_user", "{\"username\":\"nobody\"}", 400, "No registered user: nobody" },
+        .{ "access.delete_user", "{\"username\":\"_API_KEY_USER_\"}", 400, "Invalid Request for reserved user _API_KEY_USER_" },
+        .{ "server.announcements.dismiss", "{\"entry_id\":\"none\"}", 400, "No key matching entry id: none" },
+        .{ "server.announcements.delete_feed", "{\"name\":\"none\"}", 400, "Feed 'none' not stored" },
+        .{ "server.database.get_item", "{\"namespace\":\"webcams\",\"key\":[1,{}]}", 400, "Invalid Key Format: '[1, {}]'" },
+        .{ "server.database.post_backup", "{\"filename\":\"../x\"}", 400, "Invalid name ../x." },
+        .{ "server.database.delete_backup", "{\"filename\":\"none.db\"}", -32601, "Backup file none.db does not exist" },
+        .{ "server.database.restore", "{\"filename\":\"none.db\"}", 400, "Restoration File none.db does not exist" },
+        .{ "server.files.get_directory", "{\"path\":\"none\"}", 400, "Invalid root path (none)" },
+        .{ "server.files.get_directory", "{\"path\":\"gcodes/none\"}", 400, "Directory does not exist (gcodes/none)" },
+        .{ "server.files.get_directory", "{\"path\":\"gcodes/../../etc\"}", 400, "Invalid path request, 'gcodes/../../etc' is outside root 'gcodes'" },
+        .{ "server.files.delete_file", "{\"path\":\"gcodes/none.gcode\"}", 400, "Invalid file path: gcodes/none.gcode" },
+        .{ "server.files.metadata", "{\"filename\":\"none.gcode\"}", -32601, "Metadata not available for <none.gcode>" },
+        .{ "server.files.metascan", "{\"filename\":\"none.gcode\"}", -32601, "File 'none.gcode' does not exist" },
+        .{ "server.files.copy", "{\"source\":\"gcodes/none\",\"dest\":\"gcodes/x\"}", 400, "File gcodes/none does not exist" },
+        .{ "server.files.zip", "{\"items\":[]}", 400, "At least one file or directory must be specified" },
+        .{ "server.history.get_job", "{\"uid\":\"none\"}", 400, "Invalid job uid: none" },
+        .{ "server.history.get_job", "{\"uid\":\"FFFF\"}", -32601, "Invalid job uid: FFFF" },
+        .{ "server.history.list", "{\"order\":\"up\"}", 400, "Invalid `order` value: UP" },
+        .{ "server.history.list", "{\"limit\":\"many\"}", 400, "Unable to convert argument [limit] to <class 'int'>: value received: many" },
+        .{ "server.job_queue.post_job", "{\"filenames\":[\"none.gcode\"]}", 400, "G-Code File none.gcode does not exist" },
+        .{ "server.logs.rollover", "{\"application\":\"none\"}", 400, "Unknown application none" },
+        .{ "server.sensors.info", "{\"sensor\":\"none\"}", 400, "No valid sensor named none" },
+        .{ "server.webcams.get_item", "{\"name\":\"none\"}", -32601, "Webcam none not found" },
+        .{ "server.webcams.get_item", "{\"uid\":\"1\"}", -32601, "Webcam with UID 1 not found" },
+        .{ "server.webcams.post_item", "{\"name\":7}", 400, "Invalid value received for argument 'name'.  Expected str type, received int" },
+        .{ "machine.device_power.post_device", "{\"device\":\"none\",\"action\":\"on\"}", 400, "No valid device named none" },
+        .{ "machine.wled.get_strip", "{\"strip\":\"none\"}", 400, "No valid strip named none" },
+        .{ "machine.update.client", "{\"name\":\"none\"}", -32601, "Updater none not available" },
+        .{ "machine.update.refresh", "{\"name\":\"none\"}", 400, "No updater registered for 'none'" },
+    }) |case| {
+        const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, try client.call(a, case[0], case[1]), .{});
+        const failure = (reply.object.get("error") orelse return error.TestUnexpectedResult).object;
+        std.testing.expectEqualStrings(case[3], failure.get("message").?.string) catch |err| {
+            std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+            return err;
+        };
+        std.testing.expectEqual(case[2], failure.get("code").?.integer) catch |err| {
+            std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+            return err;
+        };
+    }
+    // The text of a failed request does not reach the next one.
+    const plain = try ts.get(alloc, "/server/files/gcodes/none.gcode");
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "none\"") == null);
+}
+
+test "printer.objects.query needs objects, and an HTTP query names them" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    try ts.startKlippyBridge();
+    const missing = try ts.postJson(alloc, "/server/jsonrpc", "{\"jsonrpc\":\"2.0\",\"method\":\"printer.objects.query\",\"params\":{\"toolhead\":null},\"id\":1}");
+    defer alloc.free(missing);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":400,\"message\":\"Missing Argument [objects]\"},\"id\":1}", missing);
+    for ([_][]const u8{ "/printer/objects/query", "/printer/objects/query?toolhead" }) |path| {
+        const answered = try ts.get(alloc, path);
+        defer alloc.free(answered);
+        try std.testing.expectEqualStrings("{\"result\":\"ok\"}", answered);
     }
 }
 
@@ -1263,7 +1381,7 @@ test "sensor: GET /server/sensors/info without sensor param returns error" {
     defer parsed.deinit();
     const err = parsed.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Invalid params", err.get("message").?.string);
+    try std.testing.expectEqualStrings("No data for argument: sensor", err.get("message").?.string);
 }
 
 test "sensor: GET /server/sensors/measurements returns empty object (no sensors)" {
@@ -1393,7 +1511,7 @@ test "access: wrong password login returns an error envelope" {
     defer parsed.deinit();
     const err = parsed.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Invalid password", err.get("message").?.string);
+    try std.testing.expectEqualStrings("Invalid Password", err.get("message").?.string);
 }
 
 test "access: GET /access/users/list returns a users array" {
@@ -1488,7 +1606,7 @@ test "files: upload → list → metadata → download round-trip" {
     // Exact stable-UUID for rel "round.gcode" (see stableUuid); a len>0
     // check would pass even if the seed switched to the abs path/root.
     try std.testing.expectEqualStrings("f056190d-a911-9d04-66de-a5ec833c4147", md_res.get("uuid").?.string);
-    try std.testing.expectEqual(@as(usize, 0), md_res.get("thumbnails").?.array.items.len);
+    try std.testing.expect(md_res.get("thumbnails") == null);
 
     // Download round-trips the exact bytes.
     const dl = try ts.get(alloc, "/server/files/gcodes/round.gcode");
@@ -1744,8 +1862,11 @@ test "fuzz upload print flags queue only requested gcode files" {
             const parsed = try std.json.parseFromSlice(std.json.Value, alloc, response, .{});
             defer parsed.deinit();
             const result = parsed.value.object;
-            try std.testing.expect(!result.get("print_started").?.bool);
-            try std.testing.expectEqual(enabled and requested and gcode, result.get("print_queued").?.bool);
+            try std.testing.expectEqual(gcode, result.contains("print_started"));
+            if (gcode) {
+                try std.testing.expect(!result.get("print_started").?.bool);
+                try std.testing.expectEqual(enabled and requested, result.get("print_queued").?.bool);
+            }
         }
     }.run, .{});
 }
@@ -2374,8 +2495,8 @@ test "power: GET /machine/device_power/device?device=unknown returns error" {
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
     const err = p.value.object.get("error").?.object;
-    try std.testing.expectEqual(@as(i64, 404), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Not Found", err.get("message").?.string);
+    try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("No valid device named unknown", err.get("message").?.string);
 }
 
 test "power: POST /machine/device_power/on with no args returns error" {
@@ -2390,7 +2511,7 @@ test "power: POST /machine/device_power/on with no args returns error" {
     // Empty params → InvalidParams error envelope.
     const err = p.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Invalid params", err.get("message").?.string);
+    try std.testing.expectEqualStrings("No arguments provided", err.get("message").?.string);
 }
 
 test "power: batch status with unknown device returns device_not_found" {
@@ -2481,8 +2602,8 @@ test "wled: GET /machine/wled/strip?strip=unknown returns error" {
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
     const err = p.value.object.get("error").?.object;
-    try std.testing.expectEqual(@as(i64, 404), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Not Found", err.get("message").?.string);
+    try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("No valid strip named ghost", err.get("message").?.string);
 }
 
 test "wled: batch status with unknown strip returns strip_not_found" {
@@ -2585,7 +2706,7 @@ test "td1: POST /machine/td1/reboot without serial returns error envelope" {
     defer p.deinit();
     const err = p.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Invalid params", err.get("message").?.string);
+    try std.testing.expectEqualStrings("No data for argument: serial", err.get("message").?.string);
 }
 
 // ---------------------------------------------------------------------------
@@ -2780,6 +2901,89 @@ test "printer: a second start of an extracted 3MF is not sent to Klipper" {
     defer repeat_parsed.deinit();
     try std.testing.expect(repeat_parsed.value.object.get("error") == null);
     try std.testing.expectEqualStrings("ok", repeat_parsed.value.object.get("result").?.string);
+}
+
+test "printer: an endpoint that only Klipper knows answers over HTTP and JSON-RPC" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    const missing = try ts.get(alloc, "/printer/sim/echo");
+    defer alloc.free(missing);
+    try std.testing.expect(std.mem.find(u8, missing, "404") != null);
+    try ts.startKlippyBridge();
+    const rpc =
+        \\{"jsonrpc":"2.0","method":"printer.sim.echo","params":{"a":1},"id":1}
+    ;
+    const replies = [_][]u8{ try ts.get(alloc, "/printer/sim/echo?a=1"), try ts.postJson(alloc, "/printer/sim/echo", "{}"), try ts.postJson(alloc, "/server/jsonrpc", rpc) };
+    defer for (replies) |reply| alloc.free(reply);
+    for (replies) |reply| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, reply, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("result").?.object.get("echo").?.bool);
+    }
+    // The route stays when Klipper goes, as in Moonraker.
+    ts.app.klippy_ctx.stop(ts.io);
+    const gone = try ts.get(alloc, "/printer/sim/echo");
+    defer alloc.free(gone);
+    try std.testing.expect(std.mem.find(u8, gone, "Klippy Host not connected") != null);
+}
+
+test "printer: history records who started a print, by request, upload and queue" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    try ts.startKlippyBridge();
+    const Start = enum { request, upload, select, nobody };
+    for (std.enums.values(Start)) |start| {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const name = @tagName(start);
+        const reply = switch (start) {
+            .request => try ts.postJson(a, "/printer/print/start", "{\"filename\":\"request.gcode\"}"),
+            .upload => try ts.postJson(a, "/server/files/upload", "--upload\r\nContent-Disposition: form-data; name=\"print\"\r\n\r\ntrue\r\n--upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload.gcode\"\r\n\r\nG1 X5\n\r\n--upload--\r\n"),
+            .select => blk: {
+                a.free(try ts.uploadFile(a, "gcodes", null, "select.gcode", "G28\n"));
+                break :blk try ts.postJson(a, "/api/files/moonraker/gcodes/select.gcode", "{\"command\":\"select\",\"print\":true}");
+            },
+            .nobody => "",
+        };
+        try std.testing.expect(std.mem.find(u8, reply, "error") == null);
+        for ([_][]const u8{ "printing", "complete" }) |state| {
+            const stats = try std.json.parseFromSliceLeaky(std.json.Value, a, try a.print("{{\"state\":\"{s}\",\"filename\":\"{s}.gcode\"}}", .{ state, name }), .{});
+            ts.app.core.run(ts.io, @import("../components/job_state.zig").JobStateCtx.statusUpdate, .{ ts.app.job_state_ctx, stats });
+        }
+        const list = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.get(a, "/server/history/list?limit=1"), .{});
+        const job = list.object.get("result").?.object.get("jobs").?.array.items[0].object;
+        try std.testing.expectEqualStrings(try a.print("{s}.gcode", .{name}), job.get("filename").?.string);
+        try std.testing.expectEqualStrings(if (start == .nobody) "No User" else "_TRUSTED_USER_", job.get("user").?.string);
+    }
+}
+
+test "MQTT publishes Klipper's first status when the broker connects later" {
+    const mqtt = @import("../components/mqtt.zig");
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    try ts.startKlippyBridge();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = ts.app.mqtt_ctx;
+    try ctx.setConfig(.{ .address = "127.0.0.1", .instance_name = "p", .clock_io = ts.io, .status_objects = try mqtt.parseStatusObjects(a, "mcu=mcu_version") });
+    const status = &ctx.status.?;
+    try ts.app.core.run(ts.io, mqtt.MqttCtx.klippyState, .{ ctx, true });
+    const first = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"mcu\":{\"mcu_version\":\"v1\"}}", .{});
+    try ts.app.core.run(ts.io, mqtt.MqttCtx.klippyStatus, .{ ctx, first, std.json.Value{ .float = 1 } });
+    // Only the start of the connection is queued.
+    try std.testing.expectEqual(1, status.pending.len);
+    status.setBrokerConnected(true);
+    // Asked for once.
+    for (0..2) |_| {
+        try app_mod.SensorMqttBridge.publishMissedStatus(ts.app, ts.io, a);
+        try std.testing.expectEqual(2, status.pending.len);
+        try std.testing.expectEqualStrings("{\"mcu\":{\"mcu_version\":\"sim\"}}", status.pending.at(1).update.bytes);
+    }
 }
 
 test "printer: with Klippy sim, print.start returns success" {

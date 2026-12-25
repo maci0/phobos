@@ -1,7 +1,7 @@
 //! MQTT 3.1, 3.1.1 and 5 client over `std.Io.net`.
 //!
-//! A thin, synchronous client: connect → CONNACK, publish, subscribe, ping,
-//! and a `readOne` step that decodes a single inbound packet, dispatches
+//! A synchronous client: connect (which waits for CONNACK), publish, subscribe,
+//! ping, and a `readOne` step that decodes a single inbound packet, dispatches
 //! PUBLISH frames to a callback and answers the QoS 1 and QoS 2 handshakes.
 //! The owning component (`mqtt.zig`) drives `readOne` from a background task and
 //! sends `ping` every half keepalive interval. Writes are serialized on
@@ -40,13 +40,13 @@ pub const MqttClient = struct {
     stream: net.Stream,
     protocol: proto.Protocol = .v311,
     limits: proto.Properties = .{ .next = 0 },
-    /// Persistent receive buffer + reader. Heap-owned so the reader's internal
-    /// buffer pointer stays valid for the client's lifetime.
+    /// Receive buffer and reader for the whole connection. Heap-owned so the
+    /// reader's internal buffer pointer stays valid for the client's lifetime.
     reader_buf: []u8,
     rdr: net.Stream.Reader,
-    /// Reusable inbound packet-body buffer, so steady inbound traffic does not
-    /// alloc/free per packet. The body returned by readPacket borrows this;
-    /// valid only until the next read.
+    /// Reusable buffer for inbound packet bodies, so that steady traffic does
+    /// not allocate and free per packet. The body returned by readPacket borrows
+    /// it and is valid only until the next read.
     body_scratch: std.ArrayList(u8) = .empty,
     /// Pending ids and completion events are protected by pending_mutex.
     next_id: u16 = 1,
@@ -110,9 +110,9 @@ pub const MqttClient = struct {
             .reader_buf = reader_buf,
             .rdr = stream.reader(handshake_io, reader_buf),
         };
-        // On any handshake-failure return below, release the socket + the
-        // (possibly grown) body scratch. These do NOT fire on the success path
-        // (the returned struct owns them; the caller's deinit frees them).
+        // If the handshake fails below, release the socket and the body
+        // scratch, which may have grown. On success the returned client owns
+        // both and the caller's deinit frees them.
         errdefer self.body_scratch.deinit(gpa);
 
         // Optional TLS handshake before MQTT CONNECT.
@@ -191,8 +191,8 @@ pub const MqttClient = struct {
         return &self.rdr.interface;
     }
 
-    /// Encode + send a PUBLISH. QoS 1 and 2 allocate a packet id; the broker's
-    /// PUBACK/PUBREC is handled by the read loop.
+    /// Encode and send a PUBLISH. QoS 1 and 2 allocate a packet id; the read
+    /// loop handles the broker's PUBACK or PUBREC.
     pub fn publish(self: *MqttClient, topic: []const u8, payload: []const u8, qos: u2, retain: bool) !void {
         const slot = if (qos > 0) try self.reserve(if (qos == 1) .puback else .pubrec, false) else null;
         var sent = false;
@@ -209,9 +209,10 @@ pub const MqttClient = struct {
         try self.writeLocked(pkt);
     }
 
-    /// Off-reader callers only. Timeout covers lock acquisition, write and ACK.
-    /// Cancellation or timeout closes this session before retiring its packet id.
-    /// The caller's connection may start its next request once the packet is sent.
+    /// Must not be called from the reader. The timeout covers lock acquisition,
+    /// the write and the ACK. Cancellation or a timeout closes this session
+    /// before its packet id is retired. The caller's connection may start its
+    /// next request once the packet is sent.
     pub fn publishAwait(self: *MqttClient, topic: []const u8, payload: []const u8, qos: u2, retain: bool, timeout: ?Io.Duration) !void {
         const limit: Io.Timeout = if (timeout) |duration| .{ .deadline = .fromNow(self.io, .{ .raw = duration, .clock = .awake }) } else .none;
         const entry = if (qos == 0) null else try self.reserve(if (qos == 1) .puback else .pubrec, true);
@@ -378,10 +379,11 @@ pub const MqttClient = struct {
         return proto.readPacket(self.inIface(), self.gpa, &self.body_scratch, max_packet_len);
     }
 
-    /// Read and dispatch one inbound packet. PUBLISH → on_publish, then PUBACK
-    /// (QoS 1) or PUBREC (QoS 2). PUBREL → PUBCOMP and PUBREC → PUBREL complete
-    /// the QoS 2 flows. ACKs complete their registered packet ids; protocol and
-    /// transport failures wake every pending caller. Returns the handled type.
+    /// Read and dispatch one inbound packet. A PUBLISH goes to on_publish and is
+    /// then answered with PUBACK (QoS 1) or PUBREC (QoS 2). To complete the
+    /// QoS 2 flows, PUBREL is answered with PUBCOMP and PUBREC with PUBREL. ACKs
+    /// complete their registered packet ids; protocol and transport failures
+    /// wake every pending caller. Returns the handled type.
     pub fn readOne(self: *MqttClient) !proto.PacketType {
         errdefer self.cancelPending();
         const pkt = try self.readPacket();
@@ -902,13 +904,13 @@ pub const TestBroker = struct {
         len.* = n;
     }
 
-    /// Accept + handshake + service `nframes` client packets.
+    /// Accept a connection, answer CONNECT and service `nframes` client packets.
     pub fn run(self: *TestBroker, nframes: usize) void {
         const stream = self.server.accept(self.io) catch return;
         self.stream = stream;
         var r = stream.reader(self.io, &self.rbuf);
 
-        // CONNECT → CONNACK accepted.
+        // Answer CONNECT with an accepting CONNACK.
         const c = proto.readPacket(&r.interface, self.alloc, &self.body, max_packet_len) catch return;
         copy(&self.connect, &self.connect_len, c.body);
         if (c.body.len < 10) return;
@@ -929,7 +931,7 @@ pub const TestBroker = struct {
                     const offset: usize = if (protocol == .v5) 5 else 4;
                     if (pkt.body.len > offset) copy(&self.last_subscribe, &self.last_subscribe_len, pkt.body[offset .. pkt.body.len - 1]);
                     _ = self.subscribes.fetchAdd(1, .release);
-                    // SUBACK: packet id + granted qos 0.
+                    // SUBACK: the packet id and granted QoS 0.
                     if (protocol == .v5)
                         self.writeAll(stream, &.{ 0x90, 4, @intCast(pid >> 8), @truncate(pid), 0, 0 }) catch return
                     else
@@ -1054,10 +1056,10 @@ fn freeTcpPort(io: Io) !u16 {
     return srv.socket.address.getPort();
 }
 
-// End-to-end MQTT over TLS: socat TLS-terminates and forwards to the plaintext
-// TestBroker (std has no TLS server, so socat is the TLS peer). Skips if
-// openssl/socat aren't installed; a real handshake/CONNACK failure still fails.
-test "client connects over TLS (socat OpenSSL proxy → plaintext broker)" {
+// MQTT over TLS from client to broker: socat terminates TLS and forwards to the
+// plaintext TestBroker, because std has no TLS server. Skips if openssl or socat
+// is not installed; a real handshake or CONNACK failure still fails.
+test "client connects over TLS (socat OpenSSL proxy to a plaintext broker)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1100,7 +1102,7 @@ test "client connects over TLS (socat OpenSSL proxy → plaintext broker)" {
     var bf = try io.concurrent(TestBroker.run, .{ &broker, @as(usize, 1) });
     defer bf.cancel(io);
 
-    // Connect over TLS, retrying while socat comes up (~up to 5 s).
+    // Connect over TLS, retrying for up to about 5 s while socat starts.
     var client: ?MqttClient = null;
     var tries: usize = 0;
     while (tries < 50) : (tries += 1) {
@@ -1280,12 +1282,12 @@ test "fuzz readOne: arbitrary broker bytes after CONNACK never crash the client"
     }.run, .{});
 }
 
-// Structure-aware sequence fuzz: the broker sends a Smith-built sequence of
-// well-formed QoS 0/1/2 PUBLISH+PUBREL packets (packet ids drawn from a small
-// pool). Random bytes almost never form this sequence, so the inbound QoS 2
-// dedup table (`inbound_qos2` via `readOne`), redelivery suppression and
-// PUBREL release otherwise go unfuzzed. Invariants: the dedup table holds no
-// duplicate nonzero ids and deliveries never exceed packets sent.
+// The broker sends a Smith-built sequence of well-formed QoS 0/1/2 PUBLISH and
+// PUBREL packets, with packet ids from a small pool. Random bytes almost never
+// form such a sequence, so without this test the inbound QoS 2 dedup table
+// (`inbound_qos2` via `readOne`), redelivery suppression and PUBREL release are
+// not fuzzed. Invariants: the dedup table holds no duplicate nonzero ids and
+// deliveries never exceed packets sent.
 test "fuzz readOne QoS2 sequence: deliveries dedup and PUBREL always releases" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {

@@ -21,7 +21,8 @@ defaults:
   run:
     shell: bash
 
-# A running deployment finishes; of the waiting ones only the newest is kept.
+# A running deployment is not canceled. Of those that wait, only the newest is
+# kept.
 concurrency:
   group: pages
   cancel-in-progress: false

@@ -1,7 +1,7 @@
 //! MQTT Klippy status publication. Selectors and queued JSON are owned here.
 //! Ingest may run under Core; only the joined worker calls the publisher.
-//! Snapshots and merged caches are limited to 64 KiB; pending updates to 32
-//! entries and 256 KiB. Enqueue failures return to callers; worker failures log.
+//! Snapshots and merged caches are limited to 64 KiB, pending updates to 32
+//! entries and 256 KiB. Enqueue failures return to callers; the worker logs its own.
 const std = @import("std");
 const jv = @import("../json/value.zig");
 const connections = @import("../server/connections.zig");
@@ -14,7 +14,7 @@ const max_pending_bytes = 256 * 1024;
 const max_pending_updates = 32;
 const shutdown_timeout: Io.Duration = .fromSeconds(1);
 
-/// All arguments are borrowed until this call returns; called outside Core.
+/// All arguments are borrowed until this call returns. Called outside Core.
 pub const PublishFn = *const fn (*anyopaque, []const u8, []const u8, u2, bool) anyerror!void;
 
 pub const Options = struct {
@@ -50,6 +50,8 @@ pub const StatusCtx = struct {
     pending_bytes: usize = 0,
     klippy_connected: bool = false,
     initial_pending: bool = false,
+    /// The first status came while the broker was not connected.
+    initial_missed: bool = false,
     broker_connected: bool = false,
     stopping: bool = false,
     wake: Io.Event = .unset,
@@ -78,7 +80,7 @@ pub const StatusCtx = struct {
         self.* = undefined;
     }
 
-    /// Before start only. A rejected replacement leaves the previous config intact.
+    /// Call only before start. A rejected replacement leaves the previous config intact.
     pub fn setConfig(self: *StatusCtx, options: Options) !void {
         if (self.worker != null or self.pending.len != 0) return error.AlreadyStarted;
         if (!std.math.isFinite(options.status_interval) or
@@ -138,6 +140,14 @@ pub const StatusCtx = struct {
         self.broker_connected = connected;
     }
 
+    /// Whether the first status since Klipper connected was dropped. True only once.
+    pub fn takeMissed(self: *StatusCtx) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        defer self.initial_missed = false;
+        return self.initial_missed;
+    }
+
     /// The query/subscribe response starts a fresh timer, including an empty snapshot.
     pub fn klippyStarted(self: *StatusCtx, status: std.json.Value, eventtime: f64) !void {
         return self.enqueue(status, eventtime, true);
@@ -155,8 +165,9 @@ pub const StatusCtx = struct {
         defer self.mutex.unlock(self.io);
         if (self.stopping) return error.Stopped;
         if (!self.enabled() or (!started and !self.klippy_connected)) return;
-        // Moonraker ignores updates while MQTT is disconnected, including the initial snapshot.
+        // Moonraker ignores updates while MQTT is disconnected.
         if (!self.broker_connected and !started) {
+            if (self.initial_pending) self.initial_missed = true;
             self.initial_pending = false;
             return;
         }
@@ -170,9 +181,9 @@ pub const StatusCtx = struct {
         else
             .{ .object = .empty };
         if (!initial) {
-            // One pass: drop empty per-object entries (common when a client
-            // subscribes to fields absent from this push) instead of an
-            // orderedRemove per hit, which re-scans/shifts the map each time.
+            // Drop empty per-object entries in one pass (common when a client
+            // subscribes to fields absent from this push). An orderedRemove
+            // per hit would scan and shift the map each time.
             var w: usize = 0;
             const keys = filtered.object.keys();
             const values = filtered.object.values();
@@ -201,7 +212,7 @@ pub const StatusCtx = struct {
         self.wake.set(self.io);
     }
 
-    /// Queues an ordered cache flush and stops the timer. No network work under Core.
+    /// Queues an ordered cache flush and stops the timer. Does no network work under Core.
     pub fn klippyDisconnected(self: *StatusCtx) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -212,6 +223,7 @@ pub const StatusCtx = struct {
         self.pending.pushBackAssumeCapacity(.disconnected);
         self.klippy_connected = false;
         self.initial_pending = false;
+        self.initial_missed = false;
         self.wake.set(self.io);
     }
 
@@ -228,7 +240,7 @@ pub const StatusCtx = struct {
         self.worker = try self.io.concurrent(run, .{self});
     }
 
-    /// Signals first, then cancels any stalled publish after the shutdown budget and joins.
+    /// Signals the worker, cancels a stalled publish after the shutdown budget and joins.
     pub fn stop(self: *StatusCtx) void {
         self.mutex.lockUncancelable(self.io);
         self.stopping = true;
@@ -236,7 +248,7 @@ pub const StatusCtx = struct {
         self.mutex.unlock(self.io);
         if (self.worker) |*worker| {
             self.done.waitTimeout(self.io, .{ .duration = .{ .raw = shutdown_timeout, .clock = .awake } }) catch |err| switch (err) {
-                error.Timeout => std.log.warn("MQTT status worker did not stop within {d}s; cancelling", .{@divTrunc(shutdown_timeout.nanoseconds, std.time.ns_per_s)}),
+                error.Timeout => std.log.warn("MQTT status worker did not stop within {d}s; canceling it", .{@divTrunc(shutdown_timeout.nanoseconds, std.time.ns_per_s)}),
                 error.Canceled => {},
             };
             worker.cancel(self.io);
@@ -256,7 +268,7 @@ pub const StatusCtx = struct {
                 self.mutex.unlock(self.io);
                 self.flush() catch |err| {
                     if (err == error.Canceled) return;
-                    std.log.err("MQTT status shutdown flush failed: {s}", .{@errorName(err)});
+                    std.log.err("the last MQTT status before shutdown was not published: {s}", .{@errorName(err)});
                 };
                 return;
             }
@@ -277,7 +289,7 @@ pub const StatusCtx = struct {
         }
     }
 
-    /// Worker-only, or synchronous tests with no worker. now is monotonic seconds.
+    /// Called only by the worker, or by tests without one. `now` is monotonic seconds.
     pub fn tick(self: *StatusCtx, now: f64) !void {
         const cfg = self.config orelse return;
         var remaining: usize = max_pending_updates + 1;
@@ -492,6 +504,35 @@ test "mqtt status interval merges latest fields and disconnect flushes in order"
     try std.testing.expectEqual(@as(usize, 3), capture.messages.items.len);
 }
 
+test "a first status that came before the broker is reported missed once" {
+    const alloc = std.testing.allocator;
+    const selectors = try std.json.parseFromSlice(std.json.Value, alloc, "{\"extruder\":null}", .{});
+    defer selectors.deinit();
+    const status = try std.json.parseFromSlice(std.json.Value, alloc, "{\"extruder\":{\"temperature\":20}}", .{});
+    defer status.deinit();
+    var ctx = StatusCtx.init(alloc, std.testing.io);
+    defer ctx.deinit();
+    try ctx.setConfig(.{ .instance_name = "forge", .status_objects = selectors.value });
+    try std.testing.expect(!ctx.takeMissed());
+    try ctx.klippyStarted(.{ .object = .empty }, 1);
+    try std.testing.expect(!ctx.takeMissed());
+    try ctx.ingest(status.value, 1);
+    try std.testing.expect(ctx.takeMissed());
+    // Later updates are not the first status.
+    try ctx.ingest(status.value, 2);
+    try std.testing.expect(!ctx.takeMissed());
+    // Klipper disconnected before anybody asked.
+    try ctx.klippyDisconnected();
+    try ctx.klippyStarted(.{ .object = .empty }, 3);
+    try ctx.ingest(status.value, 3);
+    try ctx.klippyDisconnected();
+    try std.testing.expect(!ctx.takeMissed());
+    ctx.setBrokerConnected(true);
+    try ctx.klippyStarted(.{ .object = .empty }, 4);
+    try ctx.ingest(status.value, 4);
+    try std.testing.expect(!ctx.takeMissed());
+}
+
 test "mqtt status timer sleeps while its cache is empty and keeps its schedule" {
     const alloc = std.testing.allocator;
     const selectors = try std.json.parseFromSlice(std.json.Value, alloc, "{\"extruder\":null}", .{});
@@ -511,7 +552,7 @@ test "mqtt status timer sleeps while its cache is empty and keeps its schedule" 
     try ctx.tick(100.5);
     try std.testing.expectEqual(@as(usize, 1), capture.messages.items.len);
     try std.testing.expect(ctx.cache == null);
-    // Idle for several intervals, then an update between two ticks waits for the next one.
+    // After several idle intervals, an update between two ticks waits for the next one.
     try ctx.ingest(update.value, 12);
     try ctx.tick(103.25);
     try std.testing.expectEqual(@as(?f64, 103.5), ctx.next_tick);

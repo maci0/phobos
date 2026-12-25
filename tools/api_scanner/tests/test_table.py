@@ -1,4 +1,4 @@
-"""Tests for the `table` subcommand (per-call API coverage table generator)."""
+"""Tests of the `table` subcommand, which makes the API coverage table."""
 
 from __future__ import annotations
 
@@ -56,7 +56,8 @@ PHOBOS = {
         {"path": "/machine/reboot"},
         {"path": "/server/analysis/status"},
     ],
-    # server.missing absent → ❌; plus two extras (a remote method + a printer.* proxy)
+    # server.missing is not here, so its status is ❌. Two calls are not in the
+    # baseline: a remote method and a printer.* call that goes to Klipper.
     "jsonrpc_methods": ["server.info", "machine.reboot", "server.analysis.status",
                         "set_wled", "printer.info"],
     "notifications": ["notify_klippy_ready", "notify_status_update"],
@@ -66,26 +67,26 @@ PHOBOS = {
 
 def test_generate_marks_status_and_deltas():
     md = generate(BASELINE, PHOBOS)
-    # No-op delta for reboot.
+    # DELTAS lists reboot as a no-op.
     assert "machine.reboot" in md
     assert S_NOOP in md
-    # Partial delta for analysis.
+    # DELTAS lists a difference for analysis.
     assert S_PARTIAL in md
-    # Missing method gets ❌ Missing.
+    # A missing method has the status ❌ Missing.
     assert "`server.missing`" in md
     assert S_MISSING in md
-    # Dynamic endpoint is not reported missing.
+    # A dynamic endpoint does not count as missing.
     assert "Dynamic endpoint registration" in md
-    # Full + matches for the plain endpoint.
+    # An endpoint without an entry in DELTAS is Full.
     assert S_FULL in md
 
 
 def test_extension_classification():
-    # set_wled is a baseline remote method (also exposed as JSON-RPC).
+    # set_wled is a remote method of the baseline and is also in JSON-RPC.
     assert "remote method" in classify_extra("set_wled", {"set_wled"})
-    # printer.* is the is_remote proxied path.
+    # printer.* is an is_remote endpoint that goes to Klipper.
     assert "is_remote" in classify_extra("printer.info", set())
-    # anything else is a genuine phobos shim.
+    # Everything else exists only in phobos.
     assert "shim" in classify_extra("server.weird_internal", set())
     assert "Forge-X" in classify_extra("machine.timelapse.render", set())
 
@@ -173,18 +174,18 @@ def test_table_check_detects_stale(tmp_path):
     paths = ["--baseline", str(base), "--phobos", str(dump), "--phobos-source", str(source),
              "--output", str(out)]
 
-    # Generate → writes the file, exit 0.
+    # This writes the file and exits with 0.
     rc = cli.main(["table", *paths])
     assert rc == 0
     assert out.is_file()
-    # --check on the fresh file passes.
+    # --check accepts the new file.
     rc = cli.main(["table", *paths, "--check"])
     assert rc == 0
-    # Corrupt the file → --check fails (exit 1).
+    # After a change in the file, --check exits with 1.
     out.write_text("stale\n")
     rc = cli.main(["table", *paths, "--check"])
     assert rc == 1
-    # A notification that nothing sends fails before the file is compared.
+    # A notification that nobody sends is an error before the file is compared.
     cli.main(["table", *paths])
     (source / "a.zig").write_text("")
     assert cli.main(["table", *paths, "--check"]) == 1

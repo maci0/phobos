@@ -1,6 +1,6 @@
-"""CLI entry point: ``python3 -m api_scanner <mode> [options]``.
+"""Command line: ``python3 -m api_scanner <mode> [options]``.
 
-Run from the ``tools/`` directory, or with ``tools`` on PYTHONPATH, e.g.::
+Run it in the ``tools/`` directory or with ``tools`` on PYTHONPATH, for example::
 
     PYTHONPATH=tools python3 -m api_scanner scan --source vendor/moonraker/moonraker
 """
@@ -24,7 +24,7 @@ PHOBOS_SOURCE = Path(__file__).resolve().parents[2] / "src"
 
 
 def _dump(obj: dict[str, Any]) -> str:
-    # sort_keys for stable key order; the lists are already sorted by scanner.
+    # sort_keys fixes the order of the keys. The scanner has sorted the lists.
     return json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
@@ -37,7 +37,7 @@ def _require_source(source: str) -> bool:
     if os.path.isdir(source):
         return True
     sys.stderr.write(
-        f"source not found: {source} (expected the Moonraker checkout; "
+        f"source not found: {source} (it must be a Moonraker checkout; "
         "clone it with: git clone https://github.com/Arksine/moonraker "
         "vendor/moonraker && git -C vendor/moonraker checkout 73e8d797660c)\n"
     )
@@ -103,7 +103,7 @@ def cmd_table(args: argparse.Namespace) -> int:
         return 2
     if unsent := table_module.undocumented_unsent(args.phobos_source):
         sys.stderr.write(
-            f"never sent: {', '.join(unsent)}; send them or add a "
+            f"never sent: {', '.join(unsent)}; send them, or add a "
             '"notify:<name>" entry with the reason to DELTAS in table.py\n'
         )
         return 1
@@ -116,7 +116,7 @@ def cmd_table(args: argparse.Namespace) -> int:
             current = fh.read()
         if current != rendered:
             sys.stderr.write(
-                f"{args.output} is stale; regenerate with "
+                f"{args.output} is out of date; generate it again with "
                 f"`python3 -m api_scanner table --phobos <dump> --output {args.output}`\n"
             )
             return 1
@@ -147,7 +147,10 @@ def cmd_diff(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="api_scanner",
-        description="Extract and diff Moonraker's API surface.",
+        description=(
+            "Extract the API of Moonraker from its source code, and compare it "
+            "with an earlier scan or with phobos."
+        ),
     )
     sub = p.add_subparsers(dest="mode", required=True)
 
@@ -155,39 +158,39 @@ def build_parser() -> argparse.ArgumentParser:
                        ("diff", cmd_diff)):
         sp = sub.add_parser(name)
         sp.add_argument("--source", default=DEFAULT_SOURCE,
-                        help="Moonraker source root (default: %(default)s)")
+                        help="Moonraker source directory (default: %(default)s)")
         sp.add_argument("--baseline", default=DEFAULT_BASELINE,
-                        help="baseline JSON path (default: %(default)s)")
+                        help="baseline JSON file (default: %(default)s)")
         sp.set_defaults(func=func)
 
     cov = sub.add_parser(
         "coverage",
-        help="Compare phobos --dump-api output against the Moonraker baseline.",
+        help="Compare the output of phobos --dump-api with the Moonraker baseline.",
     )
     cov.add_argument(
         "--baseline", default=DEFAULT_BASELINE,
-        help="Moonraker baseline JSON (default: %(default)s)",
+        help="JSON file of the Moonraker baseline (default: %(default)s)",
     )
     cov.add_argument(
         "--phobos", required=True,
-        help="Path to phobos --dump-api JSON output",
+        help="JSON file with the output of phobos --dump-api",
     )
     cov.set_defaults(func=cmd_coverage)
 
     tbl = sub.add_parser(
         "table",
-        help="Generate the per-call API coverage table (Markdown).",
+        help="Generate the Markdown table with the status of every API call.",
     )
     tbl.add_argument("--baseline", default=DEFAULT_BASELINE,
-                     help="Moonraker baseline JSON (default: %(default)s)")
+                     help="JSON file of the Moonraker baseline (default: %(default)s)")
     tbl.add_argument("--phobos", required=True,
-                     help="Path to phobos --dump-api JSON output")
+                     help="JSON file with the output of phobos --dump-api")
     tbl.add_argument("--phobos-source", type=Path, default=PHOBOS_SOURCE,
-                     help="phobos src directory, searched for sent notifications")
+                     help="src directory of phobos, searched for the notifications it sends")
     tbl.add_argument("--output", default="docs/api/API_COVERAGE.md",
-                     help="Write the table here; empty for stdout (default: %(default)s)")
+                     help="File for the table; empty for stdout (default: %(default)s)")
     tbl.add_argument("--check", action="store_true",
-                     help="Exit 1 if --output is stale (CI gate); don't rewrite it.")
+                     help="Do not write the table. Exit 1 if --output is out of date (used in CI).")
     tbl.set_defaults(func=cmd_table)
 
     return p

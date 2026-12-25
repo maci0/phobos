@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Conformance replay harness: replays golden requests against phobos.
+"""Send the recorded requests to phobos and compare its answers with Moonraker's.
 
-Reads a golden capture file produced by ``capture.py``, starts phobos with
-equivalent configuration, replays the identical request sequence, captures
-phobos' responses and notifications, and asserts **normalized equality**
-against the golden stream per the §8a normalization manifest.
+The script reads a file that ``capture.py`` wrote and starts phobos with an
+equivalent configuration. It sends the same requests in the same order and
+compares the replies and notifications of phobos with the recorded ones. Some
+values always differ, such as ids and times. The manifest below (§8a) says which
+fields are masked, sorted or changed on both sides before the comparison.
 
-This file holds the only implementation of the normalization rules.
+The rules for this are only in this file.
 
 Usage:
   zig build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/conformance
@@ -30,24 +31,22 @@ import time
 from typing import Any
 
 # ---------------------------------------------------------------------------
-# Dependencies (checked lazily, after argument parsing)
+# Dependencies
 # ---------------------------------------------------------------------------
-# httpx/websockets are imported inside the request paths below, not at
-# module top: `--help` and usage errors must work with a bare interpreter
-# that has no project dependencies installed (argparse exits 0/2 before
-# any network dependency is touched).
-_MISSING_DEPS = ("httpx required: uv run --locked python conformance/replay.py ... "
-                 "(project dev dependencies)")
+# httpx and websockets are imported only when they are needed. `--help` and
+# usage errors must also work with a Python that has no packages installed.
+_MISSING_DEPS = ("httpx and websockets are needed. Run: "
+                 "uv run --locked python conformance/replay.py ...")
 
-httpx = None  # imported lazily by _require_deps()
-ws_connect = None  # imported lazily by _require_deps()
+httpx = None  # set by _require_deps()
+ws_connect = None  # set by _require_deps()
 
 
 def _require_deps() -> tuple:
     """Import httpx and the websockets client, or exit 1 with how to get them."""
     global httpx, ws_connect
     try:
-        # Availability probe only: the client symbols below are what run.
+        # The names without the underscore are used below.
         import httpx as _httpx
         from websockets.asyncio.client import connect as _ws_connect
     except ImportError:
@@ -126,7 +125,7 @@ def _method_matches(pattern: str, method: str) -> bool:
         return True
     if pattern == method:
         return True
-    # Strip query string from method (e.g. "server.files.directory?path=gcodes")
+    # Compare without a query string ("server.files.directory?path=gcodes").
     if "?" in method:
         base = method.split("?", 1)[0]
         if pattern == base:
@@ -139,13 +138,14 @@ def _field_matches(pattern: str, field: str) -> bool:
         return True
     if pattern.startswith("*") and len(pattern) > 1 and "*" not in pattern[1:]:
         return field.endswith(pattern[1:])
-    # Support wildcard segments like "result.*.path" matching "result.foo.path"
+    # A "*" stands for one part of a path: "result.*.path" matches "result.foo.path".
     if "*" in pattern:
         import re
         regex = re.escape(pattern).replace(r"\*", r"[^.]+")
         if re.fullmatch(regex, field):
             return True
-    # Match by last component of a dotted path (e.g. "result.klippy_state" matches "klippy_state")
+    # A name also matches the last part of a path: "klippy_state" matches
+    # "result.klippy_state".
     if "." in field:
         last = field.rsplit(".", 1)[-1]
         if pattern == last:
@@ -173,7 +173,7 @@ def _norm_mask(value: Any) -> Any:
         return -1.0
     if isinstance(value, str):
         return "MASKED"
-    return value  # null, array, object; leave as-is
+    return value  # null, arrays and objects stay as they are
 
 
 def _norm_version_pin(value: Any) -> Any:
@@ -189,7 +189,7 @@ def _norm_path_relativize(value: Any) -> Any:
             idx = value.find(marker)
             if idx >= 0:
                 return "<DATADIR>/" + value[idx + len(marker):]
-        # Fall back to basename.
+        # Without a marker, keep only the file name.
         base = os.path.basename(value) if "/" in value or "\\" in value else value
         return "<DATADIR>/" + base
     return value
@@ -211,15 +211,15 @@ def _mask_leaf(value: Any) -> Any:
 
 
 def _norm_structure_compare(value: Any) -> Any:
-    """For container values: keep count and structure, mask all leaf values.
+    """Keep the length and structure of a list, and mask its values.
 
-    Arrays: each element's dict keys are preserved, leaf values → sentinel.
-    Sorted by serialized original before masking for deterministic order.
-    Numbers → 0, strings → "MASKED", bools → false, null → "MASKED".
+    The keys of each object stay. Numbers become 0, bools become false, and
+    strings and null become "MASKED". The list is sorted by its original content
+    before the values are masked, so that the order is always the same.
     """
     if not isinstance(value, list):
         return value
-    # Sort first for deterministic comparison (device lists, namespace lists).
+    # Lists of devices or namespaces have no fixed order.
     try:
         items = sorted(value, key=lambda x: json.dumps(x, sort_keys=True))
     except (TypeError, ValueError):
@@ -231,7 +231,7 @@ def _norm_structure_compare(value: Any) -> Any:
 
 
 def _norm_files_compare(value: Any) -> Any:
-    """For server.config files: keep filenames (path-relativized), mask sections."""
+    """Mask the files of server.config, but keep file names and section names."""
     if not isinstance(value, list):
         return value
     result = []
@@ -250,11 +250,11 @@ def _norm_files_compare(value: Any) -> Any:
 
 
 def _norm_object_compare(value: Any) -> Any:
-    """For object values: keep structure (keys + nesting), mask all leaf values.
+    """Keep the keys and the nesting of an object, and mask its values.
 
-    Numbers → 0, strings → "MASKED", bools → false, null → "MASKED".  Lists
-    and dicts are recursed into.  The goal is structural identity: same keys at
-    every level, same nesting, but no value-dependent comparison.
+    Numbers become 0, bools become false, and strings and null become "MASKED".
+    Nested lists and objects are treated the same way. Two objects are then
+    equal when they have the same keys at every level, whatever the values are.
     """
     if not isinstance(value, dict):
         return value
@@ -270,13 +270,12 @@ def _norm_object_compare(value: Any) -> Any:
 
 
 def normalize(obj: Any, method: str, path: str = "") -> Any:
-    """Recursively normalize `obj` according to the manifest for `method`."""
-    # mask on container replaces whole value with sentinel.
+    """Apply the rules of the manifest for `method` to `obj` and everything in it."""
+    # The rule "mask" replaces a whole list or object.
     if isinstance(obj, (dict, list)) and _should_apply(path, method, "mask"):
         return "MASKED"
 
     if isinstance(obj, dict):
-        # Check for structure_compare at this path (for object-level masking).
         if _should_apply(path, method, "structure_compare"):
             return _norm_object_compare(obj)
         result = {}
@@ -286,13 +285,10 @@ def normalize(obj: Any, method: str, path: str = "") -> Any:
         return result
 
     if isinstance(obj, list):
-        # Check for files_compare at this path.
         if _should_apply(path, method, "files_compare"):
             return _norm_files_compare(obj)
-        # Check for structure_compare at this path.
         if _should_apply(path, method, "structure_compare"):
             return _norm_structure_compare(obj)
-        # Check for sort_array.
         if _should_apply(path, method, "sort_array"):
             result = [normalize(item, method, path) for item in obj]
             return _norm_sort_array(result)
@@ -322,18 +318,15 @@ def normalize(obj: Any, method: str, path: str = "") -> Any:
             return _norm_mask(obj)
         return obj
 
-    return obj  # null, etc.
+    return obj  # null
 
 
 def _coerce_ints_to_floats(obj: Any) -> Any:
-    """Recursively convert all int values to float.
+    """Change every int in `obj` to a float.
 
-    Zig's std.json.Stringify serializes `.float = 20.0` as `20` (integer form)
-    while Python's json.dumps preserves the int/float type distinction.  This
-    causes spurious inequality when a value like `default_metadata_parser_timeout`
-    is `20.0` in the golden (parsed as float) but `20` from phobos (serialized
-    from `.float` without fractional part → parsed as int).  Normalizing to float
-    everywhere makes the comparison type-agnostic for numbers.
+    Zig writes the float 20.0 as `20`, and Python writes it as `20.0`. The same
+    value, such as `default_metadata_parser_timeout`, is then read as an int from
+    phobos and as a float from the golden file, and the texts would differ.
     """
     if isinstance(obj, int) and not isinstance(obj, bool):
         return float(obj)
@@ -345,7 +338,7 @@ def _coerce_ints_to_floats(obj: Any) -> Any:
 
 
 def normalized_equal(golden: Any, phobos: Any, method: str) -> bool:
-    """Return True if `golden` and `phobos` are normalized-equal for `method`."""
+    """Return True if both are equal after the rules for `method` were applied."""
     try:
         a = normalize(copy.deepcopy(golden), method)
         b = normalize(copy.deepcopy(phobos), method)
@@ -357,8 +350,11 @@ def normalized_equal(golden: Any, phobos: Any, method: str) -> bool:
 
 
 def responses_match(golden: dict, phobos: dict, method: str) -> bool:
-    """Compare two response envelopes. A `result` never matches an error, even
-    for a method whose whole result is masked."""
+    """Compare two replies.
+
+    A `result` never matches an error, also when the manifest masks the whole
+    result of the method.
+    """
     if ("result" in golden) != ("result" in phobos):
         return False
     return normalized_equal(
@@ -366,16 +362,16 @@ def responses_match(golden: dict, phobos: dict, method: str) -> bool:
 
 
 def _extract_method(req: dict) -> str:
-    """Extract the JSON-RPC method name from a request dict."""
+    """Return the JSON-RPC method name of a request."""
     if "method" in req:
         return req["method"]
-    # For HTTP REST, derive from path.
+    # A REST request has only a path. Its method name follows from it.
     path = req.get("path", "")
     return path.lstrip("/").replace("/", ".")
 
 
 def require_free_port(port: int) -> None:
-    """Refuse a port that another process serves: it would answer instead."""
+    """Raise an error if another process has the port, because it would answer."""
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -385,10 +381,10 @@ def require_free_port(port: int) -> None:
 
 
 # ===========================================================================
-# Phobos process management
+# The phobos process
 # ===========================================================================
 class PhobosRunner:
-    """Manage a phobos subprocess."""
+    """Starts and stops one phobos process."""
 
     def __init__(self, binary: pathlib.Path, port: int, workdir: pathlib.Path):
         self.binary = binary
@@ -397,9 +393,9 @@ class PhobosRunner:
         self.proc: subprocess.Popen | None = None
 
     def start(self) -> None:
-        """Write config, start phobos, wait for it to accept and stabilize."""
-        # The datadir lives in this run's workdir, so concurrent runs never
-        # share or delete each other's state.
+        """Write the configuration, start phobos and wait until it is ready."""
+        # Each run has its own data directory, so runs at the same time cannot
+        # use or delete each other's files.
         data_path = self.workdir / "data"
         cfg_path = self.workdir / "moonraker.conf"
         cfg_path.write_text(
@@ -426,7 +422,6 @@ class PhobosRunner:
             stderr=subprocess.DEVNULL,
         )
 
-        # Wait for phobos to accept connections.
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
@@ -440,8 +435,8 @@ class PhobosRunner:
         else:
             raise RuntimeError("phobos did not become ready within 10s")
 
-        # Wait for klippy_state to stabilize (KlippyCtx.start() may briefly
-        # show "connecting" before settling on "disconnected").
+        # klippy_state can be "connecting" for a moment after the start. Wait
+        # until it is "disconnected".
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             try:
@@ -459,7 +454,7 @@ class PhobosRunner:
             time.sleep(0.3)
 
     def stop(self) -> None:
-        """Terminate phobos."""
+        """Stop phobos."""
         if self.proc is None:
             return
         self.proc.send_signal(signal.SIGTERM)
@@ -471,10 +466,10 @@ class PhobosRunner:
 
 
 # ===========================================================================
-# Replay engine
+# Replay
 # ===========================================================================
 class ReplayEngine:
-    """Replays a golden capture stream against phobos and asserts equality."""
+    """Sends the recorded requests to phobos and collects the differences."""
 
     def __init__(self, port: int, golden_stream: list[dict], verbose: bool = False):
         self.port = port
@@ -483,13 +478,15 @@ class ReplayEngine:
         self.failures: list[str] = []
 
     async def replay(self) -> bool:
-        """Replay all events; return True if all pass."""
+        """Replay all events. Return True if none of them differs."""
         ws_conn = None
         ws_notifications: list[dict] = []
 
         async def ws_recv_response(ws, req_id):
-            """Recv from ws until the JSON-RPC response to `req_id` arrives.
-            Notifications (has "method", no "id") are accumulated."""
+            """Read from the WebSocket until the reply to `req_id` arrives.
+
+            Notifications have a "method" and no "id". They are kept for later.
+            """
             nonlocal ws_notifications
             while True:
                 raw = await asyncio.wait_for(ws.recv(), timeout=5)
@@ -501,7 +498,7 @@ class ReplayEngine:
                     ws_notifications.append(msg)
 
         async def ws_drain_notifications(ws, timeout: float = 0.5):
-            """Drain any remaining notifications after the main loop."""
+            """Read the notifications that still arrive after the last request."""
             nonlocal ws_notifications
             deadline = asyncio.get_event_loop().time() + timeout
             while asyncio.get_event_loop().time() < deadline:
@@ -540,7 +537,7 @@ class ReplayEngine:
 
                 if not responses_match(golden_resp, phobos_resp, method):
                     self.failures.append(
-                        f"[{idx}] http_get {path}: not normalized-equal\n"
+                        f"[{idx}] http_get {path}: the answers differ\n"
                         f"  method: {method}\n"
                         f"  golden: {json.dumps(golden_resp)[:200]}\n"
                         f"  phobos: {json.dumps(phobos_resp)[:200]}"
@@ -564,7 +561,7 @@ class ReplayEngine:
 
                 if not responses_match(golden_resp, phobos_resp, method):
                     self.failures.append(
-                        f"[{idx}] http_jsonrpc {method}: not normalized-equal\n"
+                        f"[{idx}] http_jsonrpc {method}: the answers differ\n"
                         f"  golden: {json.dumps(golden_resp)[:200]}\n"
                         f"  phobos: {json.dumps(phobos_resp)[:200]}"
                     )
@@ -575,9 +572,9 @@ class ReplayEngine:
                 if ws_conn is None:
                     _http, ws_connect = _require_deps()
                     ws_conn = await ws_connect(f"ws://127.0.0.1:{self.port}/websocket")
-                    # Give the proc_stat timer thread time to emit its first
-                    # notification (fires every 1s; first is immediate after
-                    # setIo but may have been lost before WS connect).
+                    # phobos sends its process statistics once a second. The
+                    # first one may come before this connection is open, so wait
+                    # for the next.
                     await asyncio.sleep(1.1)
 
                 try:
@@ -589,7 +586,7 @@ class ReplayEngine:
 
                 if not responses_match(golden_resp, phobos_resp, method):
                     self.failures.append(
-                        f"[{idx}] ws_jsonrpc {method}: not normalized-equal\n"
+                        f"[{idx}] ws_jsonrpc {method}: the answers differ\n"
                         f"  golden: {json.dumps(golden_resp)[:200]}\n"
                         f"  phobos: {json.dumps(phobos_resp)[:200]}"
                     )
@@ -597,11 +594,10 @@ class ReplayEngine:
                     print(f"  ✓ [{idx}] ws_jsonrpc {method}")
 
             elif kind == "ws_notification":
-                # Notifications are batch-compared at the end.
+                # Notifications are compared at the end.
                 pass
 
-        # --- Compare notifications ---
-        # Drain any remaining notifications before closing.
+        # Compare the notifications.
         if ws_conn is not None:
             await ws_drain_notifications(ws_conn, timeout=0.5)
             await ws_conn.close()
@@ -612,10 +608,10 @@ class ReplayEngine:
             if self.verbose:
                 print(f"  Comparing notifications: "
                       f"golden={len(golden_notifs)} phobos={len(ws_notifications)}")
-            # Compare notification names only (content is volatile, count is timing-dependent).
-            # Check that golden events are a subset (phobos may emit extra
-            # notifications that were not captured in the golden window, e.g.
-            # notify_klippy_disconnected).
+            # Compare only the names, because the content always changes and the
+            # number depends on the timing. Every recorded name must also come
+            # from phobos. phobos may send others that did not occur during the
+            # recording, such as notify_klippy_disconnected.
             golden_names = sorted({n.get("method", "") for n in golden_notifs})
             phobos_names = sorted({n.get("method", "") for n in ws_notifications})
             missing = [n for n in golden_names if n not in phobos_names]
@@ -638,12 +634,16 @@ class ReplayEngine:
 # Main
 # ===========================================================================
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="phobos conformance replay")
-    parser.add_argument("--phobos", required=True, help="Path to phobos binary")
-    parser.add_argument("--golden", required=True, help="Path to golden capture.json")
+    parser = argparse.ArgumentParser(
+        description="Send the recorded requests to phobos and compare its answers "
+                    "with those of Moonraker.")
+    parser.add_argument("--phobos", required=True, help="phobos binary")
+    parser.add_argument("--golden", required=True,
+                        help="recorded answers, conformance/golden/capture.json")
     parser.add_argument("--port", type=int, default=7021,
-                        help="Port for phobos to listen on")
-    parser.add_argument("--verbose", "-v", action="store_true")
+                        help="port for phobos (default: %(default)s)")
+    parser.add_argument("--verbose", "-v", action="store_true",
+                        help="also print the events that match")
     args = parser.parse_args()
 
     phobos_bin = pathlib.Path(args.phobos)
@@ -658,7 +658,7 @@ async def main() -> None:
 
     golden_data = json.loads(golden_path.read_text())
     golden_stream = golden_data.get("stream", [])
-    print(f"Loaded {len(golden_stream)} events from golden capture.")
+    print(f"Loaded {len(golden_stream)} recorded events.")
 
     with tempfile.TemporaryDirectory(prefix="phobos-replay-") as tmpdir:
         workdir = pathlib.Path(tmpdir)
@@ -667,7 +667,7 @@ async def main() -> None:
         print(f"Starting phobos on port {args.port}...")
         try:
             runner.start()
-            print("phobos ready. Replaying...")
+            print("phobos is ready. Sending the requests...")
             engine = ReplayEngine(args.port, golden_stream, verbose=args.verbose)
             await engine.replay()
         finally:
@@ -680,7 +680,7 @@ async def main() -> None:
                 print(f)
             sys.exit(1)
         else:
-            print(f"\n✓ All {len(golden_stream)} events passed normalized equality.")
+            print(f"\n✓ All {len(golden_stream)} events match.")
             sys.exit(0)
 
 

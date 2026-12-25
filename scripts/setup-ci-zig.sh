@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Install only the two Linux toolchains used by hosted CI runners,
-# plus the macOS archives for local development on BSD/macOS hosts
-# (docs/BUILDS.md: releases are Linux-only, but the build runs on macOS).
+# Fetch the pinned Zig toolchain into this checkout. There are two Linux
+# archives, which the hosted CI runners use, and two macOS archives for
+# local development. Releases are for Linux only, but the build also runs
+# on macOS (docs/BUILDS.md).
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
 usage() {
     cat <<'USAGE'
 Usage: scripts/setup-ci-zig.sh
-Fetch the pinned Zig 0.17.1 toolchain into .scratch/toolchains/ (verified
-SHA-256, no global install) and print its directory. In CI the directory
-is appended to $GITHUB_PATH instead. Put it on PATH for the session:
+Fetch the pinned Zig 0.17.1 toolchain into .scratch/toolchains/, check
+its SHA-256 and print its directory. Nothing is installed globally. In
+CI the directory is appended to $GITHUB_PATH instead of printed. To use
+this Zig in the current shell, run:
   export PATH="$(scripts/setup-ci-zig.sh):$PATH"
-or set ZIG="$(scripts/setup-ci-zig.sh)/zig" for scripts/test.sh,
-scripts/check.sh, tools/coverage.sh and scripts/build-release.sh.
+For scripts/test.sh, scripts/check.sh, tools/coverage.sh and
+scripts/build-release.sh you can set this variable instead:
+  ZIG="$(scripts/setup-ci-zig.sh)/zig"
 USAGE
 }
 if (($#)); then
@@ -35,7 +38,7 @@ case "$(uname -s)/$(uname -m)" in
     Darwin/aarch64|Darwin/arm64) host_os=macos; arch=aarch64; checksum=75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d ;;
     *) echo 'setup-ci-zig.sh: requires Linux or macOS x86-64 or AArch64' >&2; exit 1 ;;
 esac
-# GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
+# Linux has sha256sum. BSD and macOS have shasum -a 256 instead.
 if command -v sha256sum >/dev/null 2>&1; then
     sha256_check() { sha256sum --check; }
 elif command -v shasum >/dev/null 2>&1; then
@@ -47,16 +50,18 @@ archive="zig-$arch-$host_os-0.17.1.tar.xz"
 directory="$BUILD_ROOT/.scratch/toolchains"
 toolchain="$directory/zig-$arch-$host_os-0.17.1"
 mkdir -p "$directory"
-# Reuse an extracted toolchain only when it reports the pinned version and
-# its cached archive still matches the checksum. The extracted files are not
-# checked, so .scratch/toolchains must be writable only by the build user.
+# An unpacked toolchain is reused only when it reports the pinned version
+# and its cached archive still matches the checksum. The unpacked files are
+# not checked, so only the build user may have write access to
+# .scratch/toolchains.
 _archive_ok() {
     [[ -f "$directory/$archive" ]] && printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >/dev/null 2>&1
 }
 fetched=0
 if ! _archive_ok; then
     rm -f -- "$directory/$archive"
-    # ziglang.org can be slow enough to hit --max-time, so later attempts resume.
+    # ziglang.org can be so slow that --max-time stops the download. The next
+    # attempt continues where the last one stopped.
     for attempt in 1 2 3 4; do
         if curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 15 --max-time 300 --continue-at - --output "$directory/$archive" "https://ziglang.org/download/0.17.1/$archive"; then break; fi
         (( attempt < 4 )) || { echo "setup-ci-zig.sh: cannot download $archive" >&2; exit 1; }
@@ -67,8 +72,8 @@ if ! _archive_ok; then
 fi
 if (( fetched )) || [[ ! -x "$toolchain/zig" || $("$toolchain/zig" version 2>/dev/null) != 0.17.1 ]]; then
     rm -rf -- "$toolchain"
-    # GNU tar takes --no-same-owner/--no-same-permissions; BSD tar
-    # (macOS) extracts without them by default for non-root users.
+    # GNU tar needs --no-same-owner and --no-same-permissions. BSD tar
+    # (macOS) already behaves this way for users other than root.
     if [[ $(tar --version 2>/dev/null) == *'GNU tar'* ]]; then
         tar --no-same-owner --no-same-permissions -xJf "$directory/$archive" -C "$directory"
     else
@@ -76,7 +81,7 @@ if (( fetched )) || [[ ! -x "$toolchain/zig" || $("$toolchain/zig" version 2>/de
     fi
     [[ $("$toolchain/zig" version) == 0.17.1 ]]
 fi
-# $GITHUB_PATH only exists on hosted runners; locally just report the path.
+# $GITHUB_PATH is set only on hosted runners. Elsewhere, print the path.
 if [[ -n ${GITHUB_PATH:-} ]]; then
     printf '%s\n' "$toolchain" >> "$GITHUB_PATH"
 else

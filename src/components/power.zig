@@ -20,6 +20,7 @@ const std = @import("std");
 const bounded = @import("../util/bounded.zig");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
@@ -222,6 +223,8 @@ pub const Device = struct {
     /// A task of the timer worker is running this device's scheduled work.
     running: bool = false,
 
+    /// Position in the configuration, in which clients list the devices.
+    order: usize = 0,
     name: []const u8,
     type_str: []const u8,
     state: [:0]const u8, // "on" | "off" | "init" | "error"
@@ -1064,6 +1067,7 @@ pub const PowerCtx = struct {
         errdefer self.gpa.free(k);
         var dev = try opts.dupe(self.gpa);
         errdefer dev.deinit(self.gpa);
+        dev.order = if (self.devices.getPtr(opts.name)) |prior| prior.order else self.devices.count();
         // Parse once at add time (configure already validated). Devices
         // added directly in tests pass templates too.
         if (dev.request_template) |source| dev.parsed_request_template = try templates.Template.init(self.gpa, source);
@@ -1330,16 +1334,14 @@ fn configFloat(cfg: *const Config, section: []const u8, option: []const u8, defa
 
 /// Build the per-device info object matching PowerDevice.get_device_info():
 ///   { device, status, locked_while_printing, type }
-/// KlipperDevice also adds `is_shutdown`; we always include it (false for
-/// non-klipper devices) to match the shape KlipperDevice.get_device_info
-/// extends with.
+/// and, for a Klipper device, `is_shutdown`.
 pub fn buildDeviceInfo(alloc: std.mem.Allocator, dev: *const Device) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "device", .{ .string = dev.name });
     try obj.put(alloc, "status", .{ .string = dev.state });
     try obj.put(alloc, "locked_while_printing", .{ .bool = dev.locked_while_printing });
     try obj.put(alloc, "type", .{ .string = dev.type_str });
-    try obj.put(alloc, "is_shutdown", .{ .bool = dev.is_shutdown });
+    if (std.mem.eql(u8, dev.type_str, "klipper_device")) try obj.put(alloc, "is_shutdown", .{ .bool = dev.is_shutdown });
     return .{ .object = obj };
 }
 
@@ -1444,7 +1446,7 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
         if (!std.mem.eql(u8, req, "toggle")) break :blk req;
         if (std.mem.eql(u8, current.state, "off")) break :blk "on";
         if (std.mem.eql(u8, current.state, "on")) break :blk "off";
-        return error.InvalidParams;
+        return error_text.fail(error.InvalidParams, "Cannot toggle {s}: its state is {s}", .{ name, current.state });
     };
     if (!isDriven(action)) return error.InvalidParams;
     if (current.configured and current.driver == null and current.gpio_pin == null and (if (std.mem.eql(u8, action, "on")) current.on_url else current.off_url) == null) return error.DeviceRequestFailed;
@@ -1475,17 +1477,30 @@ pub fn canonicalAction(text: []const u8, actions: []const []const u8) ?[]const u
     return null;
 }
 
+/// The refusal of an action that `canonicalAction` does not know.
+pub fn invalidAction(alloc: std.mem.Allocator, requested: []const u8) error{ InvalidParams, OutOfMemory } {
+    const action = try unicode_case.lower(alloc, requested);
+    defer alloc.free(action);
+    return error_text.fail(error.InvalidParams, "Invalid requested action '{s}'", .{action});
+}
+
 // --- GET /machine/device_power/devices → machine.device_power.devices ---
 
-/// Returns `{ "devices": [ { device, status, locked_while_printing, type, is_shutdown }, ... ] }`.
+/// Returns `{ "devices": [ buildDeviceInfo(), ... ] }`.
 /// Without configured devices the list is empty, matching Moonraker when no
 /// `[power <name>]` sections are present.
 pub fn handleDevices(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *PowerCtx = @ptrCast(@alignCast(ctx_ptr));
     var arr: std.json.Array = .init(alloc);
-    for (try sortedKeys(alloc, ctx.devices)) |name| {
-        try arr.append(try buildDeviceInfo(alloc, ctx.devices.getPtr(name).?));
-    }
+    const devices = try alloc.alloc(*const Device, ctx.devices.count());
+    var it = ctx.devices.valueIterator();
+    for (devices) |*dev| dev.* = it.next().?;
+    std.mem.sort(*const Device, devices, {}, struct {
+        fn before(_: void, a: *const Device, b: *const Device) bool {
+            return a.order < b.order;
+        }
+    }.before);
+    for (devices) |dev| try arr.append(try buildDeviceInfo(alloc, dev));
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "devices", .{ .array = arr });
     return .{ .object = obj };
@@ -1502,17 +1517,14 @@ pub fn handleDevices(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
 pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *PowerCtx = @ptrCast(@alignCast(ctx_ptr));
     const dev_name = try webreq.required([]const u8, params, "device");
-    _ = ctx.findDevice(dev_name) orelse {
-        // Matches Moonraker: "No valid device named <x>"
-        return error.NotFound;
-    };
+    if (ctx.findDevice(dev_name) == null) return error_text.failWith(error.NotFound, .bad_request, "No valid device named {s}", .{dev_name});
     // GET = status query; POST applies `action` (on/off/toggle). Key on the
     // transport's injected `_method`, NOT on whether `action` is present:
     // otherwise `GET ...?action=on` would power the device on (unsafe method).
     const is_post = if (try webreq.optional([]const u8, params, "_method")) |m| std.mem.eql(u8, m, "POST") else false;
     const action: []const u8 = if (is_post) blk: {
-        const requested = (try webreq.optional([]const u8, params, "action")) orelse return error.InvalidParams;
-        break :blk canonicalAction(requested, &.{ "on", "off", "toggle" }) orelse return error.InvalidParams;
+        const requested = try webreq.required([]const u8, params, "action");
+        break :blk canonicalAction(requested, &.{ "on", "off", "toggle" }) orelse return invalidAction(alloc, requested);
     } else "status";
 
     // `toggle` is relative, not absolute: a lost-response retry with the
@@ -1536,7 +1548,9 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
 fn requestFailure(ctx: *PowerCtx, params: std.json.Value, name: []const u8, action: []const u8, err: anyerror, alloc: std.mem.Allocator) anyerror {
     if (err != error.DeviceRequestFailed) return err;
     const failed = ctx.findDevice(name) orelse return error.NotFound;
-    const message = try alloc.print("Error Setting Device Status: {s} to {s}: {s}", .{ name, failed.requested_state orelse action, failed.request_error orelse "DeviceRequestFailed" });
+    const target = failed.requested_state orelse action;
+    std.log.warn("power device '{s}' not switched to {s}: {s}", .{ name, target, failed.request_error orelse "no answer" });
+    const message = try alloc.print("Error Setting Device Status: {s} to {s}", .{ name, target });
     return if (try jsonrpc.setErrorReply(alloc, params, .bad_request, message)) error.UpstreamRequestFailed else err;
 }
 
@@ -1575,9 +1589,9 @@ fn handleBatch(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
                 }
             }
             // If nothing was requested (all keys were internal) it's an empty param set.
-            if (device_count == 0) return error.InvalidParams;
+            if (device_count == 0) return error_text.fail(error.InvalidParams, "No arguments provided", .{});
         },
-        else => return error.InvalidParams,
+        else => return error_text.fail(error.InvalidParams, "No arguments provided", .{}),
     }
     return .{ .object = out };
 }
@@ -1907,7 +1921,7 @@ test "handleSingleDevice: a failed device request sets error and fails" {
     const params = try objParams(a, "{\"device\":\"psu\",\"action\":\"toggle\",\"_method\":\"POST\"}");
     try testing.expectError(error.UpstreamRequestFailed, handleSingleDevice(@ptrCast(&ctx), params, a));
     const reply = try jsonrpc.errorReply(error.UpstreamRequestFailed, params, a);
-    try testing.expectEqualStrings("Error Setting Device Status: psu to on: HttpStatus", reply.message);
+    try testing.expectEqualStrings("Error Setting Device Status: psu to on", reply.message);
     try testing.expectEqual(@as(usize, generic_request_attempts), device.requests);
     try testing.expectEqualStrings("error", ctx.findDevice("psu").?.state);
 }
@@ -1996,7 +2010,20 @@ test "handleDevices: returns device info shape for configured device" {
     try testing.expectEqualStrings("off", d.get("status").?.string);
     try testing.expectEqualStrings("gpio", d.get("type").?.string);
     try testing.expectEqual(false, d.get("locked_while_printing").?.bool);
-    try testing.expectEqual(false, d.get("is_shutdown").?.bool);
+    try testing.expect(d.get("is_shutdown") == null);
+}
+
+test "handleDevices: lists the devices in the order of the configuration" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = testCtx(testing.allocator);
+    defer ctx.deinit();
+    // The last one replaces the second.
+    for ([_][]const u8{ "psu", "lamp", "fan", "lamp" }) |name| try ctx.addDevice(.{ .name = name, .type_str = "gpio", .state = "off" });
+    const devices = (try handleDevices(@ptrCast(&ctx), .null, a)).object.get("devices").?.array.items;
+    try testing.expectEqual(3, devices.len);
+    for ([_][]const u8{ "psu", "lamp", "fan" }, devices) |name, dev| try testing.expectEqualStrings(name, dev.object.get("device").?.string);
 }
 
 // ---- handleSingleDevice (GET semantics) ----
@@ -2325,7 +2352,7 @@ test "a device that cannot be switched fails the batch request" {
     defer reg.deinit();
     try registerPower(&reg, &ctx);
     for ([_][2][]const u8{
-        .{ "on\",\"params\":{\"none\":null,\"broken\":null}", "Error Setting Device Status: broken to on: HttpStatus" },
+        .{ "on\",\"params\":{\"none\":null,\"broken\":null}", "\"Error Setting Device Status: broken to on\"" },
         .{ "off\",\"params\":{\"locked\":null}", "Unable to change power for locked while printing" },
         .{ "status\",\"params\":{\"none\":null,\"broken\":null}", "{\"none\":\"device_not_found\",\"broken\":\"init\"}" },
     }) |case| {
@@ -2350,7 +2377,7 @@ test "buildDeviceInfo: full key set" {
     try testing.expectEqualStrings("on", o.get("status").?.string);
     try testing.expectEqualStrings("gpio", o.get("type").?.string);
     try testing.expectEqual(true, o.get("locked_while_printing").?.bool);
-    try testing.expectEqual(false, o.get("is_shutdown").?.bool);
+    try testing.expect(o.get("is_shutdown") == null);
 }
 
 // ---- fuzz ----
@@ -2562,7 +2589,7 @@ test "fuzz buildDeviceInfo: never panics, returns expected shape" {
             try testing.expect(info.object.get("status") != null);
             try testing.expect(info.object.get("locked_while_printing") != null);
             try testing.expect(info.object.get("type") != null);
-            try testing.expect(info.object.get("is_shutdown") != null);
+            try testing.expectEqual(std.mem.eql(u8, dev.type_str, "klipper_device"), info.object.get("is_shutdown") != null);
         }
     }.run, .{});
 }

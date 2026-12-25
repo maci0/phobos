@@ -24,6 +24,8 @@
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
+const python_repr = @import("../util/python_repr.zig");
 const sleep = @import("../util/sleep.zig");
 const clock = @import("../util/clock.zig");
 const unicode_case = @import("../util/unicode_case.zig");
@@ -859,56 +861,10 @@ fn isSourceFile(name: []const u8) bool {
     return false;
 }
 
-/// Append `name` to a Python list repr body (`'a', 'b'`), as Moonraker
-/// formats its file lists into warning text. Mirrors CPython `repr(str)`:
-/// single quotes unless the text contains `'` and not `"`, then double
-/// quotes; backslash, the quote, `\n`/`\r`/`\t` are escaped, other
-/// non-printable code points use `\x`/`\u`/`\U`, and invalid UTF-8 bytes
-/// use `\x` (a filename byte Moonraker's surrogateescape decode would
-/// surface as a lone surrogate, escaped the same way). Printable is
-/// Python `str.isprintable` approximated for the paths git can emit:
-/// ASCII printable plus valid non-ASCII sequences pass through, C1
-/// controls (0x80..0x9F) escape. Sibling `shellQuote` below already
-/// escapes embedded single quotes the same way for shell words.
+/// Append `name` to a Python list repr body (`'a', 'b'`), as Moonraker formats
+/// its file lists into warning text.
 fn appendPyListItem(alloc: std.mem.Allocator, list: *std.ArrayList(u8), name: []const u8) !void {
-    if (list.items.len > 0) try list.appendSlice(alloc, ", ");
-    const quote: u8 = if (std.mem.findScalar(u8, name, '\'') != null and std.mem.findScalar(u8, name, '"') == null) '"' else '\'';
-    try list.append(alloc, quote);
-    var i: usize = 0;
-    while (i < name.len) {
-        const b = name[i];
-        i += 1;
-        switch (b) {
-            '\\' => try list.appendSlice(alloc, "\\\\"),
-            '\n' => try list.appendSlice(alloc, "\\n"),
-            '\r' => try list.appendSlice(alloc, "\\r"),
-            '\t' => try list.appendSlice(alloc, "\\t"),
-            else => if (b == quote) {
-                try list.append(alloc, '\\');
-                try list.append(alloc, b);
-            } else if (b < 0x20 or b == 0x7f) {
-                try list.print(alloc, "\\x{x:0>2}", .{b});
-            } else if (b < 0x80) {
-                try list.append(alloc, b);
-            } else {
-                const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
-                if (seq_len != 0 and i - 1 + seq_len <= name.len and std.unicode.utf8ValidateSlice(name[i - 1 ..][0..seq_len])) {
-                    var view = std.unicode.Utf8View.init(name[i - 1 ..][0..seq_len]) catch unreachable;
-                    var it = view.iterator();
-                    const cp = it.nextCodepoint().?;
-                    if (cp >= 0x80 and cp <= 0x9f) {
-                        try list.print(alloc, "\\x{x:0>2}", .{cp});
-                    } else {
-                        try list.appendSlice(alloc, name[i - 1 ..][0..seq_len]);
-                    }
-                    i += seq_len - 1;
-                } else {
-                    try list.print(alloc, "\\x{x:0>2}", .{b});
-                }
-            },
-        }
-    }
-    try list.append(alloc, quote);
+    try list.print(alloc, "{s}{f}", .{ if (list.items.len > 0) ", " else "", python_repr.Quoted{ .text = name } });
 }
 
 /// Build the system/package status shape (PackageDeploy.get_update_status).
@@ -1231,7 +1187,7 @@ fn skipAutomaticRefresh(ctx: *const UpdateCtx, name: []const u8, namespace: std.
 fn refreshSources(ctx: *UpdateCtx, params: std.json.Value, alloc: std.mem.Allocator, automatic: bool) !std.json.Value {
     const name = (try webreq.optional([]const u8, params, "name"));
     if (name) |n| {
-        if (ctx.findSource(n) == null) return error.InvalidParams;
+        if (ctx.findSource(n) == null) return error_text.fail(error.InvalidParams, "No updater registered for '{s}'", .{n});
     }
     if (ctx.busy.load(.acquire) or ctx.isPrinting()) return error.UpdateBusy;
     const cached_own = if (automatic and ctx.store != null) try ctx.store.?.getNamespace(alloc, "update_manager") else .null;
@@ -1256,6 +1212,10 @@ fn refreshSources(ctx: *UpdateCtx, params: std.json.Value, alloc: std.mem.Alloca
 }
 
 // --- Update handlers ---
+
+fn unknownUpdater(name: []const u8) error{NotFound} {
+    return error_text.fail(error.NotFound, "Updater {s} not available", .{name});
+}
 
 /// Send one `notify_update_response` line. Allocation failure drops the line;
 /// the handler's own result still reaches the client.
@@ -1282,8 +1242,8 @@ fn notifyLine(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8, proc_i
 /// completion line. An undetected source is "ok" without any line.
 fn runUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8) anyerror!std.json.Value {
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
-    const src = ctx.findSource(app) orelse return error.NotFound;
-    if (ctx.isUpdating(app)) return error.UpdateBusy;
+    const src = ctx.findSource(app) orelse return unknownUpdater(app);
+    if (ctx.isUpdating(app)) return error_text.fail(error.UpdateBusy, "Item {s} is currently updating", .{app});
     if (src.undetected()) return .{ .string = "ok" };
     if ((src.type == .system or src.requirements.len > 0) and ctx.shell == null) return error.NoPackageProvider;
     const proc_id = nextProcId(ctx);
@@ -1689,13 +1649,13 @@ pub fn handleFull(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocat
 /// "Error Recovering <app>" and the error as the completion line.
 pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
-    if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
+    if (ctx.isPrinting()) return error_text.failWith(error.UpdateRefusedPrinting, .bad_request, "Recovery Attempt Refused: Klippy is printing", .{});
     const app = try webreq.required([]const u8, params, "name");
     const hard = ((try webreq.optional(bool, params, "hard")) orelse false);
     _ = ((try webreq.optional(bool, params, "update_deps")) orelse false);
-    const src = ctx.findSource(app) orelse return error.NotFound;
+    const src = ctx.findSource(app) orelse return unknownUpdater(app);
     const net = (src.type == .web or src.type == .zip) and ctx.compatibility == .forge_x;
-    if ((!src.isGit() or src.undetected()) and !net) return error.InvalidParams;
+    if ((!src.isGit() or src.undetected()) and !net) return error_text.fail(error.InvalidParams, "Updater {s} is not a Git Repo Type", .{app});
 
     const proc_id = nextProcId(ctx);
     try ctx.queueMutation("");
@@ -1772,9 +1732,9 @@ fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: boo
 /// <app>" and the error as the completion line.
 pub fn handleRollback(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
-    if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
+    if (ctx.isPrinting()) return error_text.failWith(error.UpdateRefusedPrinting, .bad_request, "Rollback Attempt Refused: Klippy is printing", .{});
     const app = try webreq.required([]const u8, params, "name");
-    const src = ctx.findSource(app) orelse return error.NotFound;
+    const src = ctx.findSource(app) orelse return unknownUpdater(app);
     if (src.type == .system or src.undetected()) return error.InvalidParams;
 
     const proc_id = nextProcId(ctx);

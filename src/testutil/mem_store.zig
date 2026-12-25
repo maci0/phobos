@@ -139,8 +139,8 @@ pub const MemStore = struct {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
         var out: std.ArrayList([]const u8) = .empty;
         for (self.namespaces.items) |*n| out.append(arena, n.name) catch return ds.Error.OutOfMemory;
-        // Sorted to match both real backends (sqlite ORDER BY, file sort):
-        // insertion order here would otherwise drift test expectations.
+        // Sorted like both real backends (sqlite ORDER BY, file sort). In
+        // insertion order, tests would expect an order the backends do not give.
         sort_strings.sort(out.items);
         return out.toOwnedSlice(arena) catch return ds.Error.OutOfMemory;
     }

@@ -75,7 +75,8 @@ const Number = struct {
 };
 
 /// The rest of the line after `key` [... `mid`], without surrounding quotes.
-const Text = struct { key: []const u8, mid: []const u8 = "", indented: bool = false, at: Window = .header };
+/// `aligned` values may have more spaces before them.
+const Text = struct { key: []const u8, mid: []const u8 = "", indented: bool = false, aligned: bool = false, at: Window = .header };
 
 /// Sources per field, tried in order. Fields that need more than a key are in
 /// `Parser.special`.
@@ -244,8 +245,8 @@ const icesl: Slicer = .{
     .chamber_temp = &.{.{ .key = "; chamber_temp_degree_c : " }},
     .filament_total = &.{.{ .key = "; filament_used_mm : " }},
     .filament_weight_total = &.{.{ .key = "; filament_used_g : " }},
-    .filament_name = &.{.{ .key = "; filament_name : " }},
-    .filament_type = &.{.{ .key = "; filament_type : " }},
+    .filament_name = &.{.{ .key = "; filament_name : ", .aligned = true }},
+    .filament_type = &.{.{ .key = "; filament_type : ", .aligned = true }},
     .estimated_time = &.{.{ .key = "; estimated_print_time_s : " }},
     .layer_count = &.{.{ .key = "; layer_count : " }},
     .nozzle_diameter = &.{.{ .key = "; nozzle_diameter_mm_0 : " }},
@@ -428,7 +429,7 @@ const Parser = struct {
     fn string(self: *Parser, field: []const u8, sources: []const Text) !?[]const u8 {
         for (sources, 1..) |source, n| {
             const line = textAfter(self.window(source.at), source) orelse continue;
-            const value = std.mem.trim(u8, line, "\"");
+            const value = std.mem.trim(u8, if (source.aligned) std.mem.trimStart(u8, line, " \t") else line, "\"");
             const len = codepoints(value);
             if (len > max_string_len) {
                 try self.fail(field, "Parsed string longer than maximum allowed length. Detected length: {d}, Max Length: {d}", .{ len, max_string_len });
@@ -605,7 +606,7 @@ const Parser = struct {
         _ = temps.next();
         while (names.next()) |name| {
             const temp = temps.next() orelse return null;
-            if (std.mem.eql(u8, name, heater)) return std.fmt.parseFloat(f64, temp) catch null;
+            if (std.mem.eql(u8, name, heater)) return std.fmt.parseFloat(f64, std.mem.trim(u8, temp, " \t\r")) catch null;
         }
         return null;
     }
@@ -948,8 +949,8 @@ fn blockHeader(line: []const u8) ?struct { i64, i64, i64 } {
 const testing = std.testing;
 
 /// Parse `text` as a whole file and compare the listed fields; every field not
-/// listed must be absent (`slicer*` and the byte offsets are always compared
-/// only when listed).
+/// listed must be absent (`slicer*` and the byte offsets are compared only
+/// when listed).
 fn expectParsed(text: []const u8, expected: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1170,7 +1171,7 @@ test "Simplify3D 4 and 5 store temperatures differently" {
         \\;   layerHeight,0.2
         \\;   printMaterial,PLA
         \\;   temperatureName,Extruder 1,Heated Bed
-        \\;   temperatureSetpointTemperatures,205,60
+        \\;   temperatureSetpointTemperatures,205, 60
         \\G1 Z0.3 F1000
         \\G1 Z30.2 F1000
         \\;   Build time: 2 hours 5 minutes
@@ -1285,7 +1286,7 @@ test "IceSL and Kiri:Moto fields" {
         \\; extruder_temp_degree_c_0 : 205
         \\; estimated_print_time_s : 301.5
         \\; filament_name : esun
-        \\; filament_type : PLA
+        \\; filament_type :   PLA
         \\; filament_used_g : 1.5
         \\; filament_used_mm : 500.5
         \\; layer_count : 42

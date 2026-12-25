@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const registry = @import("../server/registry.zig");
 const Core = @import("../server/core.zig").Core;
 const power = @import("power.zig");
@@ -714,14 +715,13 @@ pub fn handleStrips(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Alloc
 pub fn handleSingleStrip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *WledCtx = @ptrCast(@alignCast(ctx_ptr));
     const strip_name = try webreq.required([]const u8, params, "strip");
-    // Matches Moonraker: "No valid strip named <x>"
-    if (ctx.findStrip(strip_name) == null) return error.NotFound;
+    if (ctx.findStrip(strip_name) == null) return unknownStrip(strip_name);
     // GET is read-only: only POST reads `action` (Moonraker
     // _handle_single_wled_request), so GET ?action=on cannot drive hardware.
     const is_post = if (try webreq.optional([]const u8, params, "_method")) |m| std.mem.eql(u8, m, "POST") else false;
     if (is_post) {
-        const requested = (try webreq.optional([]const u8, params, "action")) orelse return error.InvalidParams;
-        const action = power.canonicalAction(requested, &.{ "on", "off", "toggle", "control" }) orelse return error.InvalidParams;
+        const requested = try webreq.required([]const u8, params, "action");
+        const action = power.canonicalAction(requested, &.{ "on", "off", "toggle", "control" }) orelse return power.invalidAction(alloc, requested);
         processKeyed(
             ctx,
             alloc,
@@ -738,6 +738,10 @@ pub fn handleSingleStrip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std
     var out: std.json.ObjectMap = .empty;
     try out.put(alloc, strip_name, try buildStripInfo(alloc, strip));
     return .{ .object = out };
+}
+
+fn unknownStrip(name: []const u8) error{NotFound} {
+    return error_text.failWith(error.NotFound, .bad_request, "No valid strip named {s}", .{name});
 }
 
 // --- Batch handlers ---
@@ -765,9 +769,9 @@ fn handleBatch(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
                 }
             }
         },
-        else => return error.InvalidParams,
+        else => {},
     }
-    if (out.count() == 0) return error.InvalidParams;
+    if (out.count() == 0) return error_text.fail(error.InvalidParams, "No arguments provided", .{});
     return .{ .object = out };
 }
 
@@ -794,7 +798,7 @@ pub fn handleBatchToggle(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std
 pub fn handleSetWledState(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *WledCtx = @ptrCast(@alignCast(ctx_ptr));
     const strip_name = try webreq.required([]const u8, params, "strip");
-    if (ctx.findStrip(strip_name) == null) return error.NotFound;
+    if (ctx.findStrip(strip_name) == null) return unknownStrip(strip_name);
 
     // `state` may be a bool or a string; "true"/"false" map to on/off.
     var status: ?[]const u8 = null;
@@ -838,7 +842,7 @@ pub fn handleSetWledState(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
 pub fn handleSetWled(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *WledCtx = @ptrCast(@alignCast(ctx_ptr));
     const strip_name = try webreq.required([]const u8, params, "strip");
-    const strip = ctx.findStrip(strip_name) orelse return error.NotFound;
+    const strip = ctx.findStrip(strip_name) orelse return unknownStrip(strip_name);
 
     const index_raw = (try webreq.optional(i64, params, "index")) orelse -1;
     const index: ?usize = if (index_raw < 0) null else std.math.cast(usize, index_raw) orelse return error.InvalidParams;

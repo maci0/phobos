@@ -1,4 +1,4 @@
-"""backup-offdevice.sh env wiring: key file, perms, argv hygiene."""
+"""Tests of backup-offdevice.sh: key files, permissions and command arguments."""
 
 import http.server
 import json
@@ -20,7 +20,7 @@ KEY_FILE_ENV = "PHOBOS_API" + "_KEY_FILE"
 def _set_path_env(
     env: dict[str, str], name: str, path: Path | None, missing: Path | None
 ) -> None:
-    """Point `name` at `path`, else at a nonexistent `missing`, else unset it."""
+    """Set `name` to `path`, or to the file `missing`, or remove the variable."""
     target = path if path is not None else missing
     if target is None:
         env.pop(name, None)
@@ -72,10 +72,9 @@ def _run(
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
-    # scp stub: record every upload source into a capture dir, keyed by
-    # the local basename; a pull-back (host:path source) copies the
-    # captured upload back down, so off-device bundle verification
-    # sees a real tar instead of the empty mktemp a bare stub leaves.
+    # A fake scp. It keeps a copy of every upload under its file name. For a
+    # download (the source is host:path) it returns that copy, so that the
+    # script can check a real tar file.
     capdir = tmp_path / "captured"
     capdir.mkdir(exist_ok=True)
     (bindir / "scp").write_text(
@@ -185,8 +184,8 @@ def test_world_readable_key_file_refused(tmp_path: Path) -> None:
 
 
 def test_bsd_stat_guard_still_refuses_world_readable_key(tmp_path: Path) -> None:
-    # BSD/macOS stat has no `-c %a`; the 0600 guard must fall back to
-    # `stat -f %Lp` instead of being silently skipped.
+    # stat on BSD and macOS has no `-c %a`. The check for mode 0600 must then use
+    # `stat -f %Lp` and must not be left out.
     bindir = tmp_path / "bsd-bin"
     bindir.mkdir()
     (bindir / "stat").write_text(
@@ -222,8 +221,9 @@ def test_bsd_stat_guard_still_refuses_world_readable_key(tmp_path: Path) -> None
 
 
 def test_remote_quoting_is_posix_sh_safe() -> None:
-    # Remote commands must not use bash %q (invalid in POSIX sh when it
-    # emits $'..' / backslash-x escapes); paths travel single-quoted via sq().
+    # The commands for the other host must not use %q of bash. It can write $'..'
+    # or \x escapes, which POSIX sh does not know. sq() puts the paths in single
+    # quotes.
     text = SCRIPT.read_text()
     assert "printf '%q'" not in text
     assert "sq()" in text
@@ -310,7 +310,7 @@ def test_datadir_bundle_includes_timelapse_renders_and_usb_cache(
         f = datadir / rel
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text("x")
-    # Mid-print capture frames are ephemeral and must stay out.
+    # The pictures of a running print are temporary and must not be in the bundle.
     (datadir / "timelapse" / "frame000001.jpg").write_text("x")
     result, _ = _run(tmp_path, datadir=datadir)
     assert result.returncode == 0, result.stderr
@@ -342,9 +342,9 @@ def test_datadir_bundle_missing_gcodes_warns_but_succeeds(
 
 
 def test_early_failure_removes_key_bearing_curl_config(tmp_path: Path) -> None:
-    # A failure between creating the temp curl config and the later
-    # remote-copy setup (here: a bogus verifier path) must still remove
-    # the 0600 config holding the privileged key, not leak it in TMPDIR.
+    # The script writes the key into a temporary curl configuration with mode
+    # 0600. If it fails before the copy to the other host starts (here through a
+    # wrong path of the verifier), it must still delete that file from TMPDIR.
     tmpdir = tmp_path / "tmp"
     tmpdir.mkdir()
     key = tmp_path / "key.txt"
@@ -370,7 +370,7 @@ def test_early_failure_removes_key_bearing_curl_config(tmp_path: Path) -> None:
 
 
 def test_successful_run_leaves_no_temporary_copies(tmp_path: Path) -> None:
-    # The pulled-back database and bundle hold every store secret.
+    # The copies of the database and the bundle contain all secrets.
     tmpdir = tmp_path / "tmp"
     tmpdir.mkdir()
     result, _ = _run(tmp_path, datadir=tmp_path / "datadir", tmpdir=tmpdir)
@@ -430,7 +430,7 @@ def test_secrets_override_missing_path_fails_loudly(tmp_path: Path) -> None:
     )
     assert result.returncode != 0
     assert "PHOBOS_SECRETS_FILE is not a file" in result.stderr
-    # Nothing may ship off-device when the override is missing.
+    # If the named file is missing, nothing may be copied to the other host.
     assert not list((tmp_path / "captured").glob("files-*.tar"))
 
 
@@ -463,7 +463,7 @@ def test_missing_config_fails_before_any_upload(tmp_path: Path) -> None:
 
 
 def test_symlinked_config_root_is_dereferenced(tmp_path: Path) -> None:
-    # Forge-X style: datadir/config is a symlink out of the datadir.
+    # As on Forge-X, datadir/config is a symbolic link to a place outside.
     real_cfg = tmp_path / "real-config"
     real_cfg.mkdir(parents=True)
     (real_cfg / "moonraker.conf").write_text("x")
@@ -486,8 +486,8 @@ def test_symlinked_config_root_is_dereferenced(tmp_path: Path) -> None:
 
 
 def test_local_dest_bundle_pullback_verifies_shipped_copy(tmp_path: Path) -> None:
-    # Local-path dest: the bundle pull-back must copy the file that
-    # actually landed at PHOBOS_BACKUP_DEST, not the staging original.
+    # With a local path as the destination, the check must read the file at
+    # PHOBOS_BACKUP_DEST and not the one it was copied from.
     datadir = tmp_path / "datadir"
     (datadir / "config").mkdir(parents=True)
     (datadir / "config" / "moonraker.conf").write_text("x")
@@ -505,8 +505,9 @@ def test_local_dest_bundle_pullback_verifies_shipped_copy(tmp_path: Path) -> Non
 
 
 def test_db_only_without_optin_fails_loudly(tmp_path: Path) -> None:
-    # No PHOBOS_DATADIR and no explicit opt-in: a database-only schedule
-    # must not read as success (config/gcodes/secrets stay unbacked-up).
+    # Without PHOBOS_DATADIR the script saves only the database, and not the
+    # configuration, G-code files and secrets. That must not count as success
+    # unless the user asked for it.
     result, _ = _run(tmp_path, allow_db_only=False)
     assert result.returncode != 0
     assert "PHOBOS_DATADIR unset" in result.stderr
@@ -583,8 +584,8 @@ def test_timelapse_output_missing_dir_fails_loudly(tmp_path: Path) -> None:
 
 
 def test_datadir_knob_without_datadir_fails_before_backup(tmp_path: Path) -> None:
-    # A bundle knob set without PHOBOS_DATADIR would silently never
-    # bundle; refuse before any backup work instead.
+    # An option for the bundle has no effect without PHOBOS_DATADIR. The script
+    # must refuse it before it makes a backup.
     result, key = _run(tmp_path, timelapse_output_missing=True, allow_db_only=False)
     assert result.returncode != 0
     assert "PHOBOS_DATADIR is unset" in result.stderr

@@ -84,8 +84,8 @@ test "fuzz Klippy framing streams payloads without losing the next frame" {
     }.run, .{});
 }
 
-// Adversarial read path: arbitrary bytes (including ETX) must split into
-// well-formed frames or a bounded error, never crash or lose framing.
+// Arbitrary bytes (including ETX) must split into well-formed frames or give a
+// bounded error. The reader must never crash or lose framing.
 test "fuzz Klippy framing read splits arbitrary delimited streams" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {

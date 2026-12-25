@@ -1,14 +1,15 @@
 # Read performance capture, 2026-10-23
 
 The candidate is phobos v0.2.3 with ReleaseFast, bulk ASCII JSON decoding,
-direct buffered encoding, reused SQLite
-statements, checked metadata-only file existence, compact console snapshots
-and 1 MiB worker stacks. Its binaries match the release matrix. Source parent,
-every Zig source blob, binary hashes, compiler version,
-seed hash and reference versions are in the environment JSON. No dependency
-was added. The earlier [study](../optimization-20261022/) remains unchanged.
+direct buffered encoding, reused SQLite statements, file existence tests that
+keep the path checks but read only file metadata, compact console snapshots and
+1 MiB worker stacks.
+Its binaries match the release matrix. The environment JSON holds the source
+parent, every Zig source blob, the binary hashes, the compiler version, the
+seed hash and the reference versions. No dependency was added. The earlier
+[study](../optimization-20261022/) remains unchanged.
 
-Only candidate and Moonraker appear in active graphics. `all-builds.json`
+Only the candidate and Moonraker appear in the active charts. `all-builds.json`
 contains the same two measured backends. Compare only
 rows with the same fixture, rate, duration, collectors and environment.
 Each table reports the median of three trial statistics. Whiskers show trial
@@ -63,11 +64,12 @@ failed a harness assertion; its completed HTTP rows and reason are archived.
 
 ## Isolated native KVM
 
-The remote benchmark PC and local corroboration host are Ryzen 9 5950X systems.
+The remote benchmark PC has a Ryzen 9 5950X. The local host that repeats the study
+has a Ryzen 9 9950X.
 Each private KVM guest has four vCPUs, 4 GiB preallocated locked RAM and no
 network card. The remote disk is 8 GiB; the local disk is 16 GiB. Moonraker is
-pinned to `900848584374` and its
-msgspec JSON backend is enabled. Python/SQLite/kernel versions are recorded.
+pinned to `900848584374` and its msgspec JSON backend is enabled.
+Python/SQLite/kernel versions are recorded.
 Candidate and reference run sequentially from fresh databases. The inherited
 guest template contains an unused baseline executable; it is never run.
 
@@ -111,10 +113,10 @@ uv run --locked python tools/perf_harness/plot_perf.py \
 
 Repeat for `vm-rich` and `vm-empty`. Plot-input hashes identify measured sources.
 Private seeds, job bodies, logs, profiles and binary load captures remain in
-ignored scratch storage. The ten profiling rounds, including rejected variants and audits without a
-source change, are retained under [profiling](profiling/README.md). Older
-experiments remain in their original capture directories. No valid final
-study uses FIFO scheduling or idle polling.
+ignored scratch storage. The ten profiling rounds, including rejected variants
+and audits without a source change, are retained under
+[profiling](profiling/README.md). Older experiments remain in their original
+capture directories. No valid final study uses FIFO scheduling or idle polling.
 
 These captures do not measure maximum capacity, printing, uploads, device
 drivers, the file backend, long soaks or notification-flood throughput. Other
@@ -142,12 +144,12 @@ Dates in the report use Asia/Singapore; raw captures retain UTC timestamps.
 
 ## Post-capture test synchronization
 
-The first native AArch64 ReleaseFast CI run catches an MQTT test race: the
-connection hook follows queued subscription writes, while broker receipt may
-still lag. The test now uses its existing bounded wait before
-asserting exactly 130 subscriptions. Production MQTT code is unchanged.
+The first native AArch64 ReleaseFast CI run catches a race in an MQTT test. The
+connection hook follows queued subscription writes, but the broker may not have
+received them yet. The test now uses its existing bounded wait before it
+asserts exactly 130 subscriptions. Production MQTT code is unchanged.
 Captured source blobs match commit `15370cd8b9f474b15f6aa1225643c51b46b56b03`.
 The [follow-up verification](post-capture-verification.json) records the
 test-only source change and byte-identical rebuilt native/Cortex-A7 assets.
 This release's tag is withheld until all seven CI assets match the measured
-assets, preserving the benchmark's relevance to the published binaries.
+assets, so that the benchmark applies to the published binaries.

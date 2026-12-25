@@ -1,202 +1,283 @@
 # Backup and restore
 
-What phobos state survives what, and how to get it back. This document
-states the recovery objectives the code can actually meet; it does not
-describe infrastructure phobos does not control.
+This guide lists what phobos stores, what a database backup contains, and how to
+get your data back. It covers phobos itself and nothing outside its control.
 
 ## State inventory
 
-Everything phobos writes lives under one data directory (`-d`, default
-`~/printer_data`). There is no external database, queue, or object store.
+phobos keeps its state in one data directory, the one you pass with `-d`, usually
+`~/printer_data`. There is no external database, queue, or object store. Only
+timelapse frames and videos are outside it by default.
 
-| State | Location | Durability |
+The database is the only store that you can back up and restore through the API.
+Copy everything else yourself, or it is lost with the disk.
+
+| State | Location | In a database backup? |
 | --- | --- | --- |
-| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files in `database/` with `backend: file`; a `[database] path` override replaces the SQLite file location (relative paths resolve against the process working directory; the daemon refuses `[database] path: :memory:` at startup; that ephemeral store exists only for tests and `--dump-api`, which use it in-process and never serve) | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, published `0600` like a backup (same secrets), so a published namespace survives power loss. The DataStore is the only store with an API backup/restore path; everything else below is copied out by the operator or lost. |
-| Configuration | `config/moonraker.conf` (+ includes) | Plain files. **Not** covered by database backup. Back up separately. |
-| MQTT secrets | `<datadir>/moonraker.secrets` (default; `[secrets] secrets_path` overrides, `~/` expands to `$HOME`) | Plain file holding the broker credentials templates render. Secret-bearing like a backup: **not** covered by database backup. Copy it with `config/`, or a bare-metal restore starts with empty MQTT credentials until it is recreated; nothing regenerates it. |
-| Allowed services | `<datadir>/moonraker.asvc` | Plain file listing the services `/machine/services` may restart. **Not** covered by database backup; recopy it or recreate the list after a bare-metal restore. |
-| G-code and other uploaded files | file roots (`gcodes/`, `config/`, …) | Plain files. Uploads publish atomically (file fsync + rename + directory fsync) via the file API; moves, copies, creates and deletes fsync the affected directories, so a published entry survives power loss. Files written by other tools on the host get only their own durability. **Not** covered by database backup. |
-| Timelapse frames and rendered videos | timelapse `frame_path` / `output_path` (default `/tmp/timelapse/` and `~/timelapse/`, not under the data directory) | Frames are hard-linked into place and the frame/output directories are fsynced (link, duplicate, cleanup-delete, archive publish, and directory-create paths), so a published frame survives power loss on the same filesystem. Frames live on `/tmp` by default and are **lost on reboot**; rendered videos in `output_path` persist. Frames are also deleted at the end of a finished print, so the frame directory only matters mid-print (a weekend-long print interrupted by reboot loses its frames, and with them the video; point `frame_path` at the data directory or another persistent path if that matters). Neither is covered by database backup; `backup-offdevice.sh` bundles finished videos when `output_path` is a `timelapse/` dir under the datadir, but the default `~/timelapse/` needs a separate copy. |
-| USB device IDs cache | `misc/usb.ids` under the data directory | Downloaded snapshot published by atomic rename + file/directory fsync; re-downloadable from linux-usb.org, so loss is recoverable. **Not** covered by database backup. |
-| Job queue | persisted in the DataStore (`job_queue` namespace) | Covered by database backup; a restored queue resumes from the backed-up state, never from blank. |
-| Instance UUID | `<datadir>/.moonraker.uuid` | Minted once and published by atomic rename + file/directory fsync, so a power loss cannot leave an empty/partial file that mints a new UUID (and new webcam uids) on the next start. **Not** covered by database backup; copy it with `config/` (see bare-metal step 3) or webcam uids change after a bare-metal restore. |
-| Backups produced by the API | `backup/database/` under the data directory | See below. Same disk as the live database unless the operator copies them out. |
-| Tool binaries | `<datadir>/tools/klipper_estimator/` (binary + `default_estimator_cfg.json`) | Installed estimator helper; re-downloadable/rebuildable, so loss is recoverable. **Not** covered by database backup; copying `tools/` wholesale also works but is not required. |
-| Spoolman pending usage reports | DataStore `moonraker` namespace, key `spoolman.pending_reports` (unclaimed filament use per spool; active spool id at `spoolman.spool_id`) | Unclaimed pending use is written once per `sync_rate` while Spoolman is unreachable, when a report fails and on shutdown, and reloaded on init, so it is covered by database backup/restore. While Spoolman is connected, use since the last report is only in memory: a crash or power loss drops at most one `sync_rate` interval, a clean shutdown none. An in-flight claim (sent to Spoolman, settle not yet recorded) is deliberately not durable-pending: after a restart its outcome is ambiguous, Spoolman may already have applied it, so it is dropped at-most-once rather than re-sent and double-counted. Bounded to 128 spools. (Older phobos kept this in memory only; the key is absent there.) |
-| Local announcement feeds | `<datadir>/development/announcements/<feed>.xml` | Operator-supplied dev feeds read from disk; plain files, **not** covered by database backup. Recopy with `config/` on a bare-metal restore; remote feeds are re-fetchable, local ones exist only here. |
+| Database: users, API key, JWT seeds, history, config records | `database/` | yes |
+| Job queue | database, namespace `job_queue` | yes |
+| Spoolman usage not yet reported | database, namespace `moonraker` | yes |
+| Configuration | `config/moonraker.conf` and its includes | no |
+| MQTT secrets | `moonraker.secrets` | no |
+| Allowed services | `moonraker.asvc` | no |
+| Instance UUID | `.moonraker.uuid` | no |
+| G-code and other uploaded files | file roots (`gcodes/`, `config/` and others) | no |
+| Local announcement feeds | `development/announcements/<feed>.xml` | no |
+| Timelapse frames | `/tmp/timelapse/` (`frame_path`) | no |
+| Rendered timelapse videos | `~/timelapse/` (`output_path`) | no |
+| USB device IDs | `misc/usb.ids` | no, can be downloaded again |
+| Klipper estimator | `tools/klipper_estimator/` | no, can be downloaded again |
+| Backups made through the API | `backup/database/` | no |
+
+### Database
+
+With SQLite, the default, the database is the file `database/moonraker-sql.db`. It
+runs with `journal_mode=WAL` and `synchronous=NORMAL`, so a power loss can lose the
+last committed transactions. Backups are the recovery point.
+
+With `backend: file`, each namespace is a JSON file in `database/`. Every write goes
+to a new file that replaces the old one by an atomic rename, with an fsync of the file
+and the directory. A published namespace survives a power loss. The files have mode
+`0600`, like a backup, because they hold the same secrets.
+
+`[database] path` moves the SQLite file. A relative path starts at the working
+directory of the process. phobos refuses `[database] path: :memory:` at startup. That
+kind of store exists only for tests and `--dump-api`, which use it inside the process
+and never serve it.
+
+A restored job queue continues from the state in the backup and is never blank.
+
+### Spoolman usage
+
+Filament use that Spoolman has not received is stored under the key
+`spoolman.pending_reports`, one entry per spool and at most 128 spools. The active
+spool is stored at `spoolman.spool_id`. phobos reads both at startup. It writes the
+pending use once per `sync_rate` while Spoolman is unreachable, when a report fails,
+and on shutdown.
+
+While Spoolman is connected, the use since the last report is only in memory. A crash
+or power loss drops at most one `sync_rate` interval, and a clean shutdown drops
+nothing.
+
+A report that was sent but not yet confirmed is not stored as pending. After a restart
+phobos cannot know whether Spoolman counted it, so it is dropped and not sent a second
+time. Older versions of phobos kept pending use in memory only and do not have the key.
+
+### Files next to the database
+
+The MQTT secrets file holds the broker credentials that templates use. `[secrets]
+secrets_path` can move it, and `~/` in that path means `$HOME`. Protect it like a
+backup and copy it together with `config/`. Nothing creates it again: without it, a
+new installation starts with empty MQTT credentials.
+
+`moonraker.asvc` lists the services that `/machine/services` may restart. Copy it back
+or write the list again after a bare-metal restore.
+
+`.moonraker.uuid` is created once, by an atomic rename with an fsync of the file and
+the directory. A power loss therefore cannot leave a broken file that leads to a new
+UUID at the next start. Copy it with `config/`. Without it, the webcam uids change
+after a bare-metal restore.
+
+Uploads through the file API are published atomically: fsync of the file, rename,
+fsync of the directory. Move, copy, create and delete fsync the directories that they
+change. A published entry survives a power loss. Files that other programs write get
+only the durability that those programs give them.
+
+Local announcement feeds are files that you supply, and they exist only here. Remote
+feeds can be fetched again.
+
+`misc/usb.ids` is a download from linux-usb.org, and `tools/klipper_estimator/` holds
+the installed estimator with `default_estimator_cfg.json`. You can copy `tools/` as a
+whole, but you do not have to.
+
+Backups made through the API are on the same disk as the live database until you copy
+them somewhere else.
+
+### Timelapse
+
+Frames are on `/tmp` by default and are **lost on reboot**. They are also deleted at
+the end of a finished print, so they matter only during a print. If a reboot
+interrupts a long print, its frames are lost, and the video with them. Point
+`frame_path` at the data directory or another persistent path if that matters to you.
+
+Frames are hard-linked into place, and phobos fsyncs the frame and output directories
+whenever it links, duplicates or deletes a frame, publishes an archive, or creates a
+directory. On a persistent filesystem a published frame survives a power loss.
+
+Rendered videos in `output_path` persist. `backup-offdevice.sh` copies finished videos
+when `output_path` is a `timelapse/` directory in the data directory. The default
+`~/timelapse/` needs a separate copy.
 
 ## Objectives
 
-- **RPO (database):** unbounded between manual backups. Phobos takes no
-  scheduled backup by itself; the operator (or a client such as Fluidd)
-  calls `POST /server/database/backup`. With no backup taken, a lost
-  database loses everything written since the last backup, including
-  all `authorized_users` records. **Take a backup after changing users
-  or authorization settings, and on a schedule appropriate to how much
-  history matters.**
-- **RPO (config/files):** zero only if the operator copies `config/` and
-  file roots elsewhere. Phobos never copies them out.
-- **RTO:** minutes on the printer itself if a verified backup was
-  copied off `backup/database/` in advance: stop the daemon, restore
-  the backup file, start the daemon (see below). No restore has a
-  measured time budget beyond backup size / local disk speed; if no
-  off-host copy exists, RTO for instance loss is unbounded (the data
-  is gone with the disk).
-- **Retention:** the 10 newest backups in `backup/database/` are kept;
-  older ones are deleted automatically after each successful privileged
-  backup and after each successful restore (the pre-restore snapshot is
-  pruned only once the restore has succeeded, and that prune never
-  deletes the backup being restored or the snapshot). A restore that
-  fails validation deletes nothing. Backup *creation* is privileged-only too: the file is a
-  plaintext copy of every secret in the store, so a regular
-  authenticated user's JWT cannot mint one. The backup and restore
-  responses now name what retention deleted (`pruned_backups`,
-  normally empty; `prune_failed` when a delete failed) and the prune
-  logs at `warn` when it deletes and at `info` when it had to keep
-  extra files; the backup itself still succeeds either way, so the
-  directory can exceed 10 files until a later prune succeeds; check
-  the count with `server.database.list` and heed `prune_failed`, not
-  just the backup's success. Retention is by
-  backup count on this disk only; copy backups off the printer to
-  keep them longer, to survive disk loss, or to keep a point-in-time
-  copy an attacker with API access cannot delete. **Retention
-  counts every file in `backup/database/`, including copies you place
-  there yourself**: a manually copied backup left in that directory
-  will be pruned once 10 newer backups exist. Keep long-lived copies
-  outside `backup/database/` (or accept they are on the same 10-file
-  rotation as API backups). Backup filenames ending in the staging
-  suffix `.tmp` are refused with a client error: that suffix marks
-  in-flight publish files (hidden from listings, reclaimed by the
-  prune), so a backup so named would be acknowledged and then
-  silently deleted. Choose any other name.
-- **Alerting:** phobos emits no backup-failure alert and no
-  missed-schedule signal; a backup that was never taken is silent.
-  The operator's scheduler/client must check the backup API result
-  (and periodically restore, below); job exit code alone is not proof.
-  Note backup and restore are *refused while a print is active*, so a
-  schedule that only ever fires mid-print never creates a backup and
-  never retries: schedule outside prints. A prune that deleted
-  backups, had to skip files, or a directory sync that failed after
-  a publish/move/delete is logged on stderr as
-  `[<ISO-8601 UTC>] warn: ...` (no `phobos:` prefix); the prune
-  outcome is also in the backup/restore response (`pruned_backups` /
-  `prune_failed`). Watch stderr for `warn:` lines mentioning
-  `database backup` after backup, upload, move, and delete calls.
+### How much you can lose
+
+phobos makes no scheduled backups. A backup happens when you, or a client such as
+Fluidd, call `POST /server/database/backup`. When the database is lost, everything
+written since the last backup is lost, including all `authorized_users` records if
+there was no backup. **Make a backup after you change users or authorization settings,
+and on a schedule that fits how much your history matters.**
+
+Configuration and uploaded files are safe only if you copy `config/` and the file
+roots to another place. phobos never copies them.
+
+### How long a restore takes
+
+With a checked backup at hand, a restore on the printer takes minutes: stop phobos,
+restore the file, start phobos. No time was measured beyond that; it depends on the
+size of the backup and the speed of the disk. Without a copy on another machine, a lost
+disk means lost data.
+
+### How long backups are kept
+
+phobos keeps the 10 newest files in `backup/database/`. It deletes older ones after
+every successful backup and every successful restore. A restore that fails deletes
+nothing. The deletion after a restore never removes the backup that was restored or
+the snapshot that phobos took before it.
+
+**Every file in `backup/database/` counts, also copies that you put there yourself.**
+Keep long-lived copies outside this directory. A copy on another machine also survives
+a lost disk and an attacker who can delete files through the API.
+
+The responses to backup and restore name the deleted files in `pruned_backups`, which
+is normally empty, and set `prune_failed` when a deletion failed. The backup itself
+still succeeds in that case, so the directory can hold more than 10 files until a
+later deletion works. Read `prune_failed` and not only the success of the backup, and
+check the number of files with `server.database.list`.
+
+A file name that ends in `.tmp` is refused with a client error. phobos uses that ending
+for files that it is still writing, hides them from listings, and removes leftovers.
+
+Making a backup needs a privileged caller, because the file contains every secret of
+the database in plain text. The JWT of a regular user is not enough. See
+[Failure domains](#failure-domains-accepted-risks).
+
+### How you notice a failure
+
+phobos sends no alert when a backup fails or when none was made. Your scheduler or
+client must read the response of the API, and you should try a restore from time to
+time. The exit code of a job is not proof.
+
+**Backup and restore are refused while a print is active.** A schedule that only ever
+runs during prints never makes a backup and never retries. Schedule it outside prints.
+
+phobos also writes a line to stderr, as `<ISO-8601 UTC> warn: ...` without the prefix
+`phobos:`, when it deleted old backups, when it could not check or delete one, and when
+the backup directory could not be synced. After making or deleting backups, look for
+`warn:` lines that mention `backup`.
 
 ### Scheduling a backup off-device (example)
 
-Phobos schedules nothing by itself; the operator's scheduler calls the
-privileged backup API, checks the *response* (not just the exit code),
-copies the artifact off-device under separate credentials, and verifies
-the copy. The copy is the step that protects against instance/disk loss
-and against the privileged caller deleting local files; a backup left
-in `backup/database/` alone protects only against logical corruption.
-`examples/backup-offdevice.sh` is that scheduler body as a runnable
-script with an explicit `scp` placeholder: set `PHOBOS_API_KEY`,
-`PHOBOS_BACKUP_DEST`, and the schedule (outside prints; backup is
-refused while printing, so a mid-print-only schedule silently never
-backs up; check the response for that refusal). It refuses to run
-without both values set, fails non-zero when the API refuses or the
-copy/verifier fails (and, after copying, when the response carries
-`prune_failed`), uploads via a remote `.incomplete` + rename (a
-partial transfer never appears under the final name), and verifies
-what arrived off-device; it pulls the off-device copy back and runs
-`scripts/verify-backup-restore.sh` on those bytes (set
-`PHOBOS_NO_PULLBACK=1` only for hosts where a pull-back is impossible;
-that falls back to a remote SHA-256 comparison plus verifying the
-local artifact). Verifying only the local original would pass even
-if `scp` truncated the transfer. When `PHOBOS_DATADIR` is set it also
-copies a files bundle (`config/`, `logs/`, `gcodes/`, `.moonraker.uuid`,
-`moonraker.asvc`, the MQTT secrets file when present, and
-`development/announcements/` when present, excluding
-the live database directory; the API backup is its consistent copy)
-so a bare-metal restore is one bundle plus one database backup. A root
-missing under `PHOBOS_DATADIR` is warned about and omitted from the
-bundle rather than failing the whole backup, except `config/`, whose
-absence fails the run before anything ships, since a bundle without it
-is not a restore point, and a datadir with none of the bundle members
-fails loudly. Set `PHOBOS_SECRETS_FILE` to a `[secrets]` `secrets_path`
-override outside the datadir (any name/location; `~` expands) to bundle
-it as `secrets-override/<basename>` (fail-loudly if missing; deduped by
-resolved path when it is already a covered datadir-root file). Set
-`PHOBOS_PASSWORD_FILE` likewise for an `[mqtt] password_file` outside
-the datadir (bundled as `password-override/<basename>`, fail-loudly if
-missing), and `PHOBOS_TIMELAPSE_OUTPUT_DIR` for a `[timelapse] output_path`
-outside the datadir (bundled as `timelapse-output/`, frames excluded,
-fail-loudly if missing). A run without `PHOBOS_DATADIR` is
-database-only and fails unless `PHOBOS_ALLOW_DB_ONLY=1` is set: its `OK`
-line would otherwise read as full coverage while config, gcodes, secrets
-and renders stayed on the printer. Any of the three bundle knobs set
-without `PHOBOS_DATADIR` also fails before any backup work.
-Symlinked bundle roots (Forge-X `config`/`logs`/`gcodes`) are
-dereferenced (`tar -h`), so the bundle holds their targets' content,
-not dangling host-path symlinks. Every `ssh`/`scp` leg carries
-`ConnectTimeout=15`, so a hung backup host fails the run instead of
-holding the cron/systemd slot indefinitely (set a job timeout too for
-the bulk transfer). The bundle is verified after
-upload the same way the database copy is: pulled back (or
-checksum-compared under `PHOBOS_NO_PULLBACK=1`) and required to list
-as a readable tar holding `config/`, so a truncated `scp` fails the
-schedule instead of landing a silently short bundle. The local tar is
-checked for `config/` content before upload as well, so a mispointed
-`PHOBOS_DATADIR` fails fast with nothing shipped off-device. For a
-local-path destination the pulled-back verification copy is taken
-from the file that landed at the destination, not the staging
-original. A `[timelapse]`
-`output_path` kept **under** the datadir (e.g. `output_path: timelapse/`)
-is bundled with its finished videos/frame archives (capture
-`frame*.jpg` files are excluded); the default `~/timelapse/` outside
-the datadir is bundled only with `PHOBOS_TIMELAPSE_OUTPUT_DIR`, or
-point `output_path` under the datadir. Wire it to cron or a systemd timer
-(`OnCalendar=daily`, `Persistent=true` so a missed run fires at boot,
-and check the log: `Persistent` only proves the timer ran, the script's
-exit status proves the backup exists and verifies). Authenticate with
-the API key over `X-Api-Key` on loopback, or front the daemon with TLS;
-the key in a world-readable script is readable by every local user, so
-keep the script `0600` (or source the key from a `0600` env file) and
-out of process arguments where possible.
+[`examples/backup-offdevice.sh`](../examples/backup-offdevice.sh) is an example for
+your own scheduler. It asks phobos for a backup, checks the response, copies the file
+to another machine, and checks the copy. That copy protects you when the disk is lost
+or when somebody with the API key deletes local files. A backup that stays in
+`backup/database/` helps only when the data itself was damaged.
+
+The script needs the API key, in `PHOBOS_API_KEY` or in a file named by
+`PHOBOS_API_KEY_FILE`, and the destination in `PHOBOS_BACKUP_DEST`. It does not run
+without them. All settings are described at the top of the script.
+
+The script ends with an error in these cases:
+
+- phobos refuses the backup, for example during a print
+- the copy or its check fails
+- the response has `prune_failed`; the backup is copied before the script reports this
+
+To check the database copy, the script fetches it back and runs
+`scripts/verify-backup-restore.sh` on it. A check of the local file alone would not
+notice a transfer that was cut short. Set `PHOBOS_NO_PULLBACK=1` only for a host from
+which you cannot fetch files. The script then compares SHA-256 sums and checks the
+local file. Uploads to a remote host use a name that ends in `.incomplete` and are
+renamed at the end, so a partial file never has the final name. For a destination on
+the same machine, the script checks the file that arrived there.
+
+#### The files bundle
+
+Set `PHOBOS_DATADIR` to copy the other files too, as one tar file. A bare-metal restore
+then needs one bundle and one database backup. The bundle contains, as far as they
+exist:
+
+- `config/`, `logs/` and `gcodes/`
+- `.moonraker.uuid`, `moonraker.asvc` and the MQTT secrets file
+- `development/announcements/` and `misc/`
+- `timelapse/` with finished videos and frame archives, without the single
+  `frame*.jpg` files
+
+The live database is left out, because the API backup is its consistent copy. Links
+are followed (`tar -h`), because Forge-X keeps `config`, `logs` and `gcodes` elsewhere.
+
+`config/` must exist. Without it the run fails before the bundle is uploaded; the
+database copy is already there by then. Anything else that is missing is left out. The
+script warns about that, except for `moonraker.asvc`, the MQTT secrets file and
+`timelapse/`. After the upload it checks the bundle like the database copy, and the
+bundle must be a readable tar file that contains `config/`.
+
+Three settings add files from outside the data directory. The run fails when a named
+file or directory does not exist, or when one of them is set without `PHOBOS_DATADIR`.
+
+| Setting | For | Stored as |
+| --- | --- | --- |
+| `PHOBOS_SECRETS_FILE` | `[secrets] secrets_path`, any name or place, `~` allowed | `secrets-override/<basename>` |
+| `PHOBOS_PASSWORD_FILE` | `[mqtt] password_file` | `password-override/<basename>` |
+| `PHOBOS_TIMELAPSE_OUTPUT_DIR` | `[timelapse] output_path` | `timelapse-output/`, without frames |
+
+A secrets file that is already in the bundle is not added twice.
+
+Without `PHOBOS_DATADIR` the script backs up only the database and fails, unless you
+set `PHOBOS_ALLOW_DB_ONLY=1`. Otherwise its `OK` line would suggest that configuration,
+G-code, secrets and videos were copied as well.
+
+#### Running it on a schedule
+
+Use cron or a systemd timer with `OnCalendar=daily` and `Persistent=true`, which runs a
+missed job at the next boot. `Persistent` proves only that the timer ran. The exit
+status of the script proves that the backup exists and is good.
+
+Every `ssh` and `scp` call has `ConnectTimeout=15`, so a host that does not answer ends
+the run. Set a time limit for the whole job too, because the transfer itself has none.
+
+Send the API key in `X-Api-Key` only on loopback, or put a TLS proxy in front of
+phobos. Every local user can read a key in a world-readable script. Give the script
+mode `0600`, or read the key from a file with mode `0600`, and keep the key out of
+process arguments where possible.
 
 ## What a database backup guarantees
 
-`POST /server/database/backup` (SQLite backend) writes to a staging
-`<name>.tmp` file, runs `PRAGMA integrity_check` on it, fsyncs the file
-and its directory, then atomically renames it into place. A power loss
-mid-backup leaves the previous backup intact, never a truncated file
-presented as good. A backup that cannot be verified or synced is
-rejected with an error and no file is published. Repeating a
-`filename` that already exists is refused (`InvalidParams`) rather
-than silently overwriting that restore point; pick a new name or
-delete the old backup first; a deliberate rotation must name a new
-file.
+`POST /server/database/backup` never leaves a broken file that looks like a good
+backup. phobos writes to `<name>.tmp`, checks the file, fsyncs the file and its
+directory, and then renames it atomically. A power loss during a backup leaves the
+previous backup intact. When the check or the sync fails, the call returns an error and
+no file is published.
 
-The file backend writes its JSON archive the same way (atomic publish +
-file and directory fsync), validates every namespace as a JSON object
-before publishing (a corrupt live namespace fails the backup and leaves
-the previous backup published, rather than archiving an unrestorable
-file), and verifies every record on restore before mutating anything.
+A `filename` that already exists is refused with `InvalidParams`. Choose a new name or
+delete the old backup first.
 
-Backups are **not encrypted**. They contain the same secrets as the live
-database (API key, per-user JWT seeds, password hashes). The live
-SQLite database file itself is likewise restricted `0600` on open.
-Phobos publishes each backup `0600` (owner read/write only) regardless of
-umask, but copies you make off-device keep whatever permissions you
-give them. Treat `backup/database/` as secret-bearing: restrict
-permissions and keep copies private.
+The check depends on the backend:
 
-A SQLite restore first runs `PRAGMA integrity_check` and
-`PRAGMA foreign_key_check` on the attached backup and refuses a corrupt
-or referentially inconsistent file before mutating anything; the
-operator verifier runs the same two checks, so a backup the daemon
-would refuse does not verify clean. The
-operator verifier (`scripts/verify-backup-restore.sh`) also
-refuses an empty backup (a SQLite store with zero `namespace_store`
-rows, or a file archive with zero records): an empty backup is not a
-usable restore point; take a fresh one instead. (The daemon itself
-still restores an empty backup, because restoring the pre-restore
-snapshot of an emptied store is how an accidental restore is undone;
-verify such a snapshot with `PHOBOS_VERIFY_ALLOW_EMPTY=1`, which
-warns instead of failing; the default refusal is deliberate, since an
-empty scheduled backup is almost always a bug, not a restore point.)
+- With SQLite, phobos runs `PRAGMA integrity_check` on the new file.
+- With the file backend, every namespace must be a JSON object. A damaged live
+  namespace makes the backup fail, and the previous backup stays.
+
+A restore checks the backup before it changes anything:
+
+- With SQLite, phobos runs `PRAGMA integrity_check` and `PRAGMA foreign_key_check` on
+  the backup and refuses a corrupt or inconsistent file.
+  `scripts/verify-backup-restore.sh` runs the same two checks, so it does not pass a
+  backup that phobos would refuse for this reason.
+- With the file backend, phobos checks every record.
+
+Backups are **not encrypted**. They contain the same secrets as the live database: the
+API key, the JWT seed of every user, and the password hashes. phobos creates each backup
+with mode `0600`, whatever the umask is, and sets the same mode on the live SQLite file
+when it opens it. Copies on other machines have the permissions that you give them.
+Keep `backup/database/` and all copies private.
+
+An empty backup has no rows in `namespace_store` (SQLite) or no records (file backend).
+The verification script refuses it, because an empty scheduled backup is almost always a
+mistake. phobos itself does restore an empty backup, because that is how you undo a
+restore that you made by accident into an empty database. To check such a snapshot, set
+`PHOBOS_VERIFY_ALLOW_EMPTY=1`. The script then only warns.
 
 ## Restore
 
@@ -206,194 +287,200 @@ empty scheduled backup is almost always a bug, not a restore point.)
 POST /server/database/restore  {"filename": "<backup name>"}
 ```
 
-Privileged principals only (see Failure domains); refused for regular
-users and while printing. Refused with `NotFound` before anything is
-snapshotted if `filename` does not name an existing backup file, so a
-mistyped restore mints no snapshot and prunes nothing. Before
-overwriting anything, phobos snapshots
-the current database to `pre-restore-<timestamp>` in the same backup
-directory and returns its name as `pre_restore_backup`; if that
-snapshot cannot be taken, the restore does not proceed. After a
-successful restore the snapshot triggers the same 10-file retention
-prune as any backup, with one exception: the prune never deletes the
-backup being restored or the pre-restore snapshot, even when they are
-the oldest files (the usual case for a restore-the-oldest disaster
-recovery). A restore that fails deletes nothing. If you restore the
-oldest backup, the prune instead removes the next-oldest files, so
-afterwards **copy the
-restore source and the pre-restore snapshot out of
-`backup/database/` immediately**; they will be pruned by subsequent
-backups. To undo a bad restore, restore the `pre_restore_backup` file
-the same way. The pre-restore snapshot is the undo path for a bad
-restore, but it is a file in the **same directory, on the same disk,
-under the same credentials** as the data it protects: an attacker or
-fat-finger delete of `backup/database/` removes live database,
-backups, and undo copy together. Copy it off-device before trusting
-it through an incident.
+Only a privileged caller can restore (see
+[Failure domains](#failure-domains-accepted-risks)), and only while nothing is
+printing. A `filename` that does not exist is refused before phobos does anything, so a
+typing error creates no snapshot and deletes nothing.
 
-This replaces `namespace_store` contents in one transaction (SQLite) or
-rewrites/deletes per-namespace files (file backend). On SQLite it also
-reverts Moonraker's migrated `job_history`/`job_totals` tables to the
-backup's contents (clearing them when the backup predates those
-tables), so post-backup migrated jobs cannot resurrect after an undo.
-The history-table copy names columns on both sides, so a backup from
-a Moonraker version whose history tables gained, dropped, or
-reordered columns restores into this schema instead of landing
-values in the wrong live columns: backup-only columns are dropped
-and live-only columns with defaults take them. Before that copy,
-restore refuses a backup missing a history-table column the live
-read path names, or a live `NOT NULL` column without a default the
-copy cannot supply; a backup that would fail those guards fails the
-whole restore before anything is mutated. It does not touch
-configuration files or uploaded files.
+Before it overwrites the database, phobos saves the current one as
+`pre-restore-<timestamp>` in the same directory and returns that name as
+`pre_restore_backup`. If it cannot save this snapshot, it does not restore. To undo a
+restore, restore the `pre_restore_backup` file the same way.
 
-Restart phobos after a restore, with its service or `POST /server/restart`.
-Moonraker restarts itself here; phobos does not. Users,
-webcams, the job queue and stored announcement feeds are read at
-startup, so until the restart the API serves the old ones, and the next
-change to any of them writes the old set over the restored records.
+**Restart phobos after a restore**, with its service or `POST /server/restart`.
+Moonraker restarts itself here; phobos does not. Users, webcams, the job queue and
+stored announcement feeds are read at startup. Until the restart the API serves the old
+ones, and the next change to any of them writes the old set over the restored records.
+
+After a successful restore, phobos keeps only the 10 newest files, as after a backup.
+It never deletes the backup that you restored or the snapshot at this point, even when
+they are the oldest files, and removes the next oldest ones instead. Later backups can
+delete them. **Copy both files out of `backup/database/` immediately** if you restored
+one of the oldest backups.
+
+The snapshot is on the same disk, in the same directory and under the same credentials
+as the data that it protects. Whoever deletes `backup/database/`, by accident or on
+purpose, deletes the backups and the snapshot together. Copy it to another machine
+before you rely on it.
+
+#### What a restore changes
+
+On SQLite, a restore replaces the contents of `namespace_store` in one transaction. The
+file backend rewrites or deletes the file of each namespace. Configuration files and
+uploaded files are not touched.
+
+On SQLite, a restore also returns the tables `job_history`, `job_totals` and
+`authorized_users`, which come from Moonraker, to the contents of the backup. It empties
+them when the backup is older than those tables. Jobs that were added after the backup
+therefore do not come back.
+
+The history tables are copied by column name, so a backup from a Moonraker version with
+added, missing or reordered columns can be restored. Columns that exist only in the
+backup are dropped. Columns that exist only in the live database get their defaults.
+phobos refuses the whole restore, before it changes anything, in two cases:
+
+- The backup lacks a history column that phobos reads.
+- The live table has a `NOT NULL` column without a default, and the backup cannot
+  supply it.
+
+### Databases written by Moonraker
+
+phobos opens `moonraker-sql.db` as Moonraker left it. History, totals, webcams, settings
+and metadata stay. Moonraker keeps users and the API key in a table of their own. phobos
+copies them at the first start on which it has no users itself, and after the restore of a
+backup made by Moonraker. Passwords, the API key and sessions stay valid. A user name with
+`.`, `/`, `\` or a control character is left out; the log says how many accounts were taken.
+Releases up to v0.13.2 do not copy them yet: after a change to one of those, create the users
+again and give your programs the new API key.
+
+This works in one direction only: Moonraker does not see users, jobs or an API key that phobos
+created or changed. phobos keeps them in the `authorized_users` and `history` namespaces,
+and Moonraker answers reads of both, password hashes included, to every client it lets in.
+Delete those namespaces before you return to Moonraker for good.
 
 ### Bare-metal / instance loss (stop, copy, start)
 
-1. Stop phobos (and Moonraker, if it also uses this data directory).
-   Never run two daemons against one database.
-2. Preserve the current `moonraker-sql.db` together with any `-wal` /
-   `-shm` sidecars so the broken state remains inspectable (file
-   backend: preserve the whole `database/` directory of
-   `<namespace>.json` files instead; see step 3). If
-   `[database] path` points elsewhere, preserve that file
-   (plus its `-wal`/`-shm`) instead, and restore to that path.
-3. Recopy the non-database state **before the first start** of the
-   restored daemon: `<datadir>/config/` (incl. any `[secrets]`
-   `secrets_path` override file), `<datadir>/.moonraker.uuid`,
-   `<datadir>/moonraker.secrets`, `<datadir>/moonraker.asvc`, any
-   uploaded file roots you keep (`gcodes/`, `logs/`, …), and
-   `<datadir>/development/announcements/` if used. None of them is
-   inside a database backup, and nothing regenerates
-   `moonraker.secrets`. Order matters: phobos mints a fresh
-   `.moonraker.uuid` (and new webcam uids), a default
-   `config/moonraker.conf`, and an empty `moonraker.asvc` on first
-   start when they are absent; a daemon started before this step
-   has already minted replacements, and webhook/UI state then
-   diverges from the restored backup it was paired with. The files
-   bundle from `backup-offdevice.sh` unpacks to exactly these paths
-   (extract it here, not after first start). A `[secrets]`
-   `secrets_path` override outside the default datadir globs is in the
-   bundle only when `PHOBOS_SECRETS_FILE` was set for the run; extract
-   `secrets-override/<basename>` back to the configured `secrets_path`
-   (absolute, `~` from the config) before first start; otherwise copy
-   that file separately. Likewise extract `password-override/<basename>`
-   to the configured `[mqtt] password_file` path and `timelapse-output/`
-   to the configured `[timelapse] output_path` before first start. `<datadir>/tools/klipper_estimator/` is
-   re-downloadable, so it need not be recopied. Spoolman pending
-   usage reports return to the state in the backup (see the state
-   inventory).
-4. SQLite backend: move any existing `moonraker-sql.db-wal` / `-shm`
-   sidecars aside with the preserved database (step 2), then copy the
-   chosen backup over `database/moonraker-sql.db` (or over the
-   `[database] path` file, if set). A backup produced
-   by the API is a checkpointed, standalone file with no WAL/SHM
-   sidecars; only a manual live copy of `moonraker-sql.db` needs its
-   matching `-wal`/`-shm` copied with it, and only while the daemon is
-   stopped (see step 2); a live copy taken while writes are in flight
-   can still tear, so prefer the API backup. File backend (`backend: file`, no `.db` file
-   exists): there is no file to copy a backup over; instead start
-   phobos once **after step 3** so it creates an empty `database/`
-   directory, stop it, then restore via the API
-   (`POST /server/database/restore`, above) naming the copied-in
-   backup file, or unpack the verified archive by hand only as a
-   last resort. The API path also takes the pre-restore snapshot and
-   validates every record before mutating. (Step 3 having run first
-   is what keeps that one seeding start from minting a new UUID or
-   default config.)
-5. Start phobos. Confirm `klippy_state: "ready"` via `/server/info`,
-   then check users, temperatures and files in the UI.
+Use these steps on a new disk or a new printer.
 
-Restoring only the `.db` file while a stale `-wal` from the broken
-database remains can resurrect unwanted state or corrupt the restore;
-remove or preserve sidecars deliberately, as in step 2.
+1. Stop phobos, and Moonraker too if it uses this data directory. Never run two servers
+   on one database.
+
+2. Keep the old state so that you can look at it later.
+   - SQLite: move `moonraker-sql.db` aside together with `moonraker-sql.db-wal` and
+     `-shm`, if they exist. If `[database] path` points elsewhere, this means the file
+     there, and you restore to that path.
+   - File backend: keep the whole `database/` directory with its `<namespace>.json`
+     files.
+
+3. Copy the other files back **before the first start**. The files bundle from
+   `backup-offdevice.sh` unpacks to these paths:
+   - `<datadir>/config/`
+   - `<datadir>/.moonraker.uuid`
+   - `<datadir>/moonraker.secrets`; nothing creates it again
+   - `<datadir>/moonraker.asvc`
+   - the file roots that you keep, such as `gcodes/` and `logs/`
+   - `<datadir>/development/announcements/`, if you use it
+
+   The bundle also contains files from outside the data directory if you named them for
+   that run. Copy `secrets-override/<basename>` to the configured `[secrets]
+   secrets_path`, `password-override/<basename>` to the configured `[mqtt]
+   password_file`, and the contents of `timelapse-output/` to the configured
+   `[timelapse] output_path`. If the bundle does not contain them, copy them separately.
+
+   The order matters. When `.moonraker.uuid` is missing at startup, phobos creates a new
+   one, and the webcam uids change with it. They then no longer match the restored
+   database. phobos does not create the configuration or the service list: without
+   `config/moonraker.conf` it does not start, and without `moonraker.asvc` it uses its
+   built-in list of services. `<datadir>/tools/klipper_estimator/` can be downloaded
+   again.
+
+4. Restore the database.
+   - SQLite: copy the backup to `database/moonraker-sql.db`, or to the file in
+     `[database] path`. Make sure that no old `-wal` or `-shm` file is left next to it.
+     Such a file can bring back unwanted data or damage the restored database.
+   - File backend: start phobos once, **after step 3**, so that it creates an empty
+     `database/` directory. Copy the backup to `backup/database/` and restore it with
+     `POST /server/database/restore`, which checks every record first and takes a
+     snapshot. Unpack the archive by hand only as a last resort. Stop phobos afterwards.
+
+5. Start phobos. Check that `/server/info` reports `klippy_state: "ready"`, then look at
+   users, temperatures and files in the web interface.
+
+A backup made through the API is one complete file without `-wal` and `-shm`. If you
+copy a live `moonraker-sql.db` by hand instead, stop phobos first and copy the matching
+`-wal` and `-shm` files with it. A copy taken during writes can be damaged, so prefer the
+API backup.
+
+Spoolman usage that was not yet reported returns to the state in the backup.
 
 ## Failure domains (accepted risks)
 
-- **RPO/RTO for off-device copies:** the Objectives above state the
-  daemon-side bounds; the off-device copies inherit the scheduler's
-  bounds. RPO is the interval since the last run that logged `OK`
-  (schedule, `ConnectTimeout`, and job timeout together bound how
-  stale that can silently get; a missed run is silent in phobos, so
-  alert on absence of `OK`, per Alerting above). RTO for instance
-  loss is the bare-metal steps above plus transfer time for the
-  bundle + API backup at hand; measure that transfer on your link
-  and bundle size (`gcodes/`, timelapse videos) and record both next
-  to the cron/systemd unit.
-- **Same disk:** live database, backups, config and uploaded files all
-  live on the printer's storage. Instance/disk loss destroys live data
-  and every local backup together. The mitigation is operator copying
-  `backup/database/`, `config/` and file roots off-device; phobos has
-  no off-device transfer.
-- **Same credentials:** deleting a backup, restoring one, and
-  compacting the database require a **privileged** principal: the
-  shared API key (`_API_KEY_USER_`) or a trusted-IP identity
-  (`_TRUSTED_USER_`), the same set that administers accounts and the
-  API key. A regular authenticated user's JWT is refused (`Forbidden`)
-  for those three operations and for backup *creation* (a plaintext
-  copy of all store secrets, so minting one is exfiltration).
-  Internal in-process callers carry
-  no identity and stay allowed. That narrows, but does not remove,
-  the blast radius: a stolen API key or a trusted-IP session can
-  still delete every local backup and restore a planted file over
-  `authorized_users`. There is no immutability, versioning or
-  separate-account copy, and phobos cannot read the secrets inside
-  backup files for you; they are `0600`, so other local users cannot,
-  but the privileged caller above is the daemon's own user anyway.
-  Copy backups off-device under separate credentials to survive
-  either.
-- **No point-in-time recovery:** restores are whole-database snapshots.
-  Hours of logical corruption (bad writes accepted between backups)
-  can only be rolled back to the newest backup, losing everything
-  since. Backup frequently if that window matters.
-- **Bad deploy / schema:** phobos uses a single stable `namespace_store`
-  table (there are no versioned migrations in the store), so a previous
-  binary reads the same database. Rollback on the file backend means
-  restoring a pre-upgrade JSON archive (see Restore). A backup taken
-  before an upgrade (stop daemon, copy `.db` + sidecars) is the
-  rollback path; see the [Forge-X installation guide](../README.md#roll-back).
-  There is no point-in-time recovery between backups: a bad deploy that
-  corrupts data for hours is recovered only to the newest backup, losing
-  every write since; take a pre-upgrade backup and keep it off-device
-  (outside `backup/database/`, per Retention above).
+### Same disk
+
+The live database, the backups, the configuration and the uploaded files are all on the
+storage of the printer. If the disk is lost, all of them are lost. Copy
+`backup/database/`, `config/` and the file roots to another machine. phobos does not
+transfer anything by itself.
+
+### Same credentials
+
+Making, deleting and restoring a backup, and compacting the database, need a
+**privileged** caller. That is the shared API key (`_API_KEY_USER_`) or a client at a
+trusted IP address (`_TRUSTED_USER_`), the same callers that manage accounts and the API
+key. The JWT of a regular user is refused with `Forbidden`. Calls from inside the phobos
+process carry no identity and are allowed.
+
+A stolen API key or a trusted client can still delete every local backup, or restore a
+prepared file over `authorized_users`. phobos has no write-protected backups, no versions
+and no copy under a separate account. Backup files have mode `0600`, so other local users
+cannot read them, but a privileged caller acts as the user that runs phobos. Copy your
+backups to another machine under separate credentials.
+
+### No point-in-time recovery
+
+A restore returns the whole database to the moment of one backup. When wrong data was
+written for hours, you can only go back to the newest good backup and lose everything
+since. Make backups often if that matters to you.
+
+### Upgrades and rollback
+
+phobos uses one stable table, `namespace_store`, without versioned migrations, so an
+older phobos reads the same database. If an upgrade damages your data, the way back is a
+backup from before the upgrade. With SQLite, stop phobos and copy the `.db` file with its
+`-wal` and `-shm` files, or use the API backup. With the file backend, restore a JSON
+archive from before the upgrade. Keep that backup on another machine, outside
+`backup/database/`. See the [Forge-X installation guide](../README.md#roll-back).
+
+### Copies on another machine
+
+The copies are as old as the last run of your scheduler that logged `OK`. phobos does not
+notice a missed run, so have your system alert you when `OK` is missing. The schedule,
+`ConnectTimeout` and the time limit of the job together determine how old the copy can get
+unnoticed.
+
+After the loss of a disk, the restore takes the bare-metal steps above plus the transfer of
+the bundle and the backup. Measure that transfer with your connection and your bundle size
+(`gcodes/` and timelapse videos), and write both times next to the cron or systemd unit.
 
 ## Verification
 
-Backup success is proven by restore, not by job exit alone. The test
-suite round-trips backup → mutate → restore for both backends
-(`src/components/database.zig`, `src/store/`). After upgrading, after
-changing backup storage, and periodically otherwise, run the sample
-restore script against the newest backup; it opens the backup
-read-only, runs `integrity_check` (SQLite) or validates every record
-(file backend), sample-restores into scratch memory, and checks the
-expected namespaces, all without touching the live data directory or
-the backup file:
+Only a restore proves that a backup works. The script below tries one: it opens the backup
+read-only, runs `integrity_check` (SQLite) or checks every record (file backend), restores
+a sample into scratch memory, and looks for the namespaces that you name. It does not touch
+the data directory or the backup.
 
 ```
 scripts/verify-backup-restore.sh \
   ~/printer_data/backup/database/<backup> moonraker authorized_users
 ```
 
-A non-zero exit means the backup is not a usable restore point (empty,
-corrupt, wrong format, or missing a namespace); take a fresh one and
-investigate before relying on it. `scripts/check.sh` also runs this
-script in CI against freshly fabricated backups of both backends
-(plus zero-byte and truncated artifacts it must reject), so a
-verifier regression fails the build rather than surfacing during
-an incident. Schedule it after every backup you
-take off-device (copying is where truncation happens) and after every
-upgrade. `backup-offdevice.sh` already runs it on the pulled-back
-off-device copy of the database backup; run it by hand against the
-newest off-device copies periodically as the drill of record, and
-treat a missed schedule the same as a failed backup; if the script
-has not logged `OK` within its interval, page on the absence, not
-just on a non-zero exit. The script needs Bash and `python3`, so it also runs on the
-printer. Before relying on a backup in an incident, also sample
-restore the newest backup into a scratch data directory on a stopped
-daemon and confirm `/server/info` reports ready with the expected
-users/history.
+If the exit status is not zero, the backup is empty, damaged, in the wrong format, or lacks
+a namespace. Do not rely on it. Make a new backup and find out why.
+
+The script needs only Bash and `python3`, so it also runs on the printer. Run it:
+
+- after every backup that you copy to another machine, because transfers can be cut short
+- after every upgrade, and after you change where backups are stored
+- from time to time on the newest copy on the other machine
+
+`backup-offdevice.sh` already runs it on the database copy that it fetched back. Treat a
+missed run like a failed backup.
+
+Before you rely on a backup in an emergency, also restore the newest one into a scratch data
+directory with phobos stopped, start it there, and check that `/server/info` reports ready
+with the expected users and history.
+
+The test suite makes a backup, changes the data and restores it, for both backends
+(`src/components/database.zig`, `src/store/`). `scripts/check.sh` runs the verification
+script in CI on new backups of both backends, and on empty and truncated files that it must
+refuse.

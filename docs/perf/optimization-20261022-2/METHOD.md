@@ -2,11 +2,12 @@
 
 The candidate is phobos 0.2.2 development with ReleaseFast, a 64 KiB Klippy
 reader and the standard startup allocator. It is not the published v0.2.2
-asset. Source parent, every Zig source blob, binary hashes, compiler version,
-seed hash and reference versions are in the environment JSON. No dependency
-was added. The earlier [study](../optimization-20261022/) remains unchanged.
+asset. The environment JSON holds the source parent, every Zig source blob, the
+binary hashes, the compiler version, the seed hash and the reference versions.
+No dependency was added. The earlier [study](../optimization-20261022/) remains
+unchanged.
 
-Only candidate and Moonraker appear in active graphics. `all-builds.json`
+Only the candidate and Moonraker appear in the active charts. `all-builds.json`
 also retains the earlier ReleaseSmall baseline where measured. Compare only
 rows with the same fixture, rate, duration, collectors and environment.
 Each table reports the median of three trial statistics. Whiskers show trial
@@ -61,11 +62,12 @@ failed a harness assertion; its completed HTTP rows and reason are archived.
 
 ## Isolated native KVM
 
-The remote benchmark PC and local corroboration host are Ryzen 9 5950X systems.
+The remote benchmark PC has a Ryzen 9 5950X. The local host that repeats the study
+has a Ryzen 9 9950X.
 Each private KVM guest has four vCPUs, 4 GiB preallocated locked RAM and no
 network card. The remote disk is 8 GiB; the local disk is 16 GiB. Moonraker is
-pinned to `900848584374` and its
-msgspec JSON backend is enabled. Python/SQLite/kernel versions are recorded.
+pinned to `900848584374` and its msgspec JSON backend is enabled.
+Python/SQLite/kernel versions are recorded.
 Baseline, candidate and reference run sequentially from fresh databases.
 
 A cgroup reserves the complete L3 group on host CPUs 8-15/24-31, including SMT

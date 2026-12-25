@@ -10,10 +10,10 @@
 //! non-string method -32600; unknown method -32601; a method not exposed on the
 //! caller's transport -32601 "Method not found for transport <T>"; non-object
 //! params -32602 "Invalid params:"; an `auth_required` method on an
-//! unauthenticated caller -32602 "Unauthorized". Handler errors map through
-//! `errorReply` (404 → -32601, 401 → -32602, otherwise the HTTP status).
-//! Requests without an id (or with `"id": null`) get no reply on success;
-//! errors are still sent.
+//! unauthenticated caller -32602 "Unauthorized". `errorReply` maps handler
+//! errors (404 becomes -32601, 401 becomes -32602, any other keeps its HTTP
+//! status). Requests without an id (or with `"id": null`) get no reply on
+//! success; errors are still sent.
 const std = @import("std");
 const jv = @import("json/value.zig");
 const Core = @import("server/core.zig").Core;
@@ -21,6 +21,7 @@ const turn = @import("server/turn.zig");
 const enums = @import("server/enums.zig");
 const clock = @import("util/clock.zig");
 const unicode_case = @import("util/unicode_case.zig");
+const error_text = @import("util/error_text.zig");
 
 const RequestType = enums.RequestType;
 const TransportType = enums.TransportType;
@@ -69,11 +70,11 @@ pub const Caller = struct {
     /// Client address, injected as `_remote_ip` for access.* methods.
     remote_ip: ?[]const u8 = null,
     /// HTTP `Idempotency-Key` header, injected as `_idempotency_key`.
-    /// Null on WS/MQTT/internal transports (those carry job_ids in-body).
+    /// Null on WS/MQTT/internal transports (those carry job_ids in the body).
     idempotency_key: ?[]const u8 = null,
     /// No authenticated user: `auth_required` methods answer "Unauthorized".
-    /// Default derived from `transport` at the caller sites that omit it:
-    /// MQTT carries no credentials, so its callers must not default to trusted.
+    /// `processObject` also applies this to every network caller that is neither
+    /// `trusted` nor has a `user`, so a transport that omits it stays denied.
     need_auth: bool = false,
     /// Explicitly trusted in-process caller (bare test servers with no auth
     /// component). Network transports never set this; without it, a caller
@@ -89,7 +90,7 @@ pub const Screen = struct {
     run: *const fn (*anyopaque, *std.json.Value, std.mem.Allocator) anyerror!void,
 };
 
-/// Comptime-known trampoline so a runtime handler pointer can run inside
+/// Comptime-known wrapper, so that a runtime handler pointer can run inside
 /// `Core.run` (which requires a comptime-known function). Shared by the REST
 /// and JSON-RPC paths.
 pub fn callHandlerTramp(handler: HandlerFn, ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -105,8 +106,8 @@ pub const ErrorReply = struct {
     /// its status. -32602 "Invalid params:" is only for non-object params.
     rpc_code: i64,
     data: ?std.json.Value = null,
-    /// `Retry-After` seconds for a 429 (login throttle window). Null when no
-    /// honest delay exists (job-queue full: depends on print progress).
+    /// `Retry-After` seconds for a 429 (login throttle window). Null when the
+    /// delay is not known (a full job queue depends on print progress).
     retry_after: ?u64 = null,
 };
 
@@ -192,8 +193,8 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.StreamTooLong => .{ .bad_gateway, "Upstream output too large" },
         error.ConnectionResetByPeer => .{ .bad_gateway, "Upstream connection reset by peer" },
         error.BrokenPipe => .{ .bad_gateway, "Upstream connection broken" },
-        // Secure-random failure while minting an API key (authorization):
-        // server-side unavailable, like IoUnavailable.
+        // The secure random source failed while an API key was created
+        // (authorization): the server is not available, like IoUnavailable.
         error.EntropyUnavailable => .{ .service_unavailable, "Secure random unavailable" },
         // confighelper list-length bounds (machine service allowlist,
         // database namespace list): a request/config value over the bound
@@ -208,13 +209,12 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.SelectNotGcodes => .{ .bad_request, "File must be located in the 'gcodes' root" },
         error.FileDoesNotExist => .{ .bad_request, "File does not exist" },
         // Forge-X packaged G-code upload (gcode_3mf.zig extract, reached via
-        // the multipart upload path): every failure here is caused by the
+        // the multipart upload path). Every failure here is caused by the
         // bytes the client sent: a non-numeric/zero `plateindex`, a plate
         // that is not in the archive, several plates with no selection, a
         // linked/special entry, a corrupt zip/MD5, or an archive over the
         // size/entry bound. ArchiveTooLarge is 413 like the upload handler's
-        // own UploadTooLarge; the rest are 400 like FileDoesNotExist. Without
-        // these arms they fell through to a generic 500.
+        // own UploadTooLarge; the rest are 400 like FileDoesNotExist.
         error.InvalidPlateIndex => .{ .bad_request, "Invalid plateindex" },
         error.PlateNotFound => .{ .bad_request, "Plate not found in archive" },
         error.MultiplePlates => .{ .bad_request, "Multiple plates in archive; specify plateindex" },
@@ -231,17 +231,17 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.AgentEventsOnly => .{ .bad_request, "Only connections of the 'agent' type can send events" },
         error.AgentMethodsOnly => .{ .bad_request, "Only connections of the 'agent' type can register methods" },
         error.AgentArgumentsInvalid => .{ .bad_request, "The 'arguments' field must contain an object or a list" },
-        error.AgentDuplicate => .{ .conflict, try alloc.print("Agent '{s}' already registered and connected'", .{paramStr(params, "client_name")}) },
-        error.AgentMethodDuplicate => .{ .conflict, try alloc.print("Remote method ({s}) already registered", .{paramStr(params, "method_name")}) },
+        error.AgentDuplicate => .{ .bad_request, try alloc.print("Agent '{s}' already registered and connected'", .{paramStr(params, "client_name")}) },
+        error.AgentMethodDuplicate => .{ .bad_request, try alloc.print("Remote method ({s}) already registered", .{paramStr(params, "method_name")}) },
         error.AgentDisconnected => .{ .internal_server_error, "Client Socket Disconnected" },
         error.AgentRequestTimedOut => .{ .internal_server_error, "Agent request timed out" },
         // Moonraker login failures (authorization.py): unknown user and wrong
         // password are client errors naming which one failed.
         error.UnknownUser => .{ .bad_request, "Invalid username" },
-        error.InvalidPassword => .{ .bad_request, "Invalid password" },
+        error.InvalidPassword => .{ .bad_request, "Invalid Password" },
         error.InvalidSource => .{ .bad_request, "Invalid source" },
         error.ReservedUser => .{ .bad_request, "Username is reserved" },
-        error.UserExists => .{ .conflict, "User already exists" },
+        error.UserExists => .{ .bad_request, "User already exists" },
         error.AppriseNotAvailable => .{ .bad_request, "Apprise not available" },
         error.AgentCapacity => .{ .service_unavailable, "Too many pending agent requests" },
         error.EstimatorNotAvailable => .{ .bad_request, "Estimator not available" },
@@ -259,8 +259,8 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.PrinterBusy => .{ .conflict, "Printer is busy" },
         error.KlippyRequestTimedOut => .{ .internal_server_error, "Klippy request timed out" },
         error.Unauthorized => .{ .unauthorized, "Unauthorized" },
-        // Login throttle (authorization login path): floods of failed
-        // passwords answer 429 once the window budget is spent.
+        // Login throttle (authorization login path): failed passwords
+        // answer 429 once they reach the limit of the window.
         error.TooManyAttempts => .{ .too_many_requests, "Too Many Attempts" },
         // Bad client input arriving inside a component parser (invalid UTF-8
         // in a proxy/subscription body, oversized MQTT subscription names):
@@ -268,17 +268,17 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.InvalidStatusObjects, error.InvalidTopic, error.InvalidUtf8 => .{ .bad_request, "Invalid params" },
         // Client-caused conflicts/validation from component handlers that
         // reach errorReply directly (timelapse render/settings/backup,
-        // database backup paths, sensor/power/wled lookups, cancelled
+        // database backup paths, sensor/power/wled lookups, canceled
         // upstream waits): 409 like Conflict/PrinterBusy/PreflightRejected,
-        // 400 like InvalidParams, or 408 for a cancelled wait, never
+        // 400 like InvalidParams, or 408 for a canceled wait, never
         // a generic 500 for a client mistake. Timelapse internals that are
         // not the client's bytes (camera/ffmpeg) stay 502.
         error.PrinterNotIdle, error.PathAlreadyExists, error.UploadChanged => .{ .conflict, "Conflict" },
         error.InvalidPath, error.InvalidSnapshot, error.InvalidValue, error.InvalidUuid => .{ .bad_request, "Invalid params" },
-        // Handler-reachable client mistakes that otherwise fell through to a
-        // generic 500: oversized timelapse extra-args list, a power device
+        // Client mistakes that handlers can return and that must not become a
+        // generic 500: an oversized timelapse extra-args list, a power device
         // whose response template yields neither on nor off, a WS-only
-        // method invoked off-WS (the transport gate normally refuses it
+        // method invoked off-WS (the transport check normally refuses it
         // first), and a missing command runner (503, not an internal fault).
         error.TooManyArguments, error.InvalidTemplateResult => .{ .bad_request, "Invalid params" },
         error.WsOnlyMethod => .{ .not_found, "Not Found" },
@@ -302,8 +302,8 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.Timeout => .{ .gateway_timeout, "Gateway Timeout" },
         // No room to store (timelapse render/save space reserve).
         error.InsufficientSpace => .{ .insufficient_storage, "Insufficient Storage" },
-        // statvfs failure has no client remedy; Moonraker's shutil raise
-        // surfaces as a 500 there too. Pinned explicitly, not fallthrough.
+        // The client cannot fix a statvfs failure. Moonraker's shutil raise
+        // is a 500 there too, so this 500 is on purpose.
         error.DiskUsageUnavailable => .{ .internal_server_error, "Internal Server Error" },
         error.BackendError => .{ .internal_server_error, "Internal Server Error" },
         // Job-queue bound (post_job past max_queued_jobs): full queue is a
@@ -313,27 +313,44 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.NoSubscriptionConnection => .{ .bad_request, "No connection associated with subscription request" },
         else => .{ .internal_server_error, "Internal Server Error" },
     };
-    const rpc_code: i64 = if (err == error.DuplicateMqttRequest) -10000 else switch (status) {
-        .not_found => -32601,
-        .unauthorized => -32602,
-        else => @backingInt(status),
-    };
+    const rpc_code: i64 = if (err == error.DuplicateMqttRequest) -10000 else rpcCode(status);
     // Login throttle window (authorization.login_failure_window_s = 300):
     // retrying sooner cannot succeed while the trailing window is spent.
     const retry_after: ?u64 = if (err == error.TooManyAttempts) 300 else null;
     return .{ .status = status, .message = message, .rpc_code = rpc_code, .retry_after = retry_after };
 }
 
-/// Handler executions at/above this duration log one warn line. A slow
-/// handler is the latency signal for both transports; fast handlers stay
-/// silent so there is no per-request log volume. 1 s is well above healthy
-/// handlers and well below a client-visible stall. The JSON-RPC dispatcher
-/// (`processObject`) and the REST transport (`routeResponse`) both report
-/// through `logSlowDispatch`, so a slow REST handler answers the same
-/// "which method, how long" question as a slow WS one.
+/// `errorReply` for the error of a request handler that ran on this thread, with
+/// the text the handler gave (`error_text.fail`). Call `error_text.clear` before the
+/// handler.
+pub fn handlerErrorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocator) error{OutOfMemory}!ErrorReply {
+    var reply = try errorReply(err, params, alloc);
+    const given = error_text.take(err) orelse return reply;
+    reply.message = try alloc.dupe(u8, given.text);
+    if (given.status) |status| {
+        reply.status = status;
+        reply.rpc_code = rpcCode(status);
+    }
+    return reply;
+}
+
+/// The JSON-RPC code of a ServerError status.
+fn rpcCode(status: std.http.Status) i64 {
+    return switch (status) {
+        .not_found => -32601,
+        .unauthorized => -32602,
+        else => @backingInt(status),
+    };
+}
+
+/// A handler that runs this long or longer logs one warning. Faster handlers
+/// stay silent, so that there is no log line per request. 1 s is well above
+/// healthy handlers and well below a stall that a client notices. The JSON-RPC
+/// dispatcher (`processObject`) and the REST transport (`routeResponse`) both
+/// report through `logSlowDispatch`.
 pub const slow_dispatch_ms: u64 = 1_000;
 
-/// Testable slow-check: true when `elapsed_ms` clears the threshold.
+/// True when `elapsed_ms` reaches the threshold.
 pub fn isSlowDispatch(elapsed_ms: u64) bool {
     return elapsed_ms >= slow_dispatch_ms;
 }
@@ -355,12 +372,12 @@ pub fn logSlowDispatch(transport: TransportType, method: []const u8, started_ns:
     if (isSlowDispatch(elapsed_ms)) std.log.warn("{t} {s} ({f}) took {d} ms", .{ transport, method, ctx, elapsed_ms });
 }
 
-/// Render a JSON-RPC id for a log line without allocating: integers and
-/// strings (the wire types) print directly; null/absent print as "-";
-/// anything else degrades to "?". Buffers longer than `buf` truncate.
-/// String ids truncate at a UTF-8 boundary (`truncateUtf8`): a byte cut
-/// would leave a dangling lead byte in the log line, and invalid interior
-/// bytes are cut at their position so the result always validates.
+/// Render a JSON-RPC id for a log line without allocating: numbers and
+/// strings print directly, null/absent print as "-", and
+/// any other value prints as "?". An id longer than `buf` is cut. Strings are
+/// cut at a UTF-8 boundary (`truncateUtf8`), because a byte cut would leave
+/// a dangling lead byte in the log line. Invalid interior bytes are cut at
+/// their position, so the result always validates.
 pub fn formatRequestId(buf: []u8, id: std.json.Value) []const u8 {
     return switch (id) {
         .null => "-",
@@ -376,11 +393,11 @@ pub fn formatRequestId(buf: []u8, id: std.json.Value) []const u8 {
 }
 
 /// Log a handler fault that maps to a 5xx reply. Expected client errors
-/// (4xx: bad params, not found, unauthorized) stay silent: they are the
-/// caller's to see in the reply; 5xx means this process failed to serve a
-/// valid request, and the generic "Internal Server Error" reply carries no
-/// clue which method or why. `reply.status` decides, so a handler error
-/// with an explicit 5xx mapping (klippy timeout, agent gone) logs too.
+/// (4xx: bad params, not found, unauthorized) stay silent, because the caller
+/// sees them in the reply. 5xx means this process failed to serve a valid
+/// request, and the generic "Internal Server Error" reply names neither the
+/// method nor the cause. `reply.status` decides, so a handler error with an
+/// explicit 5xx mapping (klippy timeout, agent gone) logs too.
 /// Method and request id come from the wire; `main.logFn` escapes them.
 pub fn logFault(transport: TransportType, method: []const u8, err: anyerror, reply: ErrorReply, ctx: LogContext) void {
     if (@backingInt(reply.status) < 500) return;
@@ -404,10 +421,10 @@ pub fn setErrorReply(alloc: std.mem.Allocator, params: std.json.Value, status: s
 }
 
 test "a 5xx handler fault is logged with method and error; a 4xx is not" {
-    // The log itself goes to stderr and cannot be captured portably; pin
-    // the observable contract instead: both faults still map to their
-    // unchanged replies (logging adds a line, never changes the answer),
-    // and logFault accepts the mapped replies for both classes.
+    // The log goes to stderr and cannot be captured portably, so check what
+    // can be observed: both faults still map to their unchanged replies
+    // (logging adds a line, never changes the answer), and logFault accepts
+    // the mapped replies for both classes.
     const a = std.testing.allocator;
     var d = try makeDispatcher(a);
     defer d.deinit();
@@ -418,14 +435,15 @@ test "a 5xx handler fault is logged with method and error; a 4xx is not" {
     try std.testing.expectEqual(@as(i64, 400), parsed.value.object.get("error").?.object.get("code").?.integer);
     try std.testing.expectEqualStrings("Invalid params", parsed.value.object.get("error").?.object.get("message").?.string);
     try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("id").?.integer);
-    // Unknown errors map to 500 via errorReply, not fallthrough/logFault mock.
+    // errorReply maps an unknown error to 500.
     const reply5 = try errorReply(error.BackendBoom, .null, a);
     try std.testing.expectEqual(std.http.Status.internal_server_error, reply5.status);
     try std.testing.expectEqual(@as(i64, 500), reply5.rpc_code);
     logFault(.INTERNAL, "bang", error.InvalidParams, .{ .status = .bad_request, .rpc_code = 400, .message = "Invalid params" }, .{});
     logFault(.INTERNAL, "bang", error.BackendBoom, .{ .status = .internal_server_error, .rpc_code = 500, .message = "Internal Server Error" }, .{});
-    // A line-filling multi-byte method must not panic or split: the
-    // fixed log buffer cuts the finished line at a UTF-8 boundary.
+    // A method name that fills the line and holds a multi-byte character must
+    // not panic or be split: the fixed log buffer cuts the finished line at a
+    // UTF-8 boundary.
     var long_method: [2048]u8 = @splat('m');
     @memcpy(long_method[1500..1502], "\u{e9}");
     logFault(.INTERNAL, &long_method, error.BackendBoom, .{ .status = .internal_server_error, .rpc_code = 500, .message = "x" }, .{});
@@ -529,16 +547,19 @@ fn paramStr(params: std.json.Value, key: []const u8) []const u8 {
     };
 }
 
-/// True for methods whose handler reads the caller's identity: access.*, and
-/// those that only the privileged principals may call. A handler that gates on
-/// the identity must be listed here, because it trusts a call without one as
-/// internal. Both transports use this list (HTTP through `registry.Route`).
+/// True for methods whose handler reads the caller's identity: access.*, those
+/// that only the privileged principals may call, and those that start or queue a
+/// print, for the user in its history. A handler that gates on the identity must
+/// be listed here, because it trusts a call without one as internal. Both
+/// transports use this list (HTTP through `registry.Route`).
 pub fn takesIdentity(method: []const u8) bool {
     if (std.mem.startsWith(u8, method, "access.") or std.mem.startsWith(u8, method, "debug.database.")) return true;
     for ([_][]const u8{
-        "server.database.post_backup", "server.database.delete_backup",
-        "server.database.restore",     "server.database.compact",
-        "machine.sudo.info",           "machine.sudo.password",
+        "server.database.post_backup",               "server.database.delete_backup",
+        "server.database.restore",                   "server.database.compact",
+        "machine.sudo.info",                         "machine.sudo.password",
+        "printer.print.start",                       "server.job_queue.post_job",
+        "api.files.moonraker.(?P<relative_path>.+)",
     }) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
 }
@@ -589,11 +610,26 @@ pub fn requestParams(
 pub const Dispatcher = struct {
     alloc: std.mem.Allocator,
     methods: std.StringHashMap(Entry),
+    /// Finds methods that become known while the server runs.
+    fallback: ?Fallback = null,
     /// Serialized-core handle. Set by App after init so `handle` can acquire Core
-    /// per-method (read-only methods skip it). Null in bare unit tests → handlers
-    /// run unlocked (single-threaded, no concurrency to serialize).
+    /// per method (read-only methods skip it). Null in bare unit tests, whose
+    /// handlers run unlocked (single-threaded, no concurrency to serialize).
     core: ?*Core = null,
     io: ?std.Io = null,
+
+    pub const Fallback = struct {
+        ctx: *anyopaque,
+        /// Called without locks, from any task.
+        find: *const fn (*anyopaque, method: []const u8) ?Entry,
+    };
+
+    /// The entry of `method`. A registered one hides that of the fallback.
+    pub fn find(self: *const Dispatcher, method: []const u8) ?Entry {
+        if (self.methods.get(method)) |entry| return entry;
+        const fallback = self.fallback orelse return null;
+        return fallback.find(fallback.ctx, method);
+    }
 
     pub fn init(alloc: std.mem.Allocator) Dispatcher {
         return .{
@@ -606,7 +642,7 @@ pub const Dispatcher = struct {
         self.methods.deinit();
     }
 
-    /// Wire the runtime Core + io so `handle` serializes non-read-only methods.
+    /// Set the runtime Core and io, so that `handle` serializes methods that are not read-only.
     pub fn setRuntime(self: *Dispatcher, core: *Core, io: std.Io) void {
         self.core = core;
         self.io = io;
@@ -652,9 +688,9 @@ pub const Dispatcher = struct {
         switch (root) {
             .object => |obj| return (try self.processObject(caller, obj, alloc)) orelse alloc.dupe(u8, &.{}),
             .array => |items| {
-                // An empty batch is an invalid request, like a non-object
-                // batch item below, never a silent empty reply the client
-                // cannot distinguish from a notification-only batch gap.
+                // An empty batch is an invalid request, like a non-object batch
+                // item below. A client could not tell an empty reply from the
+                // one to a batch of notifications.
                 if (items.items.len == 0) return invalidRequest(alloc, caller, .null, "empty batch");
                 var out: std.Io.Writer.Allocating = .init(alloc);
                 defer out.deinit();
@@ -705,7 +741,7 @@ pub const Dispatcher = struct {
         if (method_field != .string) return try invalidRequest(alloc, caller, id, "method is not a string");
         const method = method_field.string;
 
-        const entry = self.methods.get(method) orelse return try jv.errorResponse(alloc, id, -32601, "Method not found");
+        const entry = self.find(method) orelse return try jv.errorResponse(alloc, id, -32601, "Method not found");
         if (std.mem.findScalar(TransportType, entry.transports, caller.transport) == null) {
             const msg = try handler_alloc.print("Method not found for transport {t}", .{caller.transport});
             return try jv.errorResponse(alloc, id, -32601, msg);
@@ -723,23 +759,24 @@ pub const Dispatcher = struct {
         var scoped_caller = caller;
         if (!std.mem.startsWith(u8, method, "connection.")) scoped_caller.connection_id = null;
         var params = try requestParams(handler_alloc, src, entry.verb, scoped_caller, takesIdentity(method));
+        error_text.clear();
         if (caller.screen) |screen| screen.run(screen.ctx, &params, handler_alloc) catch |err| {
-            const reply = try errorReply(err, params, handler_alloc);
+            const reply = try handlerErrorReply(err, params, handler_alloc);
             logFault(caller.transport, method, err, reply, log_ctx);
             return try formatError(alloc, id, reply);
         };
 
-        // REST and JSON-RPC agree: off_core methods skip the Core lock, the
-        // rest hold it. Bare tests wire no Core. Timing starts before the
-        // lock so lock-wait (Core contention) counts toward latency: that
-        // is the queueing an operator sees as a stalled request.
+        // As for REST, off_core methods skip the Core lock and the rest hold
+        // it. Bare tests have no Core. Timing starts before the lock, so that
+        // waiting for Core counts toward latency: an operator sees that wait
+        // as a stalled request.
         const started_ns: u64 = if (self.io) |io| clock.monotonicNanos(io) else 0;
         if (entry.off_core and !entry.keeps_turn) turn.pass();
         defer if (self.io) |io| logSlowDispatch(caller.transport, method, started_ns, io, log_ctx);
         if (!entry.off_core) if (self.core) |core| core.lock(self.io.?);
         defer if (!entry.off_core) if (self.core) |core| core.unlock(self.io.?);
         const result = entry.handler(entry.ctx, params, handler_alloc) catch |err| {
-            const reply = try errorReply(err, params, handler_alloc);
+            const reply = try handlerErrorReply(err, params, handler_alloc);
             logFault(caller.transport, method, err, reply, log_ctx);
             return try formatError(alloc, id, reply);
         };
@@ -763,7 +800,7 @@ pub fn formatError(alloc: std.mem.Allocator, id: std.json.Value, reply: ErrorRep
 
 // --- helpers for tests ---
 
-/// Trivial non-void context; we just pass a pointer to a bool sentinel.
+/// A context that is not void. Tests pass only its address.
 var _dummy_ctx: u8 = 0;
 
 fn echoHandler(_: *anyopaque, params: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
@@ -852,7 +889,7 @@ test "upstream error uses only the server-owned request slot" {
     try std.testing.expectEqual(@as(i64, 409), reply.rpc_code);
     try std.testing.expect(try setErrorReply(a, params, .ok, "invalid success"));
     try std.testing.expectEqual(@as(i64, 500), (try errorReply(error.UpstreamRequestFailed, params, a)).rpc_code);
-    // No server-owned slot (direct internal call): false, no panic.
+    // Without a server-owned slot (a direct internal call) it returns false and does not panic.
     try std.testing.expect(!try setErrorReply(a, .null, .bad_request, "x"));
     try std.testing.expect(!try setErrorReply(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{}", .{}), .bad_request, "x"));
 }
@@ -1187,7 +1224,7 @@ test "MQTT caller without credentials is denied auth_required methods" {
     const a = arena.allocator();
     const mqtt: Caller = .{ .transport = .MQTT, .need_auth = true };
 
-    // Privileged/ordinary auth_required method: denied before the handler.
+    // A privileged or ordinary auth_required method is denied before the handler.
     const denied = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"jsonrpc":"2.0","method":"echo","params":{"_current_user":"alice"},"id":1}
     , .{});
@@ -1196,7 +1233,7 @@ test "MQTT caller without credentials is denied auth_required methods" {
     try std.testing.expectEqual(@as(i64, -32602), derr.get("code").?.integer);
     try std.testing.expectEqualStrings("Unauthorized", derr.get("message").?.string);
 
-    // Open (auth_required=false) method still runs, without injected identity.
+    // An open method (auth_required=false) still runs, without injected identity.
     const open = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"jsonrpc":"2.0","method":"open","params":{"_current_user":"alice"},"id":2}
     , .{});
@@ -1233,7 +1270,7 @@ test "requests follow Moonraker's JsonRPC.process_object order" {
         defer alloc.free(resp);
         try std.testing.expectEqual(@as(usize, 0), resp.len);
     }
-    // An empty batch is invalid, like a non-object batch item, not silent.
+    // An empty batch is invalid, like a non-object batch item, and gets a reply.
     {
         const resp = try d.handle("[]", alloc);
         defer alloc.free(resp);
@@ -1304,11 +1341,11 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     const mqtt_timeout = try errorReply(error.MqttTimeout, .null, a);
     try std.testing.expectEqual(@as(i64, 504), mqtt_timeout.rpc_code);
     try std.testing.expectEqualStrings("MQTT Subscribe Timed Out", mqtt_timeout.message);
-    // Handler-reachable component errors keep their HTTP semantics instead
-    // of falling through to a generic 500 (timelapse space reserve, update
+    // Component errors that handlers can return keep their HTTP status and do
+    // not become a generic 500 (timelapse space reserve, update
     // git/preflight, TD1 reboot, spoolman proxy timeout, MQTT subscribe
-    // validation, invalid UTF-8 bodies). DiskUsageUnavailable stays an
-    // explicit 500: Moonraker's shutil raise surfaces the same way.
+    // validation, invalid UTF-8 bodies). DiskUsageUnavailable is a 500 on
+    // purpose: Moonraker's shutil raise gives one too.
     try std.testing.expectEqual(std.http.Status.insufficient_storage, (try errorReply(error.InsufficientSpace, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.internal_server_error, (try errorReply(error.DiskUsageUnavailable, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.PreflightRejected, .null, a)).status);
@@ -1336,9 +1373,9 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidTopic, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidUtf8, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.AppriseNotAvailable, .null, a)).status);
-    // Timelapse/database/sensor client-caused errors align with their
-    // sibling statuses instead of a generic 500: render-while-printing and
-    // name collisions conflict (409), bad paths/values are 400, a cancelled
+    // Errors that a client causes in timelapse, database and sensor handlers
+    // have the status of similar errors, not a generic 500: render-while-printing
+    // and name collisions conflict (409), bad paths/values are 400, a canceled
     // upstream wait is 408, camera/ffmpeg are 502.
     try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.PrinterNotIdle, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.PathAlreadyExists, .null, a)).status);
@@ -1352,18 +1389,17 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.CameraOffline, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.PreviewFailed, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.InvalidTimeFormat, .null, a)).status);
-    // Handler-reachable client mistakes must not fall through to 500.
+    // Client mistakes that handlers can return must not become a 500.
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.TooManyArguments, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidTemplateResult, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.not_found, (try errorReply(error.WsOnlyMethod, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.service_unavailable, (try errorReply(error.NoCommandRunner, .null, a)).status);
-    // Duplicate-resource creation conflicts with current state (409), like
-    // PreflightRejected/PrinterBusy, not a malformed-request 400.
-    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.UserExists, .null, a)).status);
-    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.AgentDuplicate, .null, a)).status);
-    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.AgentMethodDuplicate, .null, a)).status);
-    // Login throttle carries its window as Retry-After; the job-queue 429
-    // has no honest delay and carries none.
+    // Moonraker's plain ServerErrors.
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.UserExists, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.AgentDuplicate, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.AgentMethodDuplicate, .null, a)).status);
+    // The login throttle sends its window as Retry-After. The delay for the
+    // job-queue 429 is not known, so it sends none.
     try std.testing.expectEqual(@as(?u64, 300), (try errorReply(error.TooManyAttempts, .null, a)).retry_after);
     try std.testing.expectEqual(@as(?u64, null), (try errorReply(error.TooManyJobs, .null, a)).retry_after);
     const no_conn = try errorReply(error.NoSubscriptionConnection, .null, a);
@@ -1418,6 +1454,62 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
         try std.testing.expectEqual(@as(i64, @intCast(@backingInt(c.status))), reply.rpc_code);
         try std.testing.expectEqualStrings(c.message, reply.message);
     }
+}
+
+test "a handler's text replaces the general one, for its own error only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Handler = struct {
+        fn run(_: *anyopaque, params: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            const which = params.object.get("which").?.string;
+            if (std.mem.eql(u8, which, "text")) return error_text.fail(error.NotFound, "Webcam {s} not found", .{"front"});
+            if (std.mem.eql(u8, which, "status")) return error_text.failWith(error.NotFound, .bad_request, "No valid device named {s}", .{"psu"});
+            // Handled inside the handler, so its text must not reach the reply.
+            std.debug.assert(error_text.fail(error.InvalidParams, "inner", .{}) == error.InvalidParams);
+            if (std.mem.eql(u8, which, "handled")) return .null;
+            return error.NotFound;
+        }
+    };
+    var d = Dispatcher.init(a);
+    try d.register("fails", @ptrCast(&_dummy_ctx), Handler.run);
+    for ([_]struct { []const u8, i64, []const u8 }{
+        .{ "text", -32601, "Webcam front not found" },
+        .{ "status", 400, "No valid device named psu" },
+        .{ "handled", 0, "" },
+        .{ "other", -32601, "Not Found" },
+    }) |case| {
+        const body = (try d.handle(try a.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fails\",\"params\":{{\"which\":\"{s}\"}}}}", .{case[0]}), a));
+        const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+        const err = (reply.object.get("error") orelse {
+            try std.testing.expectEqual(0, case[1]);
+            continue;
+        }).object;
+        try std.testing.expectEqual(case[1], err.get("code").?.integer);
+        try std.testing.expectEqualStrings(case[2], err.get("message").?.string);
+    }
+    // The text of the handled error does not reach the next request.
+    const bang = try d.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"gone\"}", a);
+    try std.testing.expect(std.mem.find(u8, bang, "inner") == null);
+}
+
+test "fuzz handlerErrorReply: the JSON-RPC code follows the status" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var buf: [64]u8 = undefined;
+            const text = buf[0..smith.slice(&buf)];
+            error_text.clear();
+            const statuses = [_]std.http.Status{ .bad_request, .unauthorized, .forbidden, .not_found, .conflict };
+            const status = statuses[smith.valueRangeAtMost(u8, 0, statuses.len - 1)];
+            const err = error_text.failWith(error.NotFound, status, "{s}", .{text});
+            const reply = try handlerErrorReply(err, .null, arena.allocator());
+            try std.testing.expectEqual(status, reply.status);
+            try std.testing.expectEqual(rpcCode(status), reply.rpc_code);
+            try std.testing.expect(std.mem.startsWith(u8, text, reply.message));
+        }
+    }.run, .{});
 }
 
 test "fuzz requestParams never keeps a client-supplied transport key" {

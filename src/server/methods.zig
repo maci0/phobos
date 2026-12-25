@@ -1,9 +1,9 @@
 //! Core server API method handlers: `server.info` and `server.config`.
 //!
-//! Shapes mirror Moonraker exactly (vendor/moonraker/moonraker/server.py
+//! The response fields are exactly Moonraker's (vendor/moonraker/moonraker/server.py
 //! `_handle_info_request` / `_handle_config_request`). `klippy_connected` /
 //! `klippy_state` are live fields the KlippyCtx updates on connection-state
-//! transitions; they default to the disconnected shape until Klippy connects. The
+//! transitions; until Klippy connects they say "disconnected". The
 //! reported component set is `components` plus the optional ones whose config
 //! section is present (`ServerInfo.loadSections`).
 
@@ -103,7 +103,7 @@ pub const ServerInfo = struct {
     /// Owns `warnings` and `unknown`. Null: `warn` only logs.
     arena: ?std.mem.Allocator = null,
     /// Dynamic Klippy connection state. Updated by the KlippyCtx on state
-    /// transitions. Defaults match the disconnected spine.
+    /// transitions. The defaults mean disconnected.
     klippy_connected: bool = false,
     klippy_state: []const u8 = "disconnected",
     /// Parsed config (set by App after init). Null during tests/dump-api.
@@ -175,6 +175,7 @@ pub const ServerInfo = struct {
 
     /// `warn` that `section` is not loaded, with the option `cfg` refused.
     pub fn skipSection(self: ?*ServerInfo, cfg: *const config_mod.ConfigParser, section: []const u8, err: anyerror) void {
+        error_text.clear();
         if (cfg.takeRejected()) |option|
             warn(self, "[{s}] not loaded: option '{s}': {s}", .{ section, option, @errorName(err) })
         else
@@ -209,9 +210,9 @@ pub const ServerInfo = struct {
 };
 
 /// Build the `server.info` payload as an `std.json.Value`. Allocations are made
-/// in `alloc` (caller owns; in production this is the per-request arena).
-/// `websocket_count` is the live Connections count (0 when no registry is
-/// wired, e.g. tests/dump-api).
+/// in `alloc` (the caller owns them; in production this is the per-request
+/// arena). `websocket_count` is the live Connections count (0 without a
+/// registry, e.g. in tests or dump-api).
 pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool, alloc: std.mem.Allocator) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
 
@@ -260,7 +261,7 @@ pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool,
 }
 
 /// Credential-bearing option values are replaced with `********`: unlike
-/// upstream, phobos must not echo plaintext credentials (mqtt bases,
+/// Moonraker, phobos must not echo plaintext credentials (mqtt bases,
 /// tasmota device passwords, custom-section tokens, key files) to any
 /// authenticated user via `server.config`/`orig`. Option-name match is
 /// case-insensitive on the lowercased parsed name.
@@ -273,7 +274,7 @@ fn isCredentialOption(name: []const u8) bool {
     }
     // Names a secret on disk.
     if (unicode_case.eqlFoldToken(name, "secrets_path")) return true;
-    // Any `_`- or `-`-delimited segment matching a needle redacts:
+    // A name is redacted when any segment between `_` or `-` matches a needle:
     // `auth_token_val`, `x_api_key_y`, `signing_key` and `password_file` all
     // carry credentials, while `job_transition_delay` has no such segment.
     var segments = std.mem.tokenizeAny(u8, name, "_-");
@@ -332,30 +333,40 @@ fn redactedValue(alloc: std.mem.Allocator, option: []const u8, val: []const u8) 
 
 /// Build the `server.config` payload. Returns the full set of Moonraker
 /// component config sections (with defaults matching stock Moonraker),
-/// overlayed with the parsed `ConfigParser` data when available.
-/// `orig` reflects the raw config-file values (strings, pre-coercion).
+/// overlaid with the parsed `ConfigParser` data when available.
+/// `orig` holds the raw config-file values (strings, before coercion).
 /// `files` lists config files and their sections when known. The result
 /// borrows names from `cfg`; `alloc` is the request arena.
 /// When `cfg` is null (tests/dump-api), returns defaults only.
 ///
-/// Mirror of Moonraker's `_handle_config_request` which returns every
+/// Mirrors Moonraker's `_handle_config_request`, which returns every
 /// component's config section with per-component defaults.
 pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.ConfigParser, config_file_path: ?[]const u8) !std.json.Value {
     var config_obj = (try std.json.parseFromSliceLeaky(std.json.Value, alloc, config_defaults, .{})).object;
 
-    // `orig`: raw config-file values as strings (pre-coercion).
+    // `orig`: raw config-file values as strings (before coercion).
     var orig_obj: std.json.ObjectMap = .empty;
     try orig_obj.put(alloc, "DEFAULT", .{ .object = .empty });
     var file_sections: std.json.Array = .init(alloc);
+    const section_defaults = (try std.json.parseFromSliceLeaky(std.json.Value, alloc, optional_section_defaults, .{})).object;
     if (cfg) |c| for (try c.sectionNames(alloc)) |name| {
         try file_sections.append(.{ .string = name });
         var raw: std.json.ObjectMap = .empty;
         // Moonraker coerces a configured value to the type its component reads.
-        var section: std.json.ObjectMap = if (config_obj.get(name)) |defaults| try defaults.object.clone(alloc) else .empty;
+        var section: std.json.ObjectMap = if (config_obj.get(name) orelse section_defaults.get(if (std.mem.startsWith(u8, name, "webcam ")) "webcam " else name)) |defaults| try defaults.object.clone(alloc) else .empty;
+        // Loopback is trusted only without the section (`App.setConfig`).
+        if (std.mem.eql(u8, name, "authorization")) try section.put(alloc, "trusted_clients", .{ .array = .init(alloc) });
         for (try c.optionNames(name, alloc)) |option| {
             const value = try redactedValue(alloc, option, c.get(name, option) orelse continue);
             try raw.put(alloc, option, .{ .string = value });
-            try section.put(alloc, option, if (section.get(option)) |default| try coerceStringToValue(alloc, value, default) else .{ .string = value });
+            // Null without a value, else a number.
+            if (std.mem.eql(u8, option, "max_login_attempts") and std.mem.eql(u8, name, "authorization")) {
+                try section.put(alloc, option, try coerceStringToValue(alloc, value, .{ .integer = 0 }));
+                continue;
+            }
+            // Written "0-5", unlike other lists.
+            const text = if (std.mem.eql(u8, option, "refresh_window")) try std.mem.replaceOwned(u8, alloc, value, "-", ",") else value;
+            try section.put(alloc, option, if (section.get(option)) |default| try coerceStringToValue(alloc, text, default) else .{ .string = value });
         }
         try orig_obj.put(alloc, name, .{ .object = raw });
         try config_obj.put(alloc, name, .{ .object = section });
@@ -363,11 +374,16 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
 
     // Build `files` array (matches Moonraker's `get_file_sections`).
     var files_arr: std.json.Array = .init(alloc);
-    if (config_file_path) |path| {
-        var fobj: std.json.ObjectMap = .empty;
-        try fobj.put(alloc, "filename", .{ .string = std.Io.Dir.path.basename(path) });
-        try fobj.put(alloc, "sections", .{ .array = file_sections });
-        try files_arr.append(.{ .object = fobj });
+    const parsed_files: []const config_mod.File = if (cfg) |c| c.files.items else &.{};
+    if (parsed_files.len == 0) {
+        if (config_file_path) |path| try appendConfigFile(alloc, &files_arr, std.Io.Dir.path.basename(path), file_sections);
+    } else {
+        const main_dir = std.Io.Dir.path.dirname(parsed_files[0].path) orelse "";
+        for (parsed_files) |file| {
+            var sections: std.json.Array = .init(alloc);
+            for (file.sections.items) |name| try sections.append(.{ .string = name });
+            try appendConfigFile(alloc, &files_arr, relativeTo(main_dir, file.path), sections);
+        }
     }
 
     var obj: std.json.ObjectMap = .empty;
@@ -376,6 +392,33 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
     try obj.put(alloc, "files", .{ .array = files_arr });
     return .{ .object = obj };
 }
+
+fn appendConfigFile(alloc: std.mem.Allocator, files: *std.json.Array, name: []const u8, sections: std.json.Array) !void {
+    var file: std.json.ObjectMap = .empty;
+    try file.put(alloc, "filename", .{ .string = name });
+    try file.put(alloc, "sections", .{ .array = sections });
+    try files.append(.{ .object = file });
+}
+
+/// `path` without the leading `dir`, or unchanged outside it.
+fn relativeTo(dir: []const u8, path: []const u8) []const u8 {
+    if (dir.len == 0) return path;
+    const root = std.mem.trimEnd(u8, dir, "/");
+    if (!std.mem.startsWith(u8, path, root) or path.len < root.len + 2 or path[root.len] != '/') return path;
+    return path[root.len + 1 ..];
+}
+
+/// Defaults of sections missing from `config_defaults`: Moonraker reports them
+/// only when the section is in the file. "webcam " is for `[webcam <name>]`.
+const optional_section_defaults =
+    \\{"octoprint_compat":{"enable_ufp":true,"flip_h":false,"flip_v":false,"rotate_90":false,
+    \\  "stream_url":"/webcam/?action=stream","webcam_enabled":true},
+    \\"update_manager":{"channel":null,"client_path":null,"client_repo":null,"enable_auto_refresh":false,
+    \\  "enable_packagekit":true,"enable_repo_debug":false,"enable_system_updates":true,"refresh_interval":168,
+    \\  "refresh_window":[0,5]},
+    \\"webcam ":{"aspect_ratio":"4:3","enabled":true,"flip_horizontal":false,"flip_vertical":false,"icon":"mdiWebcam",
+    \\  "location":"printer","rotation":0,"service":"mjpegstreamer","snapshot_url":"","target_fps":15,"target_fps_idle":5}}
+;
 
 /// Component config defaults from the golden capture of a stock Moonraker (commit
 /// 73e8d79) started without Klippy, sorted as it serializes them.
@@ -416,7 +459,7 @@ const config_defaults =
 fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std.json.Value) !std.json.Value {
     return switch (default_val) {
         .bool => .{ .bool = config_backend.parseBool(s) orelse {
-            std.log.warn("cannot coerce '{s}' to boolean; keeping string", .{s});
+            std.log.warn("cannot read '{s}' as a boolean; server.config keeps it as text", .{s});
             return .{ .string = try alloc.dupe(u8, s) };
         } },
         .integer => blk: {
@@ -424,7 +467,7 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
             var buf: [256]u8 = undefined;
             const ascii = if (s.len <= buf.len) (unicode_case.asciiDigits(s, &buf) orelse s) else s;
             break :blk .{ .integer = std.fmt.parseInt(i64, ascii, 10) catch |e| {
-                std.log.warn("cannot coerce '{s}' to integer: {}; keeping string", .{ s, e });
+                std.log.warn("cannot read '{s}' as an integer: {}; server.config keeps it as text", .{ s, e });
                 return .{ .string = try alloc.dupe(u8, s) };
             } };
         },
@@ -433,7 +476,7 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
             var buf: [512]u8 = undefined;
             const ascii = if (s.len <= buf.len) (unicode_case.asciiDigits(s, &buf) orelse s) else s;
             break :blk .{ .float = std.fmt.parseFloat(f64, ascii) catch |e| {
-                std.log.warn("cannot coerce '{s}' to float: {}; keeping string", .{ s, e });
+                std.log.warn("cannot read '{s}' as a number: {}; server.config keeps it as text", .{ s, e });
                 return .{ .string = try alloc.dupe(u8, s) };
             } };
         },
@@ -454,9 +497,9 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
             if (s.len > 0) {
                 var lines = std.mem.tokenizeAny(u8, s, " \t\r\n,");
                 while (lines.next()) |line| {
-                    // Unicode trim, matching confighelper.dupeLines (the
-                    // sibling Moonraker `getlist` newline split): a NBSP-
-                    // padded element must not keep its padding here.
+                    // Unicode trim, matching confighelper.dupeLines (which splits
+                    // lines for Moonraker's `getlist`): a NBSP-padded element must
+                    // not keep its padding here.
                     const trimmed = unicode_case.trim(line);
                     if (trimmed.len == 0) continue;
                     // Coerce each element using the first default element as type hint.
@@ -519,6 +562,7 @@ pub fn registerCore(reg: *registry.Registry, info: *ServerInfo) !void {
 
 // --- tests ---------------------------------------------------------------
 
+const error_text = @import("../util/error_text.zig");
 const jsonrpc = @import("../jsonrpc.zig");
 
 test "buildServerInfo: disconnected shape and keys" {
@@ -697,9 +741,9 @@ test "server info raw parameter accepts booleans and strings" {
 }
 
 test "buildServerConfig: Python-invalid numeric forms stay strings" {
-    // configparser/Moonraker go through int()/float(): "1__0" and hex
-    // floats are not numbers there, so the parsed-config coercion must
-    // keep the raw string (its parse-failure fallback), not a number.
+    // configparser/Moonraker go through int()/float(), where "1__0" and hex
+    // floats are not numbers. So the parsed-config coercion must keep the raw
+    // string (its parse-failure fallback), not a number.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -744,9 +788,13 @@ test "buildServerConfig reports Moonraker 0.11 enable_moonlight and use_xheaders
     try std.testing.expectEqual(true, defaults.get("server").?.object.get("use_xheaders").?.bool);
     var cfg = config_mod.ConfigParser.init(a);
     defer cfg.deinit();
-    try cfg.parseString("[server]\nuse_xheaders: False\n");
+    try cfg.parseString("[server]\nuse_xheaders: False\n[authorization]\nmax_login_attempts: 6\n");
     const configured = (try buildServerConfig(a, &cfg, null)).object.get("config").?.object;
     try std.testing.expectEqual(false, configured.get("server").?.object.get("use_xheaders").?.bool);
+    try std.testing.expectEqual(6, configured.get("authorization").?.object.get("max_login_attempts").?.integer);
+    // Loopback is trusted only without the section.
+    try std.testing.expectEqual(1, defaults.get("authorization").?.object.get("trusted_clients").?.array.items.len);
+    try std.testing.expectEqual(0, configured.get("authorization").?.object.get("trusted_clients").?.array.items.len);
 }
 
 test "buildServerConfig defaults match enforced defaults (provider, transition delay)" {
@@ -759,6 +807,82 @@ test "buildServerConfig defaults match enforced defaults (provider, transition d
     try std.testing.expectEqualStrings("systemd_dbus", defaults.get("machine").?.object.get("provider").?.string);
     // JobQueueCtx.transition_delay default.
     try std.testing.expectEqual(@as(f64, 0.01), defaults.get("job_queue").?.object.get("job_transition_delay").?.float);
+}
+
+test "buildServerConfig: options of optional sections have their type and default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = config_mod.ConfigParser.init(a);
+    defer cfg.deinit();
+    try cfg.parseString(
+        \\[update_manager]
+        \\refresh_window: 2-7
+        \\[update_manager x]
+        \\type: web
+        \\[webcam  a]
+        \\rotation: 180
+        \\stream_url: /s
+        \\[octoprint_compat]
+        \\flip_h: yes
+    );
+    const config_obj = (try buildServerConfig(a, &cfg, null)).object.get("config").?.object;
+    const update = config_obj.get("update_manager").?.object;
+    try std.testing.expectEqual(2, update.get("refresh_window").?.array.items[0].integer);
+    try std.testing.expectEqual(7, update.get("refresh_window").?.array.items[1].integer);
+    try std.testing.expectEqual(168, update.get("refresh_interval").?.integer);
+    try std.testing.expectEqual(1, config_obj.get("update_manager x").?.object.count());
+    const cam = config_obj.get("webcam  a").?.object;
+    try std.testing.expectEqual(180, cam.get("rotation").?.integer);
+    try std.testing.expectEqual(15, cam.get("target_fps").?.integer);
+    try std.testing.expectEqualStrings("/s", cam.get("stream_url").?.string);
+    try std.testing.expect(config_obj.get("octoprint_compat").?.object.get("flip_h").?.bool);
+    // Without their section they are not reported.
+    const stock = (try buildServerConfig(a, null, null)).object.get("config").?.object;
+    for ([_][]const u8{ "update_manager", "octoprint_compat", "webcam " }) |name| try std.testing.expect(!stock.contains(name));
+}
+
+test "buildServerConfig: files names every file relative to the main one" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "extra");
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.conf", .data = "[include extra/*.conf]\n[b]\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra/a.conf", .data = "[a]\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "main.conf", a);
+    var cfg = config_mod.ConfigParser.init(a);
+    defer cfg.deinit();
+    try cfg.parseFile(io, path);
+    const files = (try buildServerConfig(a, &cfg, path)).object.get("files").?;
+    try std.testing.expectEqualStrings(
+        \\[{"filename":"main.conf","sections":["b"]},{"filename":"extra/a.conf","sections":["a"]}]
+    , try std.json.Stringify.valueAlloc(a, files, .{}));
+}
+
+test "relativeTo cuts only the directory itself" {
+    for ([_][3][]const u8{
+        .{ "/c", "/c/a.conf", "a.conf" },
+        .{ "/c", "/c/x/a.conf", "x/a.conf" },
+        .{ "/", "/a.conf", "a.conf" },
+        .{ "/c", "/cd/a.conf", "/cd/a.conf" },
+        .{ "/c", "/c/", "/c/" },
+        .{ "", "a.conf", "a.conf" },
+        .{ "", "/a.conf", "/a.conf" },
+    }) |case| try std.testing.expectEqualStrings(case[2], relativeTo(case[0], case[1]));
+}
+
+test "fuzz relativeTo: the result is the end of the path" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [2][16]u8 = undefined;
+            const dir = buf[0][0..smith.slice(&buf[0])];
+            const path = buf[1][0..smith.slice(&buf[1])];
+            try std.testing.expect(std.mem.endsWith(u8, path, relativeTo(dir, path)));
+        }
+    }.run, .{});
 }
 
 test "buildServerConfig: credential options are redacted, others pass" {
@@ -849,8 +973,8 @@ test "fuzz scrubUrlCredential: a password with unescaped delimiters is redacted 
 
 test "isCredentialOption: long and non-ASCII spellings still redact" {
     // A >256-byte name ending in `_password` and Kelvin-sign spellings of
-    // `api_key`/`token` must redact. The old fixed 256-byte ASCII-lower
-    // buffer returned false for both, echoing plaintext credentials.
+    // `api_key`/`token` must redact. Lowercasing ASCII in a fixed 256-byte
+    // buffer would miss both and show plaintext credentials.
     var long_name: [259]u8 = @splat('x');
     @memcpy(long_name[250..], "_password");
     try std.testing.expect(isCredentialOption(&long_name));
@@ -859,7 +983,7 @@ test "isCredentialOption: long and non-ASCII spellings still redact" {
     try std.testing.expect(!isCredentialOption("username"));
     try std.testing.expect(!isCredentialOption("plain"));
     try std.testing.expect(!isCredentialOption("caf\u{e9}_setting"));
-    // Long non-credential names still pass through (no buffer cap false hit).
+    // Long names that are no credentials still pass through.
     var long_plain: [300]u8 = @splat('y');
     try std.testing.expect(!isCredentialOption(&long_plain));
 }
@@ -946,10 +1070,10 @@ test "fuzz_methods: buildServerInfo never crashes for arbitrary warnings/raw" {
             const v = try buildServerInfo(&info, raw_bytes[1], raw_flag, a);
 
             // Must serialize without error, and carry the exact inputs:
-            // websocket_count, klippy spine, api version, components, and
-            // the warning verbatim (raw) or newline-substituted (cooked).
-            // `s.len > 0` alone let a dropped/renamed key or a swallowed
-            // warning pass, since any non-empty object serializes.
+            // websocket_count, the Klippy state, api version, components, and
+            // the warning verbatim (raw) or with newlines replaced (cooked).
+            // `s.len > 0` alone would accept a dropped/renamed key or a
+            // lost warning, since any non-empty object serializes.
             const s = try std.json.Stringify.valueAlloc(a, v, .{});
             try std.testing.expect(s.len > 0);
             const o = v.object;
@@ -984,10 +1108,10 @@ test "fuzz_methods: buildServerConfig always serializes" {
             const v = try buildServerConfig(a, null, null);
             const s = try std.json.Stringify.valueAlloc(a, v, .{});
             try std.testing.expect(s.len > 0);
-            // Exact shape, not just non-empty: defaults carry the known
-            // sections, an empty files array, and the Moonraker 0.11
-            // defaults. A dropped/renamed section serializes fine and
-            // would pass `s.len > 0` while breaking server.config clients.
+            // Check the content too: defaults carry the known sections, an
+            // empty files array, and the Moonraker 0.11 defaults. With a
+            // dropped/renamed section the result serializes and passes
+            // `s.len > 0`, but breaks server.config clients.
             const o = v.object;
             try std.testing.expect(o.get("config").? == .object);
             try std.testing.expect(o.get("orig").? == .object);

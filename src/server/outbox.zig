@@ -30,12 +30,27 @@ pub const Shared = struct {
     queued: std.atomic.Value(usize) = .init(0),
 };
 
+pub const Framing = enum {
+    websocket,
+    /// Moonraker's local socket: the text, ended by `terminator`. JSON escapes
+    /// that byte. There are no control frames.
+    terminated,
+};
+
+pub const terminator = 0x03;
+
 /// A frame a server sends, without a mask.
 const Frame = struct {
     head: [10]u8 = undefined,
     head_len: u8,
     payload: []const u8,
+    /// Follows `payload` in place of a header.
+    tail: []const u8 = "",
     sent: usize = 0,
+
+    fn terminated(payload: []const u8) Frame {
+        return .{ .head_len = 0, .payload = payload, .tail = &.{terminator} };
+    }
 
     fn init(opcode: Opcode, payload: []const u8) Frame {
         var frame: Frame = .{ .head_len = 2, .payload = payload };
@@ -55,11 +70,12 @@ const Frame = struct {
     }
 
     fn rest(self: *const Frame) [2][]const u8 {
+        if (self.tail.len != 0) return .{ self.payload[@min(self.sent, self.payload.len)..], self.tail[self.sent -| self.payload.len..] };
         return .{ self.head[@min(self.sent, self.head_len)..self.head_len], self.payload[self.sent -| self.head_len..] };
     }
 
     fn done(self: *const Frame) bool {
-        return self.sent == self.head_len + self.payload.len;
+        return self.sent == self.head_len + self.payload.len + self.tail.len;
     }
 };
 
@@ -83,6 +99,8 @@ pub const Outbox = struct {
     shared: *Shared,
     /// Connection id, for the log.
     id: u64,
+    /// Set before `attach`.
+    framing: Framing = .websocket,
     /// Guards the fields below. Held only for bookkeeping and sends that do not wait.
     mutex: Io.Mutex = .init,
     /// Null before the session starts. Frames are dropped then.
@@ -120,7 +138,13 @@ pub const Outbox = struct {
     /// the session has started, it is dropped.
     pub fn send(self: *Outbox, io: Io, opcode: Opcode, payload: []const u8, delivery: Delivery) error{ConnectionDead}!void {
         var ended: Io.Event = .unset;
-        var own: Pending = .{ .frame = .init(opcode, payload), .ended = &ended };
+        var own: Pending = .{
+            .frame = switch (self.framing) {
+                .websocket => .init(opcode, payload),
+                .terminated => .terminated(payload),
+            },
+            .ended = &ended,
+        };
         const flush_own = blk: {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
@@ -618,14 +642,15 @@ test "fuzz Outbox: a client gets every frame whole and in order" {
     }.run, .{});
 }
 
-test "fuzz Frame: the header and the payload decode to what was sent" {
+test "fuzz Frame: what is sent decodes to the payload in both framings" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
             const len = smith.valueRangeAtMostWithHash(u32, 0, 70_000, 0);
             const payload = try std.testing.allocator.alloc(u8, len);
             defer std.testing.allocator.free(payload);
             @memset(payload, 'p');
-            var frame: Frame = .init(.binary, payload);
+            const terminated = smith.valueWithHash(bool, 2);
+            var frame: Frame = if (terminated) .terminated(payload) else .init(.binary, payload);
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(std.testing.allocator);
             while (!frame.done()) {
@@ -636,6 +661,10 @@ test "fuzz Frame: the header and the payload decode to what was sent" {
                 try out.appendSlice(std.testing.allocator, head);
                 try out.appendSlice(std.testing.allocator, body);
                 frame.sent += head.len + body.len;
+            }
+            if (terminated) {
+                try std.testing.expectEqualStrings(payload, out.items[0..len]);
+                return std.testing.expectEqualStrings("\x03", out.items[len..]);
             }
             var in: Io.Reader = .fixed(out.items);
             const got = try TestClient.takeFrame(&in);

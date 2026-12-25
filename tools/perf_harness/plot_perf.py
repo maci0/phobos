@@ -174,7 +174,7 @@ def load_fonts() -> None:
 def write(
     ax: Axes, x: float, y: float, words: str, size: int = 20, weight: int = REGULAR
 ) -> Text:
-    """Write one line whose capitals are centred on y."""
+    """Write one line whose capitals are centered on y."""
     return ax.text(
         x,
         y + CAPITAL / 2 * size,

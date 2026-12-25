@@ -1,4 +1,4 @@
-"""Tests for the coverage subcommand and compute_coverage logic."""
+"""Tests of the coverage subcommand and of compute_coverage."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ BASELINE_FIXTURE = {
     ],
 }
 
-# Phobos dump with partial coverage: only server.info and server.config.
+# A phobos dump with only a part: server.info and server.config.
 PHOBOS_PARTIAL_FIXTURE = {
     "endpoints": [
         {"path": "/server/info", "methods": ["GET"], "jsonrpc_method": "server.info"},
@@ -52,7 +52,7 @@ PHOBOS_PARTIAL_FIXTURE = {
     "router_routes": ["/server/jsonrpc", "/websocket"],
 }
 
-# Phobos dump with full coverage of the baseline fixture.
+# A phobos dump with everything that the baseline above has.
 PHOBOS_FULL_FIXTURE = {
     "endpoints": [
         {"path": "/server/info", "methods": ["GET"], "jsonrpc_method": "server.info"},
@@ -183,8 +183,8 @@ def test_empty_phobos_gives_zero_coverage():
 
 
 def test_empty_baseline_is_rejected_not_vacuous_pass():
-    # 0/0 must not pass the CLI gate (covered==total): a corrupt/truncated
-    # baseline would otherwise report success with zero API surface.
+    # "0 of 0 covered" must not pass. Otherwise a damaged baseline without any
+    # calls would count as success.
     empty: dict = {"endpoints": [], "jsonrpc_methods": [], "notifications": [], "router_routes": []}
     with pytest.raises(ValueError, match="empty baseline"):
         compute_coverage(empty, empty)

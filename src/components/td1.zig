@@ -3,8 +3,8 @@
 //! Mirrors the endpoints registered in
 //! `vendor/moonraker/moonraker/components/td1.py`:
 //!
-//!   GET  /machine/td1/data   → machine.td1.data
-//!   POST /machine/td1/reboot → machine.td1.reboot
+//!   GET  /machine/td1/data   (machine.td1.data)
+//!   POST /machine/td1/reboot (machine.td1.reboot)
 //!
 //! The TD-1 is a USB serial device (VID=0xE4B2, PID=0x0045) that reports
 //! filament TD (transmission distance) and color data. A background thread
@@ -28,7 +28,7 @@ const sleep = @import("../util/sleep.zig");
 const scan_interval: std.Io.Duration = .fromSeconds(5);
 
 /// Parsed TD-1 serial line. Mirrors td1.py `_parse_line`: the device emits
-/// comma-separated lines; when there are ≥6 fields, field[4] is the TD value
+/// comma-separated lines. With 6 or more fields, field[4] is the TD value
 /// (transmission distance) and field[5] is the color (trimmed).
 pub const ParsedTd1Line = struct {
     td: f64,
@@ -103,9 +103,8 @@ const UsbIds = struct { vid: u16, pid: u16, serial: []const u8 };
 
 /// Walk up from `<tty_root>/<name>/device` looking for a level that has both
 /// idVendor and idProduct (the USB device dir sits a few levels above the tty's
-/// interface). Returns the ids + serial (serial duped into `alloc`). Paths are
-/// built into stack buffers so no per-iteration allocations are made (only the
-/// returned serial is allocated).
+/// interface). Returns the ids and the serial, which is copied into `alloc`.
+/// Paths are built in stack buffers, so nothing else is allocated.
 fn readTd1Ids(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8, name: []const u8) !?UsbIds {
     var base_buf: [512]u8 = undefined;
     var path_buf: [560]u8 = undefined;
@@ -116,7 +115,7 @@ fn readTd1Ids(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8, name: 
         var pbuf: [16]u8 = undefined;
         const vpath = std.mem.print(&path_buf, "{s}/idVendor", .{base}) catch return null;
         if (try readSysfsLine(io, vpath, &vbuf)) |vs| {
-            // vs is copied into vbuf, so path_buf is free to reuse for ppath.
+            // vs is copied into vbuf, so path_buf is free for ppath.
             const ppath = std.mem.print(&path_buf, "{s}/idProduct", .{base}) catch return null;
             if (try readSysfsLine(io, ppath, &pbuf)) |ps| {
                 const vid = parseUsbHex(vs) orelse return null;
@@ -375,7 +374,7 @@ const DeviceReader = struct {
             };
             const reading = parseTd1Line(raw) orelse continue;
             self.core.run(self.io, Td1Ctx.recordReading, .{ self.ctx, self.serial, reading }) catch |err| {
-                std.log.warn("TD1 reading record failed for {s}: {s}", .{ self.path, @errorName(err) });
+                std.log.warn("TD1 reading not stored for {s}: {s}", .{ self.path, @errorName(err) });
                 continue;
             };
         }
@@ -391,7 +390,7 @@ pub const Td1Ctx = struct {
     conns: std.StringHashMap(Td1Connection),
     /// Core protects the map; its owner stops and joins readers outside Core.
     readers: std.StringHashMap(*DeviceReader),
-    /// Background discovery/poll plumbing (set via setIo/setCore + startPolling).
+    /// For background discovery and polling, set by setIo, setCore and startPolling.
     io: ?std.Io = null,
     core: ?*Core = null,
     poll_thread: ?std.Thread = null,
@@ -413,8 +412,8 @@ pub const Td1Ctx = struct {
         self.core = core;
     }
 
-    /// Start the background discovery/poll loop (no-op without io/core or if
-    /// already running). On a host without a TD-1, scanOnce simply finds nothing.
+    /// Start background discovery and polling. Does nothing without io or core,
+    /// or when already running. Without a TD-1, scanOnce finds nothing.
     pub fn startPolling(self: *Td1Ctx) !void {
         if (self.poll_thread != null) return;
         if (self.io == null or self.core == null) return;
@@ -512,7 +511,7 @@ pub const Td1Ctx = struct {
         if (!self.conns.contains(conn.serial_number) and self.conns.count() >= max_devices) return error.ServiceUnavailable;
         const k = try self.gpa.dupe(u8, conn.serial_number);
         errdefer self.gpa.free(k);
-        // serial_number must be a SEPARATE allocation from the map key: deinit
+        // serial_number must be a separate allocation from the map key: deinit
         // frees both, so aliasing them would double-free.
         const sn = try self.gpa.dupe(u8, conn.serial_number);
         errdefer self.gpa.free(sn);
@@ -613,7 +612,7 @@ pub const Td1Ctx = struct {
     }
 };
 
-// --- GET /machine/td1/data → machine.td1.data ---
+// --- GET /machine/td1/data (machine.td1.data) ---
 
 /// Returns the TD-1 device data map by iterating all tracked connections and
 /// calling getData() on each. Devices that haven't finished initializing
@@ -636,7 +635,7 @@ pub fn handleGetData(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     return .{ .object = out };
 }
 
-// --- POST /machine/td1/reboot → machine.td1.reboot ---
+// --- POST /machine/td1/reboot (machine.td1.reboot) ---
 
 /// Ask the device's owned reader to complete its settings reboot handshake.
 /// Core is released while waiting. No board or host command is executed.
@@ -1412,7 +1411,7 @@ test "handleReboot: multiple devices only removes the targeted one" {
     try testing.expect(ctx.conns.get("B") != null);
 }
 
-// ---- fuzz: new features ----
+// ---- fuzz: connection fields ----
 
 test "fuzz_addConnection_getData: never crashes on arbitrary connection fields" {
     try std.testing.fuzz({}, struct {
@@ -1450,9 +1449,9 @@ test "parseTd1Line: extracts td and color from CSV (>=6 fields)" {
     // Trailing whitespace on color is trimmed.
     const p2 = parseTd1Line("0,0,0,0,2.0, Blue \r").?;
     try std.testing.expectEqualStrings("Blue", p2.color);
-    // Too few fields → null.
+    // Too few fields give null.
     try std.testing.expect(parseTd1Line("a,b,c") == null);
-    // Non-numeric td → null.
+    // A td that is not a number gives null.
     try std.testing.expect(parseTd1Line("a,b,c,d,notnum,RED") == null);
     try std.testing.expect(parseTd1Line("a,b,c,d,2.0,\xff") == null);
 }

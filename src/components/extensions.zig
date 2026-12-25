@@ -51,9 +51,9 @@ pub const ExtensionsCtx = struct {
         if (!std.mem.eql(u8, conn.client.type, "agent")) return error.AgentMethodsOnly;
         if (conn.client.name.len == 0 or conn.client.name.len > max_agent_name_len) return error.InvalidParams;
         if (self.agents.contains(conn.client.name)) return error.AgentDuplicate;
-        // One connection, one agent name: a re-identify that overwrote
-        // client.name must not register a second entry for this connection
-        // (removeAgent frees only the current name, leaking the first).
+        // A connection has one agent name. A re-identify that overwrote
+        // client.name must not register a second entry for this connection:
+        // removeAgent frees only the current name and would leak the first.
         for (self.agents.values()) |owner| if (owner == conn.id) return error.AgentDuplicate;
         if (self.agents.count() >= max_agents) return error.AgentCapacity;
         const key = try self.alloc.dupe(u8, conn.client.name);
@@ -162,9 +162,9 @@ pub fn handleList(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) 
     var agents: std.json.Array = .init(alloc);
     if (self.io) |io| {
         const conns = self.bus.?.conns;
-        // agents is an ArrayHashMap (insertion order, not hash order);
-        // sort ids so the reply list is identical for any connect order
-        // that reaches the same set: a seeded replay must not diverge.
+        // agents is an ArrayHashMap, in insertion order. Sort the ids so that
+        // the reply list does not depend on the order of connecting, because
+        // a seeded replay must give the same list.
         const ids = try alloc.dupe(u64, self.agents.values());
         defer alloc.free(ids);
         std.mem.sort(u64, ids, {}, std.sort.asc(u64));

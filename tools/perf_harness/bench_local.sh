@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Compare local servers with the same Klippy stub and fresh independent databases.
+# Compare phobos and Moonraker on this machine. Both use the same Klippy stub,
+# and each starts with a new database of its own.
 set -euo pipefail
 # shellcheck source=tools/perf_harness/common.sh
 source "$(dirname -- "$0")/common.sh"
@@ -19,8 +20,8 @@ fi
 
 log() { printf '%s\n' "$*" | tee -a "$REPORT"; }
 
-# RSS/threads for a child PID. /proc is Linux-only; on a macOS/BSD dev host
-# fall back to ps(1) (rss is KiB there too) so idle/loaded lines survive.
+# Print the RSS and the number of threads of a process. Only Linux has /proc.
+# macOS and BSD use ps, which also gives the RSS in KiB.
 proc_status() {
     local pid=$1
     if [[ -r "/proc/$pid/status" ]]; then
@@ -75,8 +76,8 @@ SERVER_PID=$PERF_CHILD_PID
 run_server 'phobos (ReleaseFast)'
 stop_child "$SERVER_PID"
 
-# Run Moonraker with its own interpreter, not `uv run`, which would resolve
-# this project's environment instead. conformance/capture.py does the same.
+# Run Moonraker with its own interpreter. `uv run` would use the environment
+# of this project instead. conformance/capture.py does the same.
 start_child env PYTHONPATH=vendor/moonraker "$MOONRAKER_PYTHON" -m moonraker -d "$PERF_ROOT/$PERF_RUN/moonraker" -u "$PERF_RUN/m.sock" > "$PERF_RUN/moonraker.log" 2>&1
 SERVER_PID=$PERF_CHILD_PID
 run_server 'Moonraker'

@@ -1,7 +1,6 @@
-"""Fuzz-style robustness tests.
+"""Tests of the extractor with unusual and broken Python.
 
-Feed the extractor syntactically valid but weird / malformed Python and assert
-it never crashes and degrades gracefully to ``<dynamic>`` or to skipping.
+It must never crash, and must record ``<dynamic>`` or skip what it cannot read.
 """
 
 import random
@@ -12,7 +11,7 @@ import pytest
 from api_scanner.extractor import DYNAMIC, extract_from_source
 
 WEIRD_SOURCES = [
-    # syntax error -> skipped, empty result
+    # a syntax error: skipped, the result is empty
     "def (:::\n    register_endpoint(",
     # endpoint path is a call result
     "self.server.register_endpoint(make_path(), RequestType.GET, cb)\n",
@@ -42,7 +41,7 @@ WEIRD_SOURCES = [
 @pytest.mark.parametrize("src", WEIRD_SOURCES)
 def test_weird_sources_do_not_crash(src):
     v = extract_from_source(src, "components/weird.py", source_root=".")
-    # whatever it extracted, the structures must be well-formed
+    # Whatever was found must have the right types.
     for e in v.endpoints:
         assert isinstance(e.path, str)
         assert isinstance(e.request_types, list)
@@ -69,11 +68,10 @@ def test_random_garbage_never_raises():
     for _ in range(200):
         n = rng.randint(0, 80)
         blob = "".join(rng.choice(alphabet) for _ in range(n))
-        # must not raise regardless of content
+        # This must not raise an error for any content.
         v = extract_from_source(blob, "components/garbage.py", source_root=".")
-        # ...and whatever it returns must stay well-formed: a crash-free
-        # extractor that emitted non-str paths would poison the coverage
-        # gate downstream, so shape is asserted, not just non-raising.
+        # The result must have the right types too. A path that is not a string
+        # would make the coverage check wrong later.
         for e in v.endpoints:
             assert isinstance(e.path, str)
             assert e.path
@@ -89,7 +87,7 @@ def test_random_garbage_never_raises():
 
 
 def test_register_endpoint_wrapped_in_random_context():
-    # register_endpoint buried in odd-but-valid constructs
+    # register_endpoint in unusual but valid places
     src = (
         "x = [self.server.register_endpoint('/server/a', RequestType.GET, cb)\n"
         "     for _ in range(3)]\n"

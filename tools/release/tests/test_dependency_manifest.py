@@ -1,19 +1,17 @@
-"""Dependency-manifest hygiene gates (supply-chain review).
+"""Checks that every dependency has a fixed version that was verified.
 
-Pins the properties the audit verified by hand so they cannot
-silently regress: every direct Python dependency is an exact pin,
-uv resolves against the single named PyPI index (no fallthrough to
-an ambient or extra index), the committed lockfile carries a hash
-for every registry package, and no executable script invokes uv
-without --locked/--frozen (a bare `uv run` would re-resolve against
-whatever the ambient environment offers, bypassing the lock).
-Also pins the non-PyPI copies of the same pins -- the Zig toolchain
-fetcher against build.zig.zon, the uv fetcher against the CI setup
-action and check.sh, the exact apt pins in ci.yml against the
-local version gates in check.sh/test.sh, and the Python patch
-version -- plus the fetchers' HTTPS-only curl and verify-before-
-extract ordering, so a one-sided bump or a dropped checksum check
-fails here instead of silently changing what CI runs.
+For the Python packages: each direct dependency has an exact version, uv uses only
+the one named PyPI index, the lock file has a hash for every package, and no
+script calls uv without --locked or --frozen. A bare `uv run` could choose other
+versions than the lock file.
+
+Several versions are written in more than one file. These must agree: Zig in its
+fetch script and in build.zig.zon, uv in its fetch script, in the setup action of
+CI and in check.sh, the apt packages in ci.yml and in check.sh and test.sh, and
+the patch version of Python.
+
+The fetch scripts must also download only over HTTPS and check the hash before
+they unpack anything.
 """
 
 from __future__ import annotations
@@ -82,7 +80,7 @@ def test_no_bare_uv_invocation_in_executable_scripts() -> None:
                     continue
                 stripped = line.strip()
                 if stripped.startswith("#") or "bare" in line:
-                    continue  # comments warning about bare uv, not calls
+                    continue  # a comment, not a call
                 offenders.append(f"{path.relative_to(root)}:{lineno}:{stripped}")
     assert offenders == [], "bare uv invocation(s) bypass uv.lock:\n" + "\n".join(
         offenders
@@ -90,10 +88,10 @@ def test_no_bare_uv_invocation_in_executable_scripts() -> None:
 
 
 def test_every_direct_dependency_is_used() -> None:
-    # A declared-but-unused pin is pure supply-chain surface. Imports
-    # may be dynamic (tree_sitter_cpp/typescript load via __import__
-    # in tools/client_api_scanner/scan.py) or a CLI binary invoked by
-    # scripts/check.sh (black/ruff/ty), so check both spellings.
+    # A dependency that nothing uses is only a risk. A package can be used by
+    # an import, by __import__ (tree_sitter_cpp and tree_sitter_typescript in
+    # tools/client_api_scanner/scan.py) or as a command in scripts/check.sh
+    # (black, ruff, ty).
     root = _root()
     manifest = tomllib.loads((root / "pyproject.toml").read_text())
     pins = [pin.split("==", 1)[0] for pin in manifest["dependency-groups"]["dev"]]
@@ -121,9 +119,9 @@ def test_zig_fetcher_matches_zon_pin() -> None:
     assert match is not None, "build.zig.zon must pin minimum_zig_version"
     zigver = match.group(1)
     fetcher = _text("scripts/setup-ci-zig.sh")
-    # Every semver literal in the fetcher is the pinned compiler; a
-    # bump that updates build.zig.zon but not the fetcher (or the
-    # reverse) would fetch a compiler the binary cannot build with.
+    # Every version number in the fetch script must be the one in build.zig.zon.
+    # If only one of the two files is updated, CI would get a compiler that
+    # cannot build phobos.
     assert set(re.findall(r"(?<![0-9a-fA-F])\d+\.\d+\.\d+(?![0-9])", fetcher)) == {
         zigver
     }
@@ -184,8 +182,8 @@ def test_ci_apt_pins_match_local_version_gates() -> None:
         assert re.search(r"\d", pin), pin  # every apt line is an exact version
     check = _text("scripts/check.sh")
     test = _text("scripts/test.sh")
-    # Local gates carry only the upstream part of the apt pin (apt
-    # adds the distro revision; --version omits it).
+    # The scripts check only the version of the program itself. The apt version
+    # also has the revision of the distribution, which --version does not print.
     assert f"ripgrep {apt['ripgrep'].removesuffix('-1')}" in check
     assert re.search(
         r'shellcheck_version" == "'

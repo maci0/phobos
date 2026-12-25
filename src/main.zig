@@ -132,6 +132,8 @@ pub const zip_writer = @import("util/zip_writer.zig");
 pub const sleep = @import("util/sleep.zig");
 pub const replay_ledger = @import("util/replay_ledger.zig");
 pub const python_float = @import("util/python_float.zig");
+pub const python_repr = @import("util/python_repr.zig");
+pub const error_text = @import("util/error_text.zig");
 pub const rounding = @import("util/rounding.zig");
 pub const tls = @import("util/tls.zig");
 pub const process = @import("util/process.zig");
@@ -150,6 +152,7 @@ pub const print_start = @import("components/print_start.zig");
 pub const update_source = @import("components/update_source.zig");
 pub const server_enums = @import("server/enums.zig");
 pub const http_transport = @import("transport/http.zig");
+pub const local_socket = @import("transport/local_socket.zig");
 pub const connections = @import("server/connections.zig");
 pub const notify = @import("server/notify.zig");
 pub const ws_transport = @import("transport/ws.zig");
@@ -272,6 +275,8 @@ const Failure = struct {
     message: []const u8,
     subject: ?[]const u8 = null,
     cause: ?anyerror = null,
+    /// What exactly is wrong with the subject.
+    reason: ?[]const u8 = null,
     /// Nearest known flag or command name, when the subject is a near miss.
     suggestion: ?[]const u8 = null,
     /// The other mode in a conflicting-arguments error. Kept apart from
@@ -614,6 +619,10 @@ fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.E
                 try writeEscaped(w, subject);
                 try w.writeByte('\'');
             }
+            if (f.reason) |reason| {
+                try w.writeAll(": ");
+                try writeEscaped(w, reason);
+            }
             if (f.conflicts_with) |other| {
                 try w.writeAll("; conflicts with '");
                 try writeEscaped(w, other);
@@ -636,6 +645,7 @@ fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.E
             try writeJsonString(w, f.hint);
             const details = [_]struct { []const u8, ?[]const u8 }{
                 .{ "subject", f.subject },
+                .{ "reason", f.reason },
                 .{ "cause", if (f.cause) |cause| @errorName(cause) else null },
                 .{ "suggestion", f.suggestion },
                 .{ "conflicts_with", f.conflicts_with },
@@ -668,16 +678,17 @@ fn fail(mode: OutputMode, f: Failure) noreturn {
 /// not the bare data directory: with only `-d <dir>` the file that could not
 /// be read is `<dir>/config/moonraker.conf`. The process exits next, so the
 /// joined path is deliberately not freed.
-fn configLoadFail(mode: OutputMode, alloc: std.mem.Allocator, config_path: ?[]const u8, data_path: ?[]const u8, err: anyerror) noreturn {
+fn configLoadFail(mode: OutputMode, alloc: std.mem.Allocator, config_path: ?[]const u8, data_path: ?[]const u8, err: anyerror, reason: ?[]const u8) noreturn {
     const subject = config_path orelse if (data_path) |path| std.Io.Dir.path.join(alloc, &.{ path, "config", "moonraker.conf" }) catch path else null;
     // Name the ephemeral-store refusal directly: a parse-generic message
     // would send the operator hunting for a syntax error that is not there.
     const ephemeral = err == error.InvalidDatabasePath;
     fail(mode, .{
         .kind = .failure,
-        .message = if (ephemeral) "[database] path ':memory:' is not durable for the daemon" else "cannot read or parse the config file",
+        .message = if (ephemeral) "[database] path ':memory:' is not durable for the daemon" else if (reason != null and err != error.ParseError) "cannot use an option of the config file" else "cannot read or parse the config file",
         .subject = subject,
         .cause = err,
+        .reason = reason,
         .hint = if (ephemeral) "remove the path or point it at a file under the data path; every restart would lose the datastore" else "check the file, or pass -c/--config or -d/--data-path",
     });
 }
@@ -886,12 +897,18 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     const data_path = cli.data_path;
     if (cli.dump_api) return dumpApi(alloc, aio, data_path, init.environ_map.get("TMPDIR"), cli.compatibility);
 
-    var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| configLoadFail(cli.output, alloc, cli.config_path, data_path, err);
+    var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| {
+        const reason = error_text.take(err);
+        configLoadFail(cli.output, alloc, cli.config_path, data_path, err, if (reason) |r| r.text else null);
+    };
     defer startup.deinit();
     std.log.info("bind host='{s}' port={d} version={s} mode={s}", .{ startup.host, startup.port, build_options.phobos_version, currentOptimizeModeName() });
     std.log.info("datastore backend={s} path={s}", .{ @tagName(startup.backend), startup.db_path orelse "(data path)" });
     if (data_path) |dp| std.log.info("data path={s}", .{dp});
-    var server_app = try startup.createApp(aio, data_path, init.environ_map.get("HOME"), init.environ_map.get("TMPDIR"), cli.compatibility);
+    var server_app = startup.createApp(aio, data_path, init.environ_map.get("HOME"), init.environ_map.get("TMPDIR"), cli.compatibility) catch |err| {
+        const reason = error_text.take(err) orelse return err;
+        configLoadFail(cli.output, alloc, cli.config_path, data_path, err, reason.text);
+    };
     defer server_app.deinit(aio);
     try server_app.update_ctx.setGitEnvironment(init.environ_map);
 
@@ -941,6 +958,10 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     term_app = &server_app;
     server_app.core.run(aio, setRestart, .{&server_app});
     tcp_listener.on_overdue = exitOverdue;
+    // After the TCP port, which a second daemon on this data path cannot bind.
+    var local_listener = if (data_path) |path| openLocalSocket(aio, path) else null;
+    defer if (local_listener) |*local| local.deinit(aio);
+    var local_serving = if (local_listener) |*local| try aio.concurrent(serveLocalSocket, .{ local, aio, &srv }) else null;
     tcp_listener.serveWith(aio, @ptrCast(&srv), http_transport.connHandler) catch |err| {
         std.log.err("http listener on {s}:{d} serving failed: {s}", .{ startup.host, startup.port, @errorName(err) });
         fail(cli.output, .{
@@ -951,7 +972,24 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
             .hint = "check the log above for the accept-loop fault; see journalctl/syslog for the daemon's previous lines",
         });
     };
+    if (local_serving) |*serving| serving.cancel(aio);
     exitAfterStop();
+}
+
+/// Moonraker's local socket under `data_path`. Like Moonraker, phobos serves
+/// without it when it cannot be created.
+fn openLocalSocket(aio: std.Io, data_path: []const u8) ?listener.Listener {
+    var local = local_socket.listen(aio, data_path) catch |err| {
+        std.log.warn("local socket " ++ local_socket.sub_path ++ " under the data path is not available: {s}", .{@errorName(err)});
+        return null;
+    };
+    local.on_overdue = exitOverdue;
+    return local;
+}
+
+fn serveLocalSocket(local: *listener.Listener, aio: std.Io, srv: *http_transport.Server) void {
+    local.serveWith(aio, @ptrCast(srv), local_socket.connHandler) catch |err|
+        std.log.warn("local socket stopped serving: {s}", .{@errorName(err)});
 }
 
 /// The App whose running job `exitAfterStop` records.
@@ -1055,7 +1093,7 @@ const StartupConfig = struct {
         try cfg.parseFile(aio, result.path.?);
         result.host, result.port = try extractBindAddr(cfg, result.host, result.port);
         if (cfg.get("database", "backend")) |backend| {
-            result.backend = app.StoreBackend.parse(backend) orelse return error.InvalidDatabaseBackend;
+            result.backend = app.StoreBackend.parse(backend) orelse return cfg.refuse("database", "backend", error.InvalidDatabaseBackend);
         }
         if (cfg.get("database", "path")) |path| {
             // The daemon must never run on the ephemeral in-memory store:
@@ -1097,13 +1135,13 @@ const StartupConfig = struct {
 /// port is in effect while clients connect (or fail) elsewhere.
 pub fn extractBindAddr(cfg: *const config.ConfigParser, default_host: []const u8, default_port: u16) !struct { []const u8, u16 } {
     const host = cfg.get("server", "host") orelse default_host;
-    if (host.len == 0) return error.InvalidValue;
+    if (host.len == 0) return cfg.refuse("server", "host", error.InvalidValue);
     var port: u16 = default_port;
     if (cfg.hasOption("server", "port")) {
         const raw = try cfg.getInt("server", "port");
         // Range-check before @intCast: getInt returns i64, so an out-of-range
         // value (e.g. 70000 or -1) parses fine and would panic the cast.
-        if (raw < 1 or raw > 65535) return error.InvalidValue;
+        if (raw < 1 or raw > 65535) return cfg.refuse("server", "port", error.InvalidValue);
         port = @intCast(raw);
     }
 
@@ -1208,9 +1246,10 @@ pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]con
     sort_strings.sort(&notifications);
 
     // Transport routes phobos serves (sorted). These are the non-register_endpoint
-    // Tornado routes (api/api_surface.json router_routes): the JSON-RPC bridge,
-    // the client websocket, the Klippy bridge socket, and the CORS redirect.
-    const router_routes = [_][]const u8{ "/klippysocket", "/server/jsonrpc", "/server/redirect", "/websocket" };
+    // Tornado routes (api/api_surface.json router_routes): the welcome page
+    // (`<dynamic>` there), the JSON-RPC bridge, the client websocket, the Klippy
+    // bridge socket, and the CORS redirect.
+    const router_routes = [_][]const u8{ "/", "/klippysocket", "/server/jsonrpc", "/server/redirect", "/websocket" };
 
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();
@@ -1672,7 +1711,7 @@ test "dumpApi: output contains upstream and timelapse notifications" {
     try std.testing.expectEqual(@as(usize, 28), notifs.items.len);
 }
 
-test "dumpApi: output contains all four router routes" {
+test "dumpApi: output contains all five router routes" {
     const alloc = std.testing.allocator;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = listener.Listener.handler_stack_size });
     defer threaded.deinit();
@@ -1693,7 +1732,8 @@ test "dumpApi: output contains all four router routes" {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
     defer parsed.deinit();
     const routes = parsed.value.object.get("router_routes").?.array;
-    try std.testing.expectEqual(@as(usize, 4), routes.items.len);
+    try std.testing.expectEqual(@as(usize, 5), routes.items.len);
+    try std.testing.expectEqualStrings("/", routes.items[0].string);
 }
 
 test "dumpApi: output is valid JSON with all required top-level keys" {
@@ -1902,6 +1942,17 @@ test "startup explicit config wins and absent options keep storage defaults" {
     try std.testing.expectEqual(app.StoreBackend.sqlite, defaults.backend);
     try std.testing.expectEqualStrings("127.0.0.1", defaults.host);
     try std.testing.expectEqual(@as(u16, 7125), defaults.port);
+}
+
+test "a config failure names its reason" {
+    const f: Failure = .{ .kind = .failure, .message = "bad config", .subject = "/c.conf", .reason = "line\n1", .cause = error.ParseError, .hint = "check" };
+    try expectFailureText(.text, f, "phobos: error: bad config: '/c.conf': line\\x0a1 (ParseError)\ncheck\n");
+    try expectFailureText(.json, f, "{\"error\":{\"kind\":\"failure\",\"message\":\"bad config\",\"hint\":\"check\",\"details\":{\"subject\":\"/c.conf\",\"reason\":\"line\\n1\",\"cause\":\"ParseError\"}}}\n");
+    var cfg = config.ConfigParser.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[server]\nport: 70000\n");
+    try std.testing.expectError(error.InvalidValue, extractBindAddr(&cfg, "h", 1));
+    try std.testing.expectEqualStrings("[server] option 'port' has an invalid value", error_text.take(error.InvalidValue).?.text);
 }
 
 test "startup rejects unreadable and invalid config before database creation" {

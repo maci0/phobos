@@ -1,6 +1,6 @@
-# Keep SHA-pinned workflow actions current. Dependabot replaces the
-# commit SHA and preserves the trailing "# vX.Y.Z" version comment.
-# "uv" maintains uv.lock from the exact pins in pyproject.toml
+# Dependabot keeps the workflow actions current. They are pinned by commit SHA;
+# it replaces the SHA and the version in the comment "# vX.Y.Z" after it.
+# "uv" keeps uv.lock current, from the exact versions in pyproject.toml
 # [dependency-groups].
 version: 2
 updates:
@@ -13,8 +13,8 @@ updates:
       actions:
         patterns:
           - "*"
-  # Exact pins in pyproject.toml, hashed lockfile in uv.lock.
-  # Grouped: lockfile updates are tested all-or-nothing by check.sh.
+  # The exact versions are in pyproject.toml, and their hashes in uv.lock. The
+  # updates come as one group, because check.sh tests the lock file as a whole.
   - package-ecosystem: uv
     directory: "/"
     schedule:

@@ -1,10 +1,10 @@
 //! Serialized server core.
 //!
 //! Under the `std.Io.Threaded` thread pool many connection tasks run in
-//! parallel, but Moonraker's observable behaviour is that of a single event
+//! parallel, but Moonraker's observable behavior is that of a single event
 //! loop: notifications and id assignment have one global order. `Core`
-//! restores that by funnelling logical work through a single mutex, and by
-//! handing out monotonic sequence numbers under that same lock.
+//! restores that order: all logical work takes one mutex, and monotonic
+//! sequence numbers are handed out under the same lock.
 
 const std = @import("std");
 const Io = std.Io;
@@ -98,10 +98,10 @@ test "core serializes and seq is monotonic" {
     for (&futs, 0..) |*f, w| f.* = try io.concurrent(seqWorker, .{&ctxs[w]});
     for (&futs) |*f| f.await(io);
 
-    // No lost updates -> mutual exclusion held.
+    // No lost updates means that mutual exclusion held.
     try std.testing.expectEqual(@as(u64, total), counter);
 
-    // Seqs are distinct and cover the contiguous range [1, total].
+    // The sequence numbers are distinct and cover the contiguous range [1, total].
     std.mem.sort(u64, &seqs, {}, comptime std.sort.asc(u64));
     for (seqs, 0..) |s, i| {
         try std.testing.expectEqual(@as(u64, i + 1), s);

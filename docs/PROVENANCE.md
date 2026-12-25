@@ -3650,3 +3650,224 @@ history totals still count the job.
 The owner approved this release. It is a patch version with the five fixes above. The
 [notes](releases/v0.13.2.md) list them. The program differs from the checked build
 `8d82b3a` only in its version.
+
+## 2026-12-25: v0.13.2 installed on the printer, more tests
+
+The owner asked for the installation and for more tests. The printer runs the published
+package. Its checksum and attestation were verified, and the SHA-256 of the installed
+program (`49c312e7…d310`) equals that of the package. Klipper was ready afterwards, no
+component failed, and history, totals, webcams, UI settings and the file list were
+unchanged. The previous program and database are in `/data/phobos/.backup-before-v0.13.2`.
+
+On v0.13.2:
+
+- 888 HTTP requests from three clients and four WebSocket subscriptions in 50 seconds: no
+  error, slowest request 227 ms, longest gap between status updates 1.14 s. Resident
+  memory was 8.9 MB with a peak of 9.5 MB, and the open files went back to 10.
+- `server.restart`: listening again and Klipper ready within the same second in the log.
+- Nine pages of Fluidd and Mainsail loaded. The only failed request was Mainsail's
+  `/img/sidebar-background.svg`, which goes to the web server on port 80, not to phobos.
+
+On the earlier test build `8d82b3a`, which differs only in its version:
+
+- Moonraker from Forge-X ran next to phobos with its own data directory. A WebSocket
+  client of each sent 44 calls and nine G-code commands. Both sent 93 status updates with
+  the same fields and the same console lines, and no value was stale afterwards.
+- Differences: a second `server.connection.identify` is an error in Moonraker and
+  succeeds in phobos, `printer.objects.query` without `objects` likewise, and some error
+  texts are shorter.
+- `kill -9` during writes, three times, about 2,700 writes: every confirmed value was in
+  the database afterwards. phobos was ready again after 0.8 s.
+- Feather's automatic update check ran after a Klipper restart, without an error in its
+  log. Its log also shows an update of Forge-X started from the screen on 2026-12-24,
+  while v0.6.2 was running. An installation from the screen is not tested since.
+- Moonraker's local socket `comms/moonraker.sock` is not implemented. The
+  [API surface](api/API_SURFACE.md) describes it, and nothing said that it is missing.
+
+## 2026-12-25: differences from Moonraker
+
+The owner asked for more tests and for the differences to be fixed. Moonraker `73e8d79` and
+phobos ran next to each other on the same requests, with a simulated Klipper, MQTT broker,
+Spoolman, WLED and power devices. The test programs are not in the repository.
+
+| Comparison | v0.13.2 | Afterwards |
+| --- | --- | --- |
+| 1,014 JSON-RPC requests, lines of differences | 898 | 283 |
+| 245 HTTP requests, differences | 141 | 61 |
+| Printing, files and state changes: answers and events only in Moonraker, of about 380 | 86 | 35 to 45 |
+| Logins, power devices and MQTT: steps with a difference, of 190 | 126 | 56 |
+| 203 template expressions, mismatches | 93 | 16 |
+| 960 random template expressions, mismatches where Jinja gives a value | 84 of 600 | 6 of 600 |
+
+The rest was read one by one. It is timing, wording, a deliberate limit listed in
+[TODO](../TODO.md), or a Python error in Moonraker. The rows about printing and logins vary
+by a few with the load of the computer.
+
+Changed:
+
+- Error replies give Moonraker's reason and code. Uploads, wrong verbs, folders and
+  `printer.objects.query` without `objects` answer as Moonraker does.
+- phobos serves Moonraker's local socket `comms/moonraker.sock`, all of Klipper's endpoints
+  under `/printer`, and HTTPS to IPv6 addresses. A second `server.connection.identify` is
+  refused.
+- History names the user who started a print and, with `[spoolman]`, the spools used. A
+  print can be started again after a shutdown of Klipper.
+- **Changed default**: `[authorization]` without `trusted_clients` trusts nobody, as in
+  Moonraker. Before, phobos trusted the machine it runs on (loopback) then. Without the
+  section, or with `trusted_clients`, nothing changes.
+- A logged-in user on an untrusted address gets one-time tokens, which Fluidd needs for
+  every upload and download. `max_login_attempts` is enforced.
+- Power devices are listed in configuration order. MQTT publishes Klipper's first status
+  when the broker connects after it.
+- Users and the API key of a Moonraker database are taken over. phobos ignored them before.
+  With the database of an older Moonraker, which stored the key under another name, phobos
+  did not start.
+- Klipper macros can call `start_job_queue`, `pause_job_queue`, `shutdown_machine` and
+  `reboot_machine`. phobos had not registered them, so Klipper refused the macro. The last
+  two still do nothing on the host.
+- IceSL names lose their leading spaces, and Simplify3D temperatures may have spaces.
+  1,320 generated G-code files of 11 slicers were compared with Moonraker's parser. The
+  other differences come from values that no slicer writes.
+- `server.config` lists every included file with its sections, and the options of
+  `[update_manager]`, `[octoprint_compat]` and `[webcam <name>]` with their types and
+  defaults. Both programs read a configuration of 17 sections with odd spacing, comments,
+  line ends and includes to the same values. phobos also accepts commas between the entries
+  of a list, and hides values whose names look like credentials.
+- The configuration parser reads continuation lines indented with non-breaking spaces, which
+  it refused, section names with brackets (`[power relay[1]]`), and the rarer line separators
+  as Moonraker does. Found with 1,600 random files. Spaces inside the brackets, as in
+  `[server ]`, are still ignored, where Moonraker takes them as part of the name.
+- Templates of sensors, power devices, notifiers and buttons take slices, tests with
+  arguments (`is divisibleby 5`, `is true`), the filters `sort`, `min`, `max`, `sum`,
+  `unique`, `reverse`, `dictsort`, `map`, `select`, `reject`, `selectattr`, `rejectattr`,
+  `format`, `truncate` and `escape`, `str.format`, and nine more string methods. phobos
+  refused them. `2 * x is gt 3` groups as in Jinja, and `tojson` writes the same text. Found
+  with 203 written and 1,440 random expressions, compared with Moonraker's Jinja environment.
+- A configuration that phobos refuses is reported with the file, the line and the reason, or
+  with the section and the option. Before, the message was "ParseError" or "the server
+  stopped (InvalidValue)".
+
+On the AD5M, the build of commit `5b035a6` ran next to the installed v0.13.2 on its own port
+and data directory: 20 of 21 reads had the same status and fields, and the other had
+a different number of samples. 180 requests from three clients had no error. The local
+socket passed 10 calls and status updates, also after `kill -9`. A 20 MB upload took 2.7 s
+with a peak of 6.3 MB of memory. One call of the test was not a read: it paused the idle
+printer. Nothing moved or heated, and the pause and the idle timeout were reset. The build
+of the last code commit passed the same reads and 180 requests again, without that call, with
+a peak of 11.6 MB of memory while all 278 objects were queried. The test files were removed,
+and v0.13.2 stays installed.
+
+CI run 51734304809 of the last code commit passed all tests, checks, builds and smoke tests.
+
+
+## 2026-12-25: new design, website and text pass
+
+Requested by the user: a better design for the brand, the website and everything visible, a
+GitHub Pages site, and the humanizer and unslop rules applied to all text. The maintainer decided
+on the scope; the design was made for this change.
+
+Changed:
+
+- Mark, colors and type: [BRAND.md](BRAND.md). `tools/site/mark.py` draws the files in
+  `assets/brand/`, the banner, the icons and the link preview, and `--check` compares them with the
+  drawing. `assets/logo.svg` is gone.
+- Website in `site/`, built by `tools/site/build.py` without dependencies and published by
+  `.github/workflows/pages.yml`: [SITE.md](SITE.md). It loads nothing from other hosts.
+- The hero and the banner are to scale: the moon has 12.02 % of the area of the disc, as phobos
+  v0.2.3 (4,512 KiB) against Moonraker (37,536 KiB) in [MEMORY.md](MEMORY.md).
+- The shape of the moon comes from the USGS release of the Mars Express HRSC elevation model and
+  image mosaic (public domain), reduced by `tools/site/moon.py`. Two faulty columns at longitude
+  180 are replaced there. The fonts are Geologica and Martian Mono under OFL 1.1. [NOTICE](../NOTICE)
+  names both sources.
+- The charts in `docs/perf/optimization-20261023/` are redrawn. All 92 bars have their old values,
+  and `plot-inputs.json` is unchanged.
+- **Changed meaning**: `docs/api/coverage_heatmap.png` counts the statuses of the per-call table.
+  The old picture showed depth scores assigned by hand.
+- Correction: the README called Phobos the smaller moon of Mars. It is the larger one.
+- The README's download commands are chained with `&&`. `set -eu` closed the terminal of a reader who
+  pasted them when a checksum failed.
+- Text of the guides, the reference, the release notes, the tools and the comments in `src/` was
+  rewritten in plain words. This ledger keeps its old entries as they were. Afterwards every
+  rewritten document was compared with its old version and with the code. That found 30 wrong
+  statements, among them some that the old text had too, and they are corrected. In code, only
+  messages changed.
+- The API table counts 139 calls that differ from Moonraker, up from 94. The code did not change:
+  the notes of 45 calls already named a difference. "Klipper remote method (clients cannot call
+  it)" replaces a label that said clients could.
+- Comments in 39 files of `src/` were left as they were, apart from 25 dashes, because other
+  uncommitted work touches these files.
+- Correction: the second benchmark PC is a Ryzen 9 9950X. Two method records said 5950X.
+- `docs/BACKUP_RESTORE.md` and the website say that releases up to v0.13.2 do not take over the
+  user accounts and the API key of Moonraker.
+
+Measured for the website, on a PC and not on a printer:
+
+- `GET /server/info` of the published v0.13.2 and of Moonraker `73e8d79` with one configuration:
+  the same 11 fields and the same 23 components in another order. The version differs.
+- Idle memory, median of three starts: v0.13.2 6,284 KiB, v0.2.3 4,832 KiB, Moonraker 56,744 KiB
+  ([trials](perf/idle-20261225.json)).
+
+## 2026-12-25: a page at `/`
+
+Part of the same request. Moonraker shows a welcome page at `/` (`WelcomeHandler`). phobos answered
+404 there, so somebody who opened the printer's address with the port saw a JSON error.
+
+phobos now serves one HTML document (`src/transport/welcome.zig`, `welcome.html`) without a script, a
+font or a request to anything else. It says in one sentence whether Klipper is ready, and otherwise
+what to do. Below are failed components, warnings, addresses, versions and up to five announcements.
+For the page, the connection to Klippy keeps the last `state_message`, up to 1,024 bytes.
+
+Differences from Moonraker:
+
+- A visitor without access sees its own address, the requested host, whether other websites may send
+  requests, and the `trusted_clients` lines to add, or the advice to sign in where a login is
+  required. The page says to list 127.0.0.1 too when the section is new, because a list replaces
+  the trust in loopback. Moonraker also shows the version, the state of Klipper, warnings, announcements and the
+  names of its Linux user and service. The API of both servers refuses these to the same visitor.
+- There is no form for the sudo password.
+- Other methods get 405 with `Allow` as JSON, and OPTIONS gets 204.
+- phobos ignores `route_prefix`, for the page as for the API. Nothing said so before; the
+  [API surface](api/API_SURFACE.md) now does.
+
+The page has 6.2 to 6.8 KB. Eight states were looked at in Chromium at 390x844 and 1280x800, with a
+scripted Klippy. The Cortex-A7 release build grows by 30,720 bytes to 7,401,848. Not checked: a real
+printer, a screen reader and other browsers.
+
+Checked for both entries: 244 Python tests, the linters and Biome passed on this tree. `scripts/check.sh`
+and the ReleaseSafe tests (2,648 passed, 1 skipped) passed on a virtual machine before the page at `/`
+was added. The Debug tests with the page had 2,662 passed, 1 skipped and 1 failed: changing a password
+took 5.6 s on that slow machine, longer than the test waits. The user asked to push without waiting
+for CI, so run 51751411755 was still going at the time of the push.
+
+## 2026-12-25: review fixes merged
+
+The owner asked to merge all local work and to release it. The fixes come from a separate review of
+v0.13.2 and were ported to the current code. Where both had changed the same lines, the current
+behavior was kept: the reply and the `Location` header of an upload, and the refusal of a second
+`server.connection.identify`.
+
+- Uploads take the form fields in any order. A nested file name before `root` no longer creates a
+  folder in the wrong root. Field names, quoting and the boundary are read as in RFC 2046 and 7578. The
+  answer to an upload that starts a print comes after 20 seconds at the latest, even when the start
+  macro still runs.
+- A token must be signed with the key of the user it names. Before, one user's key could sign a token
+  for another user. Only somebody who already had such a key could have used it.
+- A host name in `trusted_clients` counts only when it resolves back to the address of the client.
+- The file observer sets up its watches again without holding up other requests. It leaves out only
+  the roots with too many directories, where it used to stop altogether.
+- File listings no longer hold up later requests of the same connection. A change still waits for the
+  reads requested before it.
+- An older subscribe request does not release the status updates held for a newer one. An agent whose
+  registration failed may identify again.
+- A client may have 512 KiB of unread messages, all clients together 2 MiB. Before, a long file list on
+  slow Wi-Fi could end the connection at 256 KiB. The metadata cache holds 1,024 files or 1 MiB, before
+  256 files or 512 KiB. Memory use after these two changes was not measured.
+- An `Origin` with the default port, or with the IPv6 address of a trusted client, is accepted. Refused
+  requests of other websites are logged.
+- Forge-X prints start when `printer.cfg` or `variables.cfg` is missing. PanelDue and the OctoPrint
+  interface no longer take `extruder_stepper` for an extruder.
+- The same update cannot be queued twice. Redirects of redirects keep their host. The Spoolman proxy
+  refuses `%2f` in paths. `login_timeout`, `refresh_interval` and `targetlength` have upper limits.
+
+The condensed documents and the first drafts of the website from the same checkout are in the history,
+but the versions on `main` replace them. Not checked: the printer.

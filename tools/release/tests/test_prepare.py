@@ -149,16 +149,16 @@ def test_root_and_version_validation(tmp_path: Path) -> None:
 def test_current_version_notes_and_readme_agree() -> None:
     root = prepare.project_root(Path(__file__).resolve())
     version = prepare.package_version(root)
-    # release_notes raises on a missing notes file or a dangling
-    # relative link target, so a version bump without notes fails here.
+    # release_notes raises an error if the notes are missing or if a relative
+    # link points to nothing. So a new version without notes fails here.
     notes = prepare.release_notes(root, version, "maci0/phobos")
     assert notes.startswith(f"# phobos v{version}")
     readme = (root / "README.md").read_text()
     assert f"[v{version}](docs/releases/v{version}.md)" in readme
     assert f"phobos-v{version}-" in readme
-    # Every versioned download/install example must name the current
-    # version: a bump that refreshes the header link but leaves an old
-    # URL or on-printer path ships a download that 404s or runs stale.
+    # Every example in the README must have the current version. With an old
+    # version in a URL or a path on the printer, the download would fail or an
+    # old program would run.
     stale = re.findall(r"phobos-v\d+\.\d+\.\d+", readme)
     assert stale, "README must carry a versioned install example"
     assert all(s == f"phobos-v{version}" for s in stale), stale
@@ -170,10 +170,11 @@ def test_current_version_notes_and_readme_agree() -> None:
 
 
 def test_current_notes_commit_count_matches_history() -> None:
-    # The staged notes claim "N commits since v<prev>"; that claim
-    # previously froze at 62 while the delta grew to 99, hiding the
-    # post-freeze breaks. CI checks out with fetch-depth 0, so the
-    # tag range is available; without history (shallow export) skip.
+    # The notes of the next release say "N commits since v<previous>". Once this
+    # stayed at 62 while there were 99 commits, and the notes did not mention the
+    # breaking changes among the later ones. CI has the whole history
+    # (fetch-depth 0). Without history, for example in a shallow export, this
+    # test is skipped.
     root = prepare.project_root(Path(__file__).resolve())
     version = prepare.package_version(root)
     try:
@@ -191,7 +192,7 @@ def test_current_notes_commit_count_matches_history() -> None:
     if not prev:
         pytest.skip("no previous release tag in history")
     previous = prev[-1]
-    # Published notes describe their tagged snapshot. Staged notes still track HEAD.
+    # Published notes count up to their tag, and notes in preparation up to HEAD.
     release = f"v{version}"
     tip = release if release in tags else "HEAD"
     try:
@@ -209,8 +210,8 @@ def test_current_notes_commit_count_matches_history() -> None:
     notes = (root / f"docs/releases/v{version}.md").read_text()
     match = re.search(r"(\d+) commits since v[\d.]+", notes)
     assert match is not None, "current notes must state the commit count"
-    # Allow the release commit itself: notes are written before the
-    # tagging commit exists, so at tag time HEAD is one ahead.
+    # The notes are written before the release commit exists, so the history can
+    # have one commit more.
     claimed = int(match.group(1))
     assert count - claimed in (0, 1), (
         f"notes claim {claimed} commits since {previous}, "
@@ -276,18 +277,18 @@ def test_zip_package_is_deterministic_executable_and_moonraker_compatible(
 
 
 def test_workflow_actions_are_sha_pinned_and_release_assets_attested() -> None:
-    # Every third-party action must be pinned to a full commit SHA: a
-    # floating @vN tag can be retargeted upstream and would execute
-    # unreviewed code in CI (the publish job holds contents:write).
-    # The attestation subject list must cover every asset named on the
-    # `gh release create` line, or that asset ships unattested.
+    # Every action from others must be pinned to a full commit SHA. A tag such as
+    # @vN can be moved to other code, which would then run in CI without review
+    # (the publish job has contents:write).
+    # Every file on the `gh release create` line must also be in the list for the
+    # attestation. Otherwise it would be published without one.
     root = prepare.project_root(Path(__file__).resolve())
     workflow = (root / ".github/workflows/ci.yml").read_text()
     setup = (root / ".github/actions/setup/action.yml").read_text()
     for text in (workflow, setup):
         for ref in re.findall(r"uses:\s*(\S+)", text):
             if ref.startswith("./"):
-                continue  # local composite action, in-tree
+                continue  # an action in this repository
             name, _, pin = ref.partition("@")
             assert re.fullmatch(
                 r"[0-9a-f]{40}", pin
@@ -303,11 +304,10 @@ def test_workflow_actions_are_sha_pinned_and_release_assets_attested() -> None:
     assert (
         shipped <= subjects
     ), f"release assets shipped unattested: {sorted(shipped - subjects)}"
-    # The LICENSE notice (phobos-v<version>-LICENSE.txt) ships via
-    # the phobos-* glob and is attested via its explicit
-    # phobos-*-LICENSE.txt subject pattern; pin both so a future
-    # narrowing of the glob cannot silently drop the license
-    # grant from provenance.
+    # The license notice (phobos-v<version>-LICENSE.txt) is published through the
+    # pattern phobos-*. For the attestation it also has its own pattern,
+    # phobos-*-LICENSE.txt. Both must be there, so that the notice stays attested
+    # if phobos-* is changed.
     assert "phobos-*" in shipped
     assert "phobos-*" in subjects
     assert "phobos-*-LICENSE.txt" in subjects

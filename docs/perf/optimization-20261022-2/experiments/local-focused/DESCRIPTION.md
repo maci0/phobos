@@ -1,1 +1,1 @@
-ReleaseFast single parse and scalar buffered escaping, 4 KiB reader, SMP startup allocator. Earlier 10-second config trials.
+ReleaseFast with a single parse, scalar buffered escaping, a 4 KiB reader and the SMP startup allocator. These are earlier 10-second config trials.

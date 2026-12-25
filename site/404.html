@@ -15,24 +15,24 @@
 html {
   background: var(--dust-deep);
   color: var(--sun);
+  --ring: var(--sun);
 }
 
 body {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-rows: auto minmax(var(--radius), 1fr) auto auto;
   min-height: 100dvh;
   --radius: min(30vw, 38dvh);
 }
 
 .top {
-  position: relative;
   z-index: 1;
+  grid-area: 1 / 1;
 }
 
 .sky {
   position: relative;
-  flex: 1 0 calc(6.5rem + var(--radius));
-  margin-top: -6.5rem;
+  grid-area: 1 / 1 / 3;
   overflow: hidden;
   background: var(--night);
 }

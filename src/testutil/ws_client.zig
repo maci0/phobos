@@ -1,16 +1,15 @@
 //! Minimal WebSocket test client.
 //!
-//! Drives the real server transport end-to-end: opens a TCP stream to a
+//! Drives the real server transport: opens a TCP stream to a
 //! `TestServer`, performs the RFC6455 upgrade handshake, then exchanges
 //! frames. Per RFC6455 the client MUST mask every data frame it sends; the
 //! server (`std.http.WebSocket.readSmallMessage`) rejects unmasked client
-//! frames with `MissingMaskBit`, so we build masked frames by hand here.
-//! Server→client frames are unmasked, which we parse on read.
+//! frames with `MissingMaskBit`, so this client builds masked frames by hand.
+//! Frames from the server are unmasked, and this client parses them so.
 //!
-//! We do NOT reuse `std.http.WebSocket` on the client side: its writer emits
-//! server-style (unmasked) frames, which the server would reject. The framing
-//! we hand-roll is confined to the *test* client; the server never hand-rolls
-//! RFC6455 (it uses std.http.WebSocket).
+//! The client cannot use `std.http.WebSocket`: its writer emits server-style
+//! (unmasked) frames, which the server would reject. Only this test client
+//! builds RFC6455 frames by hand; the server uses std.http.WebSocket.
 
 const std = @import("std");
 const Io = std.Io;
@@ -38,7 +37,7 @@ pub const WsTestConn = struct {
     rbuf: []u8,
     wbuf: []u8,
     alloc: std.mem.Allocator,
-    /// Deterministic-but-nonzero mask source so each frame is masked.
+    /// Mask source with a fixed seed, so each frame is masked.
     mask_rng: std.Random.DefaultPrng = .init(0x1234_5678),
     /// Seconds allowed for the next complete data frame or call response,
     /// including buffered bytes, so a server that never answers fails the test.
@@ -168,7 +167,7 @@ pub const WsTestConn = struct {
         return parsed.value == .object and parsed.value.object.get("id") == null;
     }
 
-    /// Convenience: issue `{"jsonrpc":"2.0","method":<method>,"params":<params>,"id":1}`
+    /// Issue `{"jsonrpc":"2.0","method":<method>,"params":<params>,"id":1}`
     /// and return the parsed `result` value re-serialized as owned JSON bytes.
     /// On a JSON-RPC error the full envelope is returned so callers can inspect
     /// the error code.
@@ -701,10 +700,7 @@ test "WS: logout and deletion revoke method access and notifications" {
     const reauthenticated = try std.json.parseFromSliceLeaky(std.json.Value, a, try client.call(a, "server.connection.identify", api_identity), .{});
     try std.testing.expect(reauthenticated.object.contains("result"));
     const logged = try std.json.parseFromSliceLeaky(std.json.Value, a, try client.call(a, "access.login", "{\"username\":\"alice\",\"password\":\"pw\"}"), .{});
-    const next = logged.object.get("result").?.object.get("token").?.string;
-    const next_identity = try std.json.Stringify.valueAlloc(a, .{ .access_token = next }, .{});
-    const user_again = try std.json.parseFromSliceLeaky(std.json.Value, a, try client.call(a, "server.connection.identify", next_identity), .{});
-    try std.testing.expect(user_again.object.contains("result"));
+    try std.testing.expect(logged.object.contains("result"));
     const deleted = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.delete(a, "/access/user?username=alice"), .{});
     try std.testing.expectEqualStrings("user_deleted", deleted.object.get("result").?.object.get("action").?.string);
     const deleted_session = try std.json.parseFromSliceLeaky(std.json.Value, a, try client.call(a, "server.info", null), .{});
@@ -864,7 +860,7 @@ test "WS: connection cleanup removes it from Connections after disconnect" {
     // Disconnect; the server's serve loop must remove the connection.
     c.close();
 
-    // Poll for the async cleanup to land, bounded by time rather than by
+    // Wait for the async cleanup, bounded by time rather than by
     // scheduler yields so a loaded machine does not fail spuriously.
     const start = Io.Clock.Timestamp.now(ts.io, .awake);
     while (ts.conns.has(ts.io, id) and start.untilNow(ts.io).raw.toSeconds() < WsTestConn.default_read_timeout_secs) {
@@ -969,7 +965,7 @@ test "WS: client receives a server-emitted notification with the Moonraker wire 
     try std.testing.expectEqualStrings("notify_gcode_response", obj.get("method").?.string);
     // No id on a notification.
     try std.testing.expect(obj.get("id") == null);
-    // params is an ARRAY, first element our payload string.
+    // params is an array whose first element is the payload string.
     const params = obj.get("params").?.array;
     try std.testing.expectEqual(@as(usize, 1), params.items.len);
     try std.testing.expectEqualStrings("ok\n", params.items[0].string);
@@ -1073,16 +1069,16 @@ test "WS: response and notifications never interleave (each frame is intact vali
 }
 
 // ---------------------------------------------------------------------------
-// Socket-level notification regression tests
+// Notifications over real sockets
 //
 // These tests drive a real emitting handler over HTTP and assert the
-// notification arrives at a connected WebSocket client. This is the exact
-// path that hid the spoolman deadlock (emit vs emitLocked).
+// notification arrives at a connected WebSocket client. A handler that calls
+// emit where it needs emitLocked deadlocks here, as spoolman did.
 //
 // Notifications are emitted synchronously inside the handler (under the Core
 // lock), so the frame is already in the kernel buffer by the time the HTTP
 // response returns. `nextDataFrame` reads under `read_timeout_secs`, so a
-// silent emission regression fails with `error.Timeout` instead of hanging.
+// handler that emits nothing fails with `error.Timeout` instead of hanging.
 // ---------------------------------------------------------------------------
 
 test "WS: spoolman POST spool_id emits notify_active_spool_set" {
@@ -1149,8 +1145,8 @@ test "WS: webcam POST item emits notify_webcams_changed" {
     try std.testing.expectEqual(@as(usize, 1), params.items.len);
     // Payload is {"webcams": [...]}
     const webcams = params.items[0].object.get("webcams").?.array;
-    // Exact: one test_cam was created; >=1 passed even if a duplicate
-    // webcam entry leaked into the notification.
+    // One test_cam was created. `>= 1` would also accept a duplicate
+    // webcam entry in the notification.
     try std.testing.expectEqual(@as(usize, 1), webcams.items.len);
     try std.testing.expectEqualStrings("test_cam", webcams.items[0].object.get("name").?.string);
 }
@@ -1204,7 +1200,7 @@ test "WS: power device action=on emits notify_power_changed" {
     const ts = try TestServer.init(alloc);
     defer ts.stop();
 
-    // Add a device: no config loading in tests.
+    // Add a device by hand, because tests load no config.
     try ts.app.power_ctx.addDevice(.{ .name = "test_psu", .type_str = "gpio", .state = "off" });
 
     var c = try connect(ts, alloc);

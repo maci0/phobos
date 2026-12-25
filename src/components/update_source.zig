@@ -1,8 +1,8 @@
 //! Update source model and config parsing: Source/SourceType, the
 //! Moonraker default source set, and sourcesFromConfig.
 //!
-//! Split out of update_manager.zig so update_net.zig (release download /
-//! install) can take a Source without importing the manager, and the
+//! Separate from update_manager.zig so that update_net.zig (release download
+//! and install) can take a Source without importing the manager, and the
 //! manager can import update_net without a cycle. update_manager
 //! re-exports these names; external callers may still use
 //! update_manager.Source etc.
@@ -28,8 +28,8 @@ pub const SourceType = enum {
     web,
     zip,
 
-    /// Config string (`type:` in `[update_manager <name>]`) → kind, null if
-    /// unknown. `system` is a valid kind (the built-in source); client
+    /// The kind for a config string (`type:` in `[update_manager <name>]`), null
+    /// if unknown. `system` is a valid kind (the built-in source); client
     /// sections naming it are kept as system-type sources, not dropped.
     pub fn parse(s: []const u8) ?SourceType {
         return std.meta.stringToEnum(SourceType, s);
@@ -41,9 +41,10 @@ pub const SourceType = enum {
     }
 };
 
-/// A configured update source. The `moonraker`, `klipper` and `system` sources
-/// are always present; `client` sources come from `[update_manager <name>]`
-/// config sections (none in the phobos spine, but the shape supports them).
+/// A configured update source. The default set is `moonraker`, `klipper` and
+/// `system`. `enable_system_updates: false` leaves out `system`, and a section
+/// with a bad option removes its built-in source. `client` sources come from
+/// `[update_manager <name>]` sections.
 pub const Source = struct {
     /// The key under `version_info` (e.g. "moonraker", "klipper", "system").
     name: []const u8,
@@ -55,7 +56,7 @@ pub const Source = struct {
     /// Tracked branch (git sources).
     branch: []const u8 = "master",
     /// Filesystem path to the git working directory. Empty string means the
-    /// repo is not present on this host. When non-empty AND io is available,
+    /// repo is not present on this host. When it is set and io is available,
     /// buildGitStatus runs real git commands to populate version/hash/branch.
     repo_path: []const u8 = "",
     /// Python requirements file. When set, a git update also runs

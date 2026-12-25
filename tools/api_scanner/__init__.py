@@ -1,12 +1,10 @@
-"""Moonraker API-surface scanner.
+"""Find the API of Moonraker in its source code.
 
-Extracts Moonraker's HTTP/JSON-RPC/notification surface from its source tree
-into a deterministic, diffable JSON artifact so phobos can track API drift when
-the vendored Moonraker is bumped.
+The scanner reads the source tree and writes all HTTP endpoints, JSON-RPC methods
+and notifications to a JSON file. The same source always gives the same file, so
+a diff shows what changed when Moonraker is updated.
 """
 
-# Re-exported via __all__ below, so no F401 noqa is needed (RUF100: the
-# previous bare suppressions were stale once __all__ listed these names).
 from .coverage import compute_coverage, format_missing, format_summary
 from .differ import diff, has_drift, render
 from .scanner import scan

@@ -19,6 +19,7 @@
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const sleep = @import("../util/sleep.zig");
 const jv = @import("../json/value.zig");
 const registry = @import("../server/registry.zig");
@@ -518,6 +519,13 @@ pub const MqttCtx = struct {
         self.klippy_connected = connected;
     }
 
+    /// The status objects to ask Klipper for when its first status came before
+    /// the broker was connected, once; null otherwise. Caller owns them.
+    pub fn missedStatus(self: *MqttCtx, alloc: std.mem.Allocator) !?std.json.Value {
+        const status = if (self.status) |*status| status else return null;
+        return if (status.takeMissed()) try status.subscription(alloc) else null;
+    }
+
     pub fn klippyStatus(self: *MqttCtx, status: std.json.Value, eventtime: std.json.Value) !void {
         const owner = if (self.status) |*owner| owner else return;
         const timestamp: f64 = switch (eventtime) {
@@ -845,7 +853,7 @@ fn timestampDigest(value: std.json.Value) [32]u8 {
 
 /// Validate a QoS value: 0, 1 or 2 (mqtt.py raises otherwise).
 fn qosValue(qos: i64) error{InvalidParams}!u2 {
-    if (qos < 0 or qos > 2) return error.InvalidParams;
+    if (qos < 0 or qos > 2) return error_text.fail(error.InvalidParams, "QOS must be between 0 and 2", .{});
     return @intCast(qos);
 }
 
@@ -880,7 +888,8 @@ fn encodePayload(w: *std.Io.Writer, payload: std.json.Value) !void {
 
 /// Validate a subscription topic: Moonraker rejects the wildcards `#` and `+`.
 fn validateTopic(topic: []const u8) error{InvalidParams}!void {
-    mqtt_proto.validateTopicName(topic) catch return error.InvalidParams;
+    if (std.mem.findAny(u8, topic, "#+") != null) return error_text.fail(error.InvalidParams, "Wildcards may not be used", .{});
+    mqtt_proto.validateTopicName(topic) catch return error_text.fail(error.InvalidParams, "Invalid topic", .{});
 }
 
 /// Fingerprint one logical publish: effective topic + wire payload +

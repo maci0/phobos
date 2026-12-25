@@ -11,11 +11,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import functools
 import http.server
 import json
 import re
 import shutil
+import subprocess
 from collections import Counter
 from dataclasses import dataclass, replace
 from html import escape
@@ -26,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / "site"
 SITE_URL = "https://maci0.github.io/phobos/"
 REPO_URL = "https://github.com/maci0/phobos/blob/main/"
+COMMIT_URL = "https://github.com/maci0/phobos/commit/"
 UPSTREAM_URL = "https://github.com/Arksine/moonraker/blob/"
 UPSTREAM_DOCS = "https://moonraker.readthedocs.io/en/latest/external_api/"
 PRINTER_URL = "http://printer.local:7125"  # an example; the page has a field for it
@@ -56,6 +59,9 @@ KINDS = {
     "remote": "remote method",
 }
 BEYOND = "phobos methods/notifications beyond the static baseline"  # a heading
+PROXIED = (
+    "Klipper registers this endpoint and answers it. Moonraker and phobos pass it on."
+)
 TIMELAPSE = "Forge-X timelapse, built into phobos. See docs/TIMELAPSE.md."
 
 # Page of Moonraker's API documentation for each of its components.
@@ -274,13 +280,20 @@ def proxied(baseline: dict[str, list[dict]]) -> list[Call]:
     record = next(
         e for e in baseline["endpoints"] if e["is_remote"] and e["path"] == "<dynamic>"
     )
-    note = (
-        "Klipper registers this endpoint and answers it. "
-        "Moonraker and phobos pass it on."
+    coverage = coverage_tables()
+    status, common = next(
+        row[4:]
+        for row in coverage["HTTP endpoints"]
+        if row[0] == "<dynamic>" and row[3] == record["component"]
     )
+    common = common.removeprefix("Dynamic endpoint registration: ")
+    # A sentence about one call stands beside that call in the other table, too.
+    common = re.sub(r"(?<=\.) `/[^`]+`[^.]*\.", "", common)
     calls = []
-    for method, kind in tables("docs/api/API_COVERAGE.md")[BEYOND]:
+    for method, kind in coverage[BEYOND]:
         if kind.startswith("Klipper-proxied"):
+            own = kind.partition(". ")[2]
+            note = " ".join(filter(None, [PROXIED, own, common]))
             entry = record | {
                 "path": "/" + method.replace(".", "/"),
                 "jsonrpc_methods": [method],
@@ -288,7 +301,10 @@ def proxied(baseline: dict[str, list[dict]]) -> list[Call]:
             # phobos has its own handler for this one, src/components/printer.zig.
             if method == "printer.emergency_stop":
                 entry["request_types"] = ["POST"]
-            calls += [replace(c, note=note) for c in endpoint_calls(entry, clients)]
+            calls += [
+                replace(call, status=status.partition(" ")[2], note=note)
+                for call in endpoint_calls(entry, clients)
+            ]
     return calls
 
 
@@ -346,7 +362,7 @@ def remote_methods(baseline: dict[str, list[dict]]) -> list[Call]:
     also = {
         method.rpartition(".")[2]: method
         for method, kind in coverage[BEYOND]
-        if kind.startswith("Klipper remote method")
+        if kind.startswith("Klipper remote method (also exposed")
     }
     return [
         Call(
@@ -460,6 +476,8 @@ def details(call: Call, notes: dict[str, str]) -> str:
     longest = max(len(part) for part in parts)
     title = "".join(f"<span>{escape(part)}</span>" for part in parts)
     key, _, sentence = STATUS[call.status]
+    if call.status == "Full" and call.note:
+        sentence = "How phobos does it"
     out = [
         f'<p class="title" style="--n:{longest}" aria-hidden="true">{title}</p>',
         f'<h3 class="verdict mark {key}">{sentence}</h3>',
@@ -508,9 +526,10 @@ def row(call: Call, notes: dict[str, str], *, first: bool) -> str:
             f'<span class="sr">{spoken}</span>'
             f'<span class="by" aria-hidden="true">{letters}</span>'
         )
+    also = f'data-method="{call.method}" ' if call.remote and call.method else ""
     return (
         f'<details class="call {key}{" first" if first else ""}" name="call" '
-        f'id="{escape(call.anchor)}" data-status="{key}" '
+        f'id="{escape(call.anchor)}" {also}data-status="{key}" '
         f'data-by="{" ".join(call.clients or ())}">'
         f"<summary>{' '.join(cells)}</summary>"
         f'<div class="more">{details(call, notes)}</div></details>\n'
@@ -523,6 +542,28 @@ def commit() -> str:
     return baseline["summary"]["moonraker_commit"]
 
 
+def revision() -> str:
+    """What the page describes, with a link to the commit if git can tell."""
+    branch = "phobos on the main branch"
+    try:
+        log = subprocess.run(
+            ["/usr/bin/env", "git", "log", "-1", "--format=%H %cs"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return branch
+    commit_hash, day = log.stdout.split()
+    date = dt.date.fromisoformat(day)
+    return (
+        f'{branch} at <a href="{COMMIT_URL}{commit_hash}">{commit_hash[:7]}</a>'
+        f" from {date:%B} {date.day}, {date.year}"
+    )
+
+
 def api_fields() -> dict[str, str]:
     calls = all_calls()
     notes = {call.anchor: call.note for call in calls}
@@ -531,6 +572,7 @@ def api_fields() -> dict[str, str]:
     values = {
         "call_count": str(len(calls)),
         "moonraker_commit": commit()[:7],
+        "phobos_revision": revision(),
         "printer_url": PRINTER_URL,
     }
     for kind in ("request", "notification", "remote"):

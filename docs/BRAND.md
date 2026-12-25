@@ -33,18 +33,18 @@ from its widest points. The s is a disc with two level cuts.
 
 | File | Use |
 | --- | --- |
-| [`wordmark.svg`](../assets/brand/wordmark.svg), [`symbol.svg`](../assets/brand/symbol.svg) | One colour, basalt: on white, sun, sky and dust. |
-| [`wordmark-on-dark.svg`](../assets/brand/wordmark-on-dark.svg), [`symbol-on-dark.svg`](../assets/brand/symbol-on-dark.svg) | One colour, sun: on night, basalt and other dark grounds. |
-| [`symbol-colour.svg`](../assets/brand/symbol-colour.svg) | Sun disc and basalt moon: on sky, dust and night. |
+| [`wordmark.svg`](../assets/brand/wordmark.svg), [`symbol.svg`](../assets/brand/symbol.svg) | One color, basalt: on white, sun, sky and dust. |
+| [`wordmark-on-dark.svg`](../assets/brand/wordmark-on-dark.svg), [`symbol-on-dark.svg`](../assets/brand/symbol-on-dark.svg) | One color, sun: on night, basalt and other dark grounds. |
+| [`symbol-color.svg`](../assets/brand/symbol-color.svg) | Sun disc and basalt moon: on sky, dust and night. |
 | [`favicon.svg`](../site/favicon.svg), [`icon-180.png`](../site/icon-180.png) | Browser tab and home screen, with their own sky ground. |
 | [`banner.png`](../assets/banner.png) | Head of the README. |
 | [`social.png`](../site/social.png) | Link previews. For GitHub, upload it under Settings, Social preview. |
 
-The moons in the one-colour files are holes, so the ground shows through.
+The moons in the one-color files are holes, so the ground shows through.
 
-## Colours
+## Colors
 
-![The eight colours as flat fields with their hex values, each with the version of the mark that belongs on it.](../assets/brand/colours.png)
+![The eight colors as flat fields with their hex values, each with the version of the mark that belongs on it.](../assets/brand/colors.png)
 
 | Token | Hex | What it is |
 | --- | --- | --- |
@@ -76,7 +76,7 @@ against dust (1.1) are for large shapes that carry no information of their own.
 [Geologica](https://github.com/monokromskriftforlag/geologisk) for everything, headings at weight 800
 and set tight. [Martian Mono](https://github.com/evilmartians/mono) for code, paths and commands.
 Both are under the SIL Open Font License 1.1. The subsets in `site/fonts/` contain Latin letters,
-digits and common punctuation; the licence texts are beside them. The wordmark is drawn, not set in
+digits and common punctuation; the license texts are beside them. The wordmark is drawn, not set in
 a typeface.
 
 ## Do not
@@ -84,7 +84,7 @@ a typeface.
 - change the size of the moon against its disc, or draw it as a circle
 - turn, mirror, stretch or outline the mark, or give it a shadow, glow or gradient
 - set the name in a typeface where the wordmark belongs
-- put the one-colour basalt mark on night, or the one-colour sun mark on sky or dust
+- put the one-color basalt mark on night, or the one-color sun mark on sky or dust
 - make it rust red
 - combine the mark with those of Moonraker or Klipper: phobos is an independent project
 

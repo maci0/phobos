@@ -221,16 +221,16 @@ test "StringifyValue fits every exact output buffer at vector boundaries" {
 }
 
 test "StringifyValue escapes land exactly on the compiled lane width" {
-    // Exact-output contract vs std.json at whatever width this binary was
+    // The output must equal std.json's at whatever width this binary was
     // built with (shipped x86_64/aarch64 baseline and cortex_a7: 16; native
     // host: 32; no-vector profiles: scalar tail). Fixed 16/32 boundary lists
-    // cannot place a special on the last/first lane of a differently-built
-    // binary, so derive positions from the compiled width. Null width uses
-    // 16 as the scalar-tail straddle basis.
+    // cannot place a special on the last/first lane of a binary built for
+    // another width, so derive positions from the compiled width. A null width
+    // uses 16 to place specials around the start of the scalar tail.
     const a = std.testing.allocator;
     const width = std.simd.suggestVectorLength(u8) orelse 16;
     var text: [4096]u8 = @splat('x');
-    // Valid UTF-8 (é = 2 bytes) and >= string_buffer_size with a special
+    // Valid UTF-8 (é is 2 bytes) of at least string_buffer_size with a special
     // byte, so plainAscii is false and writeLongString takes the lane path
     // whenever a vector width exists and the writer buffer is large enough.
     const len = @max(2049, 3 * width + 65);
@@ -469,7 +469,8 @@ test "fuzz StringifyValue matches std.json for bounded byte strings" {
     }.run, .{});
 }
 
-/// Parse `text` as a JSON params value. Leaked: caller owns the tree via `alloc`.
+/// Parse `text` as a JSON params value. Nothing here frees it: the caller owns
+/// the tree via `alloc`.
 pub fn parseParams(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
     return parsed.value;
@@ -569,7 +570,7 @@ pub fn deepCopy(alloc: std.mem.Allocator, val: std.json.Value) error{OutOfMemory
         .array => |arr| {
             var new_arr: std.json.Array = .init(alloc);
             errdefer free(alloc, .{ .array = new_arr });
-            // Final length is known: reserve once instead of doubling-realloc per append.
+            // Final length is known: reserve once instead of growing per append.
             try new_arr.ensureTotalCapacity(arr.items.len);
             for (arr.items) |item| new_arr.appendAssumeCapacity(try deepCopy(alloc, item));
             return .{ .array = new_arr };
@@ -645,7 +646,7 @@ test "exceedsDepth: nesting at and beyond the limit" {
             try arr.append(v);
             v = .{ .array = arr };
         }
-        // depth `d` of arrays => exceedsDepth(v, d-1) is true, exceedsDepth(v, d) is false.
+        // For `d` nested arrays, exceedsDepth(v, d-1) is true and exceedsDepth(v, d) is false.
         try std.testing.expect(exceedsDepth(v, depth - 1));
         try std.testing.expect(!exceedsDepth(v, depth));
     }

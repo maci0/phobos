@@ -20,6 +20,8 @@ const jv = @import("../json/value.zig");
 const registry = @import("../server/registry.zig");
 const sleep = @import("../util/sleep.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
+const python_repr = @import("../util/python_repr.zig");
 const http_get = @import("http_get.zig");
 const ds = @import("../store/datastore.zig");
 const notify = @import("../server/notify.zig");
@@ -83,24 +85,26 @@ pub const Webcam = struct {
         if (self.rotation != 0 and self.rotation != 90 and
             self.rotation != 180 and self.rotation != 270)
         {
-            return error.InvalidParams;
+            return error_text.fail(error.InvalidParams, "Invalid value for 'rotation': {d}", .{self.rotation});
         }
         // aspect_ratio must be "N:M" format (webcam.py): exactly one colon,
         // digits on both sides, and neither side zero ("0:3"/"3:0" is not a
         // ratio a renderer can use). Single-colon is checked without parsing:
         // a second colon fails the digit scan of the right side.
         const ratio = self.aspect_ratio;
-        const colon = std.mem.findScalar(u8, ratio, ':') orelse return error.InvalidParams;
-        if (colon == 0 or colon == ratio.len - 1) return error.InvalidParams;
+        const invalid = error_text.fail(error.InvalidParams, "Invalid value for 'aspect_ratio': {s}", .{ratio});
+        const colon = std.mem.findScalar(u8, ratio, ':') orelse return invalid;
+        if (colon == 0 or colon == ratio.len - 1) return invalid;
         inline for (.{ 0, 1 }) |side| {
             const part = if (side == 0) ratio[0..colon] else ratio[colon + 1 ..];
             var nonzero = false;
             for (part) |c| {
-                if (!std.ascii.isDigit(c)) return error.InvalidParams;
+                if (!std.ascii.isDigit(c)) return invalid;
                 if (c != '0') nonzero = true;
             }
-            if (!nonzero) return error.InvalidParams;
+            if (!nonzero) return invalid;
         }
+        error_text.clear();
     }
 };
 
@@ -567,7 +571,8 @@ fn freeWebcam(alloc: std.mem.Allocator, cam: *Webcam) void {
 /// so another type is rejected. Absent → empty.
 fn getOptObj(params: std.json.Value, field: []const u8) error{InvalidParams}!std.json.ObjectMap {
     const v = (try webreq.optional(std.json.Value, params, field)) orelse return .empty;
-    return if (v == .object) v.object else error.InvalidParams;
+    if (v == .object) return v.object;
+    return error_text.fail(error.InvalidParams, "Invalid value received for argument '{s}'.  Expected dict type, received {s}", .{ field, python_repr.typeName(v) });
 }
 
 // --- Handlers ---
@@ -584,9 +589,7 @@ pub fn handleWebcamList(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Alloc
 /// GET /server/webcams/item → {"webcam": {...}}
 pub fn handleWebcamGet(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *WebcamCtx = @ptrCast(@alignCast(ctx));
-    // Moonraker get_str("name") when neither uid nor name was sent:
-    // 400 "No data for argument: name". An unknown name stays 404.
-    const cam = try lookupCamera(c, params) orelse return error.NotFound;
+    const cam = try requireCamera(c, params);
     const cam_json = try cam.asJson(alloc);
     var result: std.json.ObjectMap = .empty;
     try result.put(alloc, "webcam", cam_json);
@@ -603,7 +606,8 @@ pub fn handleWebcamPost(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
         error.MissingWebcamName => null,
         else => |e| return e,
     }) |existing| blk: {
-        if (std.mem.eql(u8, existing.source, "config")) return error.ConfigWebcam;
+        if (std.mem.eql(u8, existing.source, "config"))
+            return error_text.fail(error.ConfigWebcam, "Cannot overwrite webcam '{s}' sourced from Moonraker configuration", .{existing.name});
         var updated = try existing.dupe(c.gpa);
         errdefer freeWebcam(c.gpa, &updated);
         try updateCamFromParams(c, &updated, params);
@@ -641,9 +645,10 @@ pub fn handleWebcamPost(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 pub fn handleWebcamDelete(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *WebcamCtx = @ptrCast(@alignCast(ctx));
 
-    const cam = try lookupCamera(c, params) orelse return error.NotFound;
+    const cam = try requireCamera(c, params);
 
-    if (std.mem.eql(u8, cam.source, "config")) return error.ConfigWebcam;
+    if (std.mem.eql(u8, cam.source, "config"))
+        return error_text.fail(error.ConfigWebcam, "Cannot delete webcam '{s}' sourced from Moonraker configuration", .{cam.name});
 
     const cam_json = try cam.asJson(alloc);
 
@@ -826,7 +831,7 @@ fn probeSnapshot(io: std.Io, gpa: std.mem.Allocator, url: []const u8, timeout: s
 pub fn handleWebcamTest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *WebcamCtx = @ptrCast(@alignCast(ctx));
 
-    const cam = try lookupCamera(c, params) orelse return error.NotFound;
+    const cam = try requireCamera(c, params);
     // The camera may change while Core is released.
     const raw_snapshot = try alloc.dupe(u8, cam.snapshot_url);
     defer alloc.free(raw_snapshot);
@@ -870,9 +875,16 @@ pub fn handleWebcamTest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 /// (else 404); otherwise `name` selects one (null when absent from the table).
 /// Neither param: `error.MissingWebcamName`.
 fn lookupCamera(c: *WebcamCtx, params: std.json.Value) !?*Webcam {
-    if (try webreq.optional([]const u8, params, "uid")) |uid| return c.findByUid(uid) orelse error.NotFound;
+    if (try webreq.optional([]const u8, params, "uid")) |uid|
+        return c.findByUid(uid) orelse error_text.fail(error.NotFound, "Webcam with UID {s} not found", .{uid});
     const name = (try webreq.optional([]const u8, params, "name")) orelse return error.MissingWebcamName;
     return c.findByName(name);
+}
+
+/// `lookupCamera` for a webcam that must exist: an unknown name is a 404 too.
+fn requireCamera(c: *WebcamCtx, params: std.json.Value) !*Webcam {
+    return try lookupCamera(c, params) orelse
+        error_text.fail(error.NotFound, "Webcam {s} not found", .{try webreq.required([]const u8, params, "name")});
 }
 
 /// Create a new Webcam from web request params (from_web_request equivalent).
@@ -905,7 +917,8 @@ fn updateCamFromParams(c: *WebcamCtx, cam: *Webcam, params: std.json.Value) !voi
         if (try webreq.optional([]const u8, params, field)) |value| {
             if (!std.mem.eql(u8, @field(cam, field), value)) {
                 if (comptime std.mem.eql(u8, field, "name")) {
-                    if (c.findByName(value) != null) return error.InvalidParams;
+                    if (c.findByName(value) != null)
+                        return error_text.fail(error.InvalidParams, "Cannot rename webcam from '{s}' to '{s}'.  Webcam with requested name '{s}' already exists.", .{ cam.name, value, value });
                 }
                 const owned = try c.gpa.dupe(u8, value);
                 c.gpa.free(@field(cam, field));
