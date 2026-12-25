@@ -66,12 +66,13 @@ Release notes: [v0.1.0](docs/releases/v0.1.0.md),
 [v0.13.1](docs/releases/v0.13.1.md),
 [v0.13.2](docs/releases/v0.13.2.md),
 [v0.14.0](docs/releases/v0.14.0.md),
-[v0.14.1](docs/releases/v0.14.1.md),
-[v0.14.2](docs/releases/v0.14.2.md),
-[v0.14.3](docs/releases/v0.14.3.md),
-[v0.14.4](docs/releases/v0.14.4.md),
-[v0.14.5](docs/releases/v0.14.5.md), and
-[v0.14.6](docs/releases/v0.14.6.md).
+[v0.14.1](docs/releases/v0.14.1.md) (unpublished),
+[v0.14.2](docs/releases/v0.14.2.md) (unpublished),
+[v0.14.3](docs/releases/v0.14.3.md) (unpublished),
+[v0.14.4](docs/releases/v0.14.4.md) (unpublished),
+[v0.14.5](docs/releases/v0.14.5.md) (unpublished),
+[v0.14.6](docs/releases/v0.14.6.md) (unpublished), and
+[v0.14.7](docs/releases/v0.14.7.md).
 
 Measurements of memory and load, each with its version, for a PC and for the printer, are in
 [MEMORY.md](docs/MEMORY.md) and [PERFORMANCE.md](docs/PERFORMANCE.md). The
@@ -129,7 +130,7 @@ tests cover. They are not a new test on a physical printer.
   without its URLs, a sensor without a topic, and unknown option names.
 - `notify_sudo_alert` and `notify_cpu_throttled` are never sent. The
   [API table](docs/api/API_COVERAGE.md) gives the reasons.
-- v0.13.2 runs on an AD5M. v0.14.0 has not run on a printer. Updates from Feather's screen and a long print with heat are not tested.
+- v0.13.2 runs on an AD5M. v0.14.0 and later have not run on a printer. Updates from Feather's screen and a long print with heat are not tested.
 - Failed requests give Moonraker's status and text, with these exceptions:
   - Numbers and lists are refused where Moonraker turns them into text.
   - `printer.*` answers 503 instead of 404 before Klipper connects.
