@@ -214,47 +214,52 @@ pub const ServerInfo = struct {
 /// registry, e.g. in tests or dump-api).
 pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool, alloc: std.mem.Allocator) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
+    try obj.ensureTotalCapacity(alloc, 11);
 
-    try obj.put(alloc, "klippy_connected", .{ .bool = info.klippy_connected });
-    try obj.put(alloc, "klippy_state", .{ .string = info.klippy_state });
+    obj.putAssumeCapacity("klippy_connected", .{ .bool = info.klippy_connected });
+    obj.putAssumeCapacity("klippy_state", .{ .string = info.klippy_state });
 
-    var comps: std.json.Array = .init(alloc);
-    for (components) |c| try comps.append(.{ .string = c });
+    var comps: std.json.Array = try .initCapacity(alloc, components.len + info.loaded.count());
+    for (components) |c| comps.appendAssumeCapacity(.{ .string = c });
     var loaded = info.loaded.iterator();
-    while (loaded.next()) |c| try comps.append(.{ .string = @tagName(c) });
-    try obj.put(alloc, "components", .{ .array = comps });
+    while (loaded.next()) |c| comps.appendAssumeCapacity(.{ .string = @tagName(c) });
+    obj.putAssumeCapacity("components", .{ .array = comps });
 
-    var failures: std.json.Array = .init(alloc);
+    const failure_count = info.failed.count() + info.unknown.len;
+    var failures: std.json.Array = if (failure_count > 0) try .initCapacity(alloc, failure_count) else .init(alloc);
     var failed = info.failed.iterator();
-    while (failed.next()) |c| try failures.append(.{ .string = @tagName(c) });
-    for (info.unknown) |name| try failures.append(.{ .string = name });
-    try obj.put(alloc, "failed_components", .{ .array = failures });
-    var dirs: std.json.Array = .init(alloc);
-    if (info.directory_count > 0) {
-        for (info.directory_names[0..info.directory_count]) |d| try dirs.append(.{ .string = d });
-    } else {
-        for ([_][]const u8{ "config", "logs", "gcodes" }) |d| try dirs.append(.{ .string = d });
-    }
-    try obj.put(alloc, "registered_directories", .{ .array = dirs });
+    while (failed.next()) |c| failures.appendAssumeCapacity(.{ .string = @tagName(c) });
+    for (info.unknown) |name| failures.appendAssumeCapacity(.{ .string = name });
+    obj.putAssumeCapacity("failed_components", .{ .array = failures });
 
-    var warns: std.json.Array = .init(alloc);
+    var dirs: std.json.Array = try .initCapacity(alloc, if (info.directory_count > 0) info.directory_count else 3);
+    if (info.directory_count > 0) {
+        for (info.directory_names[0..info.directory_count]) |d| dirs.appendAssumeCapacity(.{ .string = d });
+    } else {
+        for ([_][]const u8{ "config", "logs", "gcodes" }) |d| dirs.appendAssumeCapacity(.{ .string = d });
+    }
+    obj.putAssumeCapacity("registered_directories", .{ .array = dirs });
+
+    var warns: std.json.Array = if (info.warnings.len > 0) try .initCapacity(alloc, info.warnings.len) else .init(alloc);
     for (info.warnings) |w| {
         const text = if (raw) try alloc.dupe(u8, w) else try std.mem.replaceOwned(u8, alloc, w, "\n", "<br/>");
-        try warns.append(.{ .string = text });
+        warns.appendAssumeCapacity(.{ .string = text });
     }
-    try obj.put(alloc, "warnings", .{ .array = warns });
+    obj.putAssumeCapacity("warnings", .{ .array = warns });
 
-    try obj.put(alloc, "websocket_count", .{ .integer = @intCast(websocket_count) });
-    try obj.put(alloc, "moonraker_version", .{ .string = build_options.moonraker_version });
-    var requirements: std.json.Array = .init(alloc);
+    obj.putAssumeCapacity("websocket_count", .{ .integer = @intCast(websocket_count) });
+    obj.putAssumeCapacity("moonraker_version", .{ .string = build_options.moonraker_version });
+
+    const missing_count = info.missing_requirements.count();
+    var requirements: std.json.Array = if (missing_count > 0) try .initCapacity(alloc, missing_count) else .init(alloc);
     var missing = info.missing_requirements.iterator();
-    while (missing.next()) |name| try requirements.append(.{ .string = @tagName(name) });
-    try obj.put(alloc, "missing_klippy_requirements", .{ .array = requirements });
+    while (missing.next()) |name| requirements.appendAssumeCapacity(.{ .string = @tagName(name) });
+    obj.putAssumeCapacity("missing_klippy_requirements", .{ .array = requirements });
 
-    var api_arr: std.json.Array = .init(alloc);
-    for (api_version) |v| try api_arr.append(.{ .integer = v });
-    try obj.put(alloc, "api_version", .{ .array = api_arr });
-    try obj.put(alloc, "api_version_string", .{ .string = api_version_string });
+    var api_arr: std.json.Array = try .initCapacity(alloc, api_version.len);
+    for (api_version) |v| api_arr.appendAssumeCapacity(.{ .integer = v });
+    obj.putAssumeCapacity("api_version", .{ .array = api_arr });
+    obj.putAssumeCapacity("api_version_string", .{ .string = api_version_string });
 
     return .{ .object = obj };
 }
@@ -330,7 +335,7 @@ fn scrubUrlCredential(alloc: std.mem.Allocator, val: []const u8) ![]const u8 {
 }
 
 fn redactedValue(alloc: std.mem.Allocator, option: []const u8, val: []const u8) ![]const u8 {
-    if (isCredentialOption(option)) return try alloc.dupe(u8, "********");
+    if (isCredentialOption(option)) return "********";
     return scrubUrlCredential(alloc, val);
 }
 
@@ -345,23 +350,36 @@ fn redactedValue(alloc: std.mem.Allocator, option: []const u8, val: []const u8) 
 /// Mirrors Moonraker's `_handle_config_request`, which returns every
 /// component's config section with per-component defaults.
 pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.ConfigParser, config_file_path: ?[]const u8) !std.json.Value {
-    var config_obj = (try std.json.parseFromSliceLeaky(std.json.Value, alloc, config_defaults, .{})).object;
+    const section_names: []const []const u8 = if (cfg) |c| try c.sectionNames(alloc) else &.{};
+    var config_obj: std.json.ObjectMap = .empty;
+    try config_obj.ensureTotalCapacity(alloc, config_defaults.len + section_names.len);
+    for (&config_defaults) |*sec| {
+        config_obj.putAssumeCapacity(sec.name, .{ .object = try buildDefaultSection(alloc, sec.fields) });
+    }
 
     // `orig`: raw config-file values as strings (before coercion).
     var orig_obj: std.json.ObjectMap = .empty;
-    try orig_obj.put(alloc, "DEFAULT", .{ .object = .empty });
-    var file_sections: std.json.Array = .init(alloc);
-    const section_defaults = (try std.json.parseFromSliceLeaky(std.json.Value, alloc, optional_section_defaults, .{})).object;
-    if (cfg) |c| for (try c.sectionNames(alloc)) |name| {
-        try file_sections.append(.{ .string = name });
+    try orig_obj.ensureTotalCapacity(alloc, 1 + section_names.len);
+    orig_obj.putAssumeCapacity("DEFAULT", .{ .object = .empty });
+    var file_sections: std.json.Array = if (section_names.len > 0) try .initCapacity(alloc, section_names.len) else .init(alloc);
+    if (cfg) |c| for (section_names) |name| {
+        file_sections.appendAssumeCapacity(.{ .string = name });
+        const option_names = try c.optionNames(name, alloc);
         var raw: std.json.ObjectMap = .empty;
+        if (option_names.len > 0) try raw.ensureTotalCapacity(alloc, option_names.len);
         // Moonraker coerces a configured value to the type its component reads.
-        var section: std.json.ObjectMap = if (config_obj.get(name) orelse section_defaults.get(if (std.mem.startsWith(u8, name, "webcam ")) "webcam " else name)) |defaults| try defaults.object.clone(alloc) else .empty;
+        // Mutate the freshly built default section in place when present to avoid cloning it.
+        const existing_ptr = config_obj.getPtr(name);
+        var section: std.json.ObjectMap = if (existing_ptr) |p| p.object else if (findOptionalSectionDefaults(name)) |fields|
+            try buildDefaultSection(alloc, fields)
+        else
+            .empty;
+        if (option_names.len > 0) try section.ensureTotalCapacity(alloc, section.count() + option_names.len);
         // Loopback is trusted only without the section (`App.setConfig`).
         if (std.mem.eql(u8, name, "authorization")) try section.put(alloc, "trusted_clients", .{ .array = .init(alloc) });
-        for (try c.optionNames(name, alloc)) |option| {
+        for (option_names) |option| {
             const value = try redactedValue(alloc, option, c.get(name, option) orelse continue);
-            try raw.put(alloc, option, .{ .string = value });
+            raw.putAssumeCapacity(option, .{ .string = value });
             // Null without a value, else a number.
             if (std.mem.eql(u8, option, "max_login_attempts") and std.mem.eql(u8, name, "authorization")) {
                 try section.put(alloc, option, try coerceStringToValue(alloc, value, .{ .integer = 0 }));
@@ -371,36 +389,45 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
             const text = if (std.mem.eql(u8, option, "refresh_window")) try std.mem.replaceOwned(u8, alloc, value, "-", ",") else value;
             try section.put(alloc, option, if (section.get(option)) |default| try coerceStringToValue(alloc, text, default) else .{ .string = value });
         }
-        try orig_obj.put(alloc, name, .{ .object = raw });
-        try config_obj.put(alloc, name, .{ .object = section });
+        orig_obj.putAssumeCapacity(name, .{ .object = raw });
+        if (existing_ptr) |p| {
+            p.object = section;
+        } else {
+            config_obj.putAssumeCapacity(name, .{ .object = section });
+        }
     };
 
     // Build `files` array (matches Moonraker's `get_file_sections`).
-    var files_arr: std.json.Array = .init(alloc);
     const parsed_files: []const config_mod.File = if (cfg) |c| c.files.items else &.{};
+    var files_arr: std.json.Array = if (parsed_files.len > 0 or config_file_path != null)
+        try .initCapacity(alloc, if (parsed_files.len > 0) parsed_files.len else 1)
+    else
+        .init(alloc);
     if (parsed_files.len == 0) {
         if (config_file_path) |path| try appendConfigFile(alloc, &files_arr, std.Io.Dir.path.basename(path), file_sections);
     } else {
         const main_dir = std.Io.Dir.path.dirname(parsed_files[0].path) orelse "";
         for (parsed_files) |file| {
-            var sections: std.json.Array = .init(alloc);
-            for (file.sections.items) |name| try sections.append(.{ .string = name });
+            var sections: std.json.Array = if (file.sections.items.len > 0) try .initCapacity(alloc, file.sections.items.len) else .init(alloc);
+            for (file.sections.items) |name| sections.appendAssumeCapacity(.{ .string = name });
             try appendConfigFile(alloc, &files_arr, relativeTo(main_dir, file.path), sections);
         }
     }
 
     var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "config", .{ .object = config_obj });
-    try obj.put(alloc, "orig", .{ .object = orig_obj });
-    try obj.put(alloc, "files", .{ .array = files_arr });
+    try obj.ensureTotalCapacity(alloc, 3);
+    obj.putAssumeCapacity("config", .{ .object = config_obj });
+    obj.putAssumeCapacity("orig", .{ .object = orig_obj });
+    obj.putAssumeCapacity("files", .{ .array = files_arr });
     return .{ .object = obj };
 }
 
 fn appendConfigFile(alloc: std.mem.Allocator, files: *std.json.Array, name: []const u8, sections: std.json.Array) !void {
     var file: std.json.ObjectMap = .empty;
-    try file.put(alloc, "filename", .{ .string = name });
-    try file.put(alloc, "sections", .{ .array = sections });
-    try files.append(.{ .object = file });
+    try file.ensureTotalCapacity(alloc, 2);
+    file.putAssumeCapacity("filename", .{ .string = name });
+    file.putAssumeCapacity("sections", .{ .array = sections });
+    files.appendAssumeCapacity(.{ .object = file });
 }
 
 /// `path` without the leading `dir`, or unchanged outside it.
@@ -411,17 +438,102 @@ fn relativeTo(dir: []const u8, path: []const u8) []const u8 {
     return path[root.len + 1 ..];
 }
 
+const DefaultValue = union(enum) {
+    null_val,
+    bool_val: bool,
+    int_val: i64,
+    float_val: f64,
+    string_val: []const u8,
+    string_array: []const []const u8,
+    int_array: []const i64,
+
+    fn toJson(self: DefaultValue, alloc: std.mem.Allocator) error{OutOfMemory}!std.json.Value {
+        return switch (self) {
+            .null_val => .null,
+            .bool_val => |b| .{ .bool = b },
+            .int_val => |i| .{ .integer = i },
+            .float_val => |f| .{ .float = f },
+            .string_val => |s| .{ .string = s },
+            .string_array => |items| blk: {
+                if (items.len == 0) break :blk .{ .array = .init(alloc) };
+                var arr = try std.json.Array.initCapacity(alloc, items.len);
+                for (items) |s| arr.appendAssumeCapacity(.{ .string = s });
+                break :blk .{ .array = arr };
+            },
+            .int_array => |items| blk: {
+                if (items.len == 0) break :blk .{ .array = .init(alloc) };
+                var arr = try std.json.Array.initCapacity(alloc, items.len);
+                for (items) |i| arr.appendAssumeCapacity(.{ .integer = i });
+                break :blk .{ .array = arr };
+            },
+        };
+    }
+};
+
+const DefaultField = struct {
+    key: []const u8,
+    value: DefaultValue,
+};
+
+const DefaultSection = struct {
+    name: []const u8,
+    fields: []const DefaultField,
+};
+
+fn buildDefaultSection(alloc: std.mem.Allocator, fields: []const DefaultField) error{OutOfMemory}!std.json.ObjectMap {
+    if (fields.len == 0) return .empty;
+    var map: std.json.ObjectMap = .empty;
+    try map.ensureTotalCapacity(alloc, fields.len);
+    for (fields) |f| {
+        map.putAssumeCapacity(f.key, try f.value.toJson(alloc));
+    }
+    return map;
+}
+
+fn findOptionalSectionDefaults(name: []const u8) ?[]const DefaultField {
+    const key = if (std.mem.startsWith(u8, name, "webcam ")) "webcam " else name;
+    for (&optional_section_defaults) |*sec| {
+        if (std.mem.eql(u8, sec.name, key)) return sec.fields;
+    }
+    return null;
+}
+
 /// Defaults of sections missing from `config_defaults`: Moonraker reports them
 /// only when the section is in the file. "webcam " is for `[webcam <name>]`.
-const optional_section_defaults =
-    \\{"octoprint_compat":{"enable_ufp":true,"flip_h":false,"flip_v":false,"rotate_90":false,
-    \\  "stream_url":"/webcam/?action=stream","webcam_enabled":true},
-    \\"update_manager":{"channel":null,"client_path":null,"client_repo":null,"enable_auto_refresh":false,
-    \\  "enable_packagekit":true,"enable_repo_debug":false,"enable_system_updates":true,"refresh_interval":168,
-    \\  "refresh_window":[0,5]},
-    \\"webcam ":{"aspect_ratio":"4:3","enabled":true,"flip_horizontal":false,"flip_vertical":false,"icon":"mdiWebcam",
-    \\  "location":"printer","rotation":0,"service":"mjpegstreamer","snapshot_url":"","target_fps":15,"target_fps_idle":5}}
-;
+const optional_section_defaults = [_]DefaultSection{
+    .{ .name = "octoprint_compat", .fields = &.{
+        .{ .key = "enable_ufp", .value = .{ .bool_val = true } },
+        .{ .key = "flip_h", .value = .{ .bool_val = false } },
+        .{ .key = "flip_v", .value = .{ .bool_val = false } },
+        .{ .key = "rotate_90", .value = .{ .bool_val = false } },
+        .{ .key = "stream_url", .value = .{ .string_val = "/webcam/?action=stream" } },
+        .{ .key = "webcam_enabled", .value = .{ .bool_val = true } },
+    } },
+    .{ .name = "update_manager", .fields = &.{
+        .{ .key = "channel", .value = .null_val },
+        .{ .key = "client_path", .value = .null_val },
+        .{ .key = "client_repo", .value = .null_val },
+        .{ .key = "enable_auto_refresh", .value = .{ .bool_val = false } },
+        .{ .key = "enable_packagekit", .value = .{ .bool_val = true } },
+        .{ .key = "enable_repo_debug", .value = .{ .bool_val = false } },
+        .{ .key = "enable_system_updates", .value = .{ .bool_val = true } },
+        .{ .key = "refresh_interval", .value = .{ .int_val = 168 } },
+        .{ .key = "refresh_window", .value = .{ .int_array = &.{ 0, 5 } } },
+    } },
+    .{ .name = "webcam ", .fields = &.{
+        .{ .key = "aspect_ratio", .value = .{ .string_val = "4:3" } },
+        .{ .key = "enabled", .value = .{ .bool_val = true } },
+        .{ .key = "flip_horizontal", .value = .{ .bool_val = false } },
+        .{ .key = "flip_vertical", .value = .{ .bool_val = false } },
+        .{ .key = "icon", .value = .{ .string_val = "mdiWebcam" } },
+        .{ .key = "location", .value = .{ .string_val = "printer" } },
+        .{ .key = "rotation", .value = .{ .int_val = 0 } },
+        .{ .key = "service", .value = .{ .string_val = "mjpegstreamer" } },
+        .{ .key = "snapshot_url", .value = .{ .string_val = "" } },
+        .{ .key = "target_fps", .value = .{ .int_val = 15 } },
+        .{ .key = "target_fps_idle", .value = .{ .int_val = 5 } },
+    } },
+};
 
 /// Component config defaults from the golden capture of a stock Moonraker (commit
 /// 73e8d79) started without Klippy, sorted as it serializes them.
@@ -429,33 +541,82 @@ const optional_section_defaults =
 /// `data_store` sizes are the history windows UIs read: 0 would make Mainsail's
 /// tempHistory empty and crash its init. `machine.provider` must match
 /// `MachineCtx.provider_name`.
-const config_defaults =
-    \\{"announcements":{"dev_mode":false,"enable_moonlight":true,"subscriptions":[]},
-    \\"authorization":{"cors_domains":[],"default_source":"moonraker","enable_api_key":true,"force_logins":false,
-    \\  "login_timeout":90,"max_login_attempts":null,"trusted_clients":["127.0.0.1"]},
-    \\"data_store":{"gcode_store_size":1000,"temperature_store_size":1200},
-    \\"database":{"database_path":null,"enable_database_debug":false},
-    \\"dbus_manager":{},
-    \\"extensions":{},
-    \\"file_manager":{"check_klipper_config_path":true,"config_path":null,"default_metadata_parser_timeout":20.0,
-    \\  "enable_config_write_access":true,"enable_inotify_warnings":true,"enable_object_processing":false,
-    \\  "enable_observer_warnings":true,"file_system_observer":"inotify","log_path":null,"queue_gcode_uploads":false},
-    \\"history":{},
-    \\"http_client":{},
-    \\"job_queue":{"automatic_transition":false,"job_transition_delay":0.01,"job_transition_gcode":"","load_on_startup":false},
-    \\"job_state":{},
-    \\"klippy_apis":{},
-    \\"machine":{"force_validation":false,"provider":"systemd_dbus","shutdown_action":"poweroff","sudo_password":null,
-    \\  "validate_config":true,"validate_service":true},
-    \\"proc_stats":{},
-    \\"secrets":{"secrets_path":null},
-    \\"server":{"enable_debug_logging":false,"host":"127.0.0.1","klippy_uds_address":"/tmp/klippy_uds",
-    \\  "max_upload_size":1024,"max_websocket_connections":50,"port":7125,"route_prefix":null,
-    \\  "ssl_certificate_path":null,"ssl_key_path":null,"ssl_port":7130,"use_xheaders":true},
-    \\"shell_command":{},
-    \\"template":{},
-    \\"webcam":{}}
-;
+const config_defaults = [_]DefaultSection{
+    .{ .name = "announcements", .fields = &.{
+        .{ .key = "dev_mode", .value = .{ .bool_val = false } },
+        .{ .key = "enable_moonlight", .value = .{ .bool_val = true } },
+        .{ .key = "subscriptions", .value = .{ .string_array = &.{} } },
+    } },
+    .{ .name = "authorization", .fields = &.{
+        .{ .key = "cors_domains", .value = .{ .string_array = &.{} } },
+        .{ .key = "default_source", .value = .{ .string_val = "moonraker" } },
+        .{ .key = "enable_api_key", .value = .{ .bool_val = true } },
+        .{ .key = "force_logins", .value = .{ .bool_val = false } },
+        .{ .key = "login_timeout", .value = .{ .int_val = 90 } },
+        .{ .key = "max_login_attempts", .value = .null_val },
+        .{ .key = "trusted_clients", .value = .{ .string_array = &.{"127.0.0.1"} } },
+    } },
+    .{ .name = "data_store", .fields = &.{
+        .{ .key = "gcode_store_size", .value = .{ .int_val = 1000 } },
+        .{ .key = "temperature_store_size", .value = .{ .int_val = 1200 } },
+    } },
+    .{ .name = "database", .fields = &.{
+        .{ .key = "database_path", .value = .null_val },
+        .{ .key = "enable_database_debug", .value = .{ .bool_val = false } },
+    } },
+    .{ .name = "dbus_manager", .fields = &.{} },
+    .{ .name = "extensions", .fields = &.{} },
+    .{ .name = "file_manager", .fields = &.{
+        .{ .key = "check_klipper_config_path", .value = .{ .bool_val = true } },
+        .{ .key = "config_path", .value = .null_val },
+        .{ .key = "default_metadata_parser_timeout", .value = .{ .float_val = 20.0 } },
+        .{ .key = "enable_config_write_access", .value = .{ .bool_val = true } },
+        .{ .key = "enable_inotify_warnings", .value = .{ .bool_val = true } },
+        .{ .key = "enable_object_processing", .value = .{ .bool_val = false } },
+        .{ .key = "enable_observer_warnings", .value = .{ .bool_val = true } },
+        .{ .key = "file_system_observer", .value = .{ .string_val = "inotify" } },
+        .{ .key = "log_path", .value = .null_val },
+        .{ .key = "queue_gcode_uploads", .value = .{ .bool_val = false } },
+    } },
+    .{ .name = "history", .fields = &.{} },
+    .{ .name = "http_client", .fields = &.{} },
+    .{ .name = "job_queue", .fields = &.{
+        .{ .key = "automatic_transition", .value = .{ .bool_val = false } },
+        .{ .key = "job_transition_delay", .value = .{ .float_val = 0.01 } },
+        .{ .key = "job_transition_gcode", .value = .{ .string_val = "" } },
+        .{ .key = "load_on_startup", .value = .{ .bool_val = false } },
+    } },
+    .{ .name = "job_state", .fields = &.{} },
+    .{ .name = "klippy_apis", .fields = &.{} },
+    .{ .name = "machine", .fields = &.{
+        .{ .key = "force_validation", .value = .{ .bool_val = false } },
+        .{ .key = "provider", .value = .{ .string_val = "systemd_dbus" } },
+        .{ .key = "shutdown_action", .value = .{ .string_val = "poweroff" } },
+        .{ .key = "sudo_password", .value = .null_val },
+        .{ .key = "validate_config", .value = .{ .bool_val = true } },
+        .{ .key = "validate_service", .value = .{ .bool_val = true } },
+    } },
+    .{ .name = "proc_stats", .fields = &.{} },
+    .{ .name = "secrets", .fields = &.{
+        .{ .key = "secrets_path", .value = .null_val },
+    } },
+    .{ .name = "server", .fields = &.{
+        .{ .key = "enable_debug_logging", .value = .{ .bool_val = false } },
+        .{ .key = "host", .value = .{ .string_val = "127.0.0.1" } },
+        .{ .key = "klippy_uds_address", .value = .{ .string_val = "/tmp/klippy_uds" } },
+        .{ .key = "max_upload_size", .value = .{ .int_val = 1024 } },
+        .{ .key = "max_websocket_connections", .value = .{ .int_val = 50 } },
+        .{ .key = "port", .value = .{ .int_val = 7125 } },
+        .{ .key = "route_prefix", .value = .null_val },
+        .{ .key = "ssl_certificate_path", .value = .null_val },
+        .{ .key = "ssl_key_path", .value = .null_val },
+        .{ .key = "ssl_port", .value = .{ .int_val = 7130 } },
+        .{ .key = "use_xheaders", .value = .{ .bool_val = true } },
+    } },
+    .{ .name = "shell_command", .fields = &.{} },
+    .{ .name = "template", .fields = &.{} },
+    .{ .name = "webcam", .fields = &.{} },
+};
 
 /// Coerce a string (parsed from config) to a JSON value matching the type of
 /// `default_val`. Mirrors Moonraker's per-component config coercion rules.

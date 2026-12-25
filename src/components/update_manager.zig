@@ -398,6 +398,8 @@ fn autoRefreshThread(ctx: *UpdateCtx) void {
     // startup does not fetch. Tests call `tickAutoRefresh` directly.
     while (!ctx.refresh_stop.isSet()) {
         if (sleep.untilStopped(io, .fromSeconds(3600), &ctx.refresh_stop)) break;
+        if (!ctx.auto_refresh) break;
+        if (ctx.busy.load(.acquire)) continue;
         const now = clock.wallSecondsInt(ctx.clock_io);
         const hour = localHour(now) catch |err| {
             std.log.warn("update refresh time unavailable: {}", .{err});

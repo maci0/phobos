@@ -101,8 +101,16 @@ pub fn filterObjectList(alloc: std.mem.Allocator, value: std.json.Value, hidden:
     if (hidden.len == 0 or value != .object) return value;
     const objects = value.object.get("objects") orelse return value;
     if (objects != .array) return value;
-    var kept: std.json.Array = .init(alloc);
-    for (objects.array.items) |item| if (item != .string or !contains(hidden, item.string)) try kept.append(item);
+    var has_hidden = false;
+    for (objects.array.items) |item| {
+        if (item == .string and contains(hidden, item.string)) {
+            has_hidden = true;
+            break;
+        }
+    }
+    if (!has_hidden) return value;
+    var kept: std.json.Array = try .initCapacity(alloc, objects.array.items.len);
+    for (objects.array.items) |item| if (item != .string or !contains(hidden, item.string)) kept.appendAssumeCapacity(item);
     return withField(alloc, value.object, "objects", .{ .array = kept });
 }
 
@@ -113,8 +121,18 @@ pub fn filterHiddenQuery(alloc: std.mem.Allocator, value: std.json.Value, hidden
     const status = value.object.get("status");
     const target = status orelse value;
     if (target != .object) return value;
+    const keys = target.object.keys();
+    var has_hidden = false;
+    for (keys) |name| {
+        if (contains(hidden, name)) {
+            has_hidden = true;
+            break;
+        }
+    }
+    if (!has_hidden) return value;
     var kept: std.json.ObjectMap = .empty;
-    for (target.object.keys(), target.object.values()) |name, fields| if (!contains(hidden, name)) try kept.put(alloc, name, fields);
+    try kept.ensureTotalCapacity(alloc, keys.len);
+    for (keys, target.object.values()) |name, fields| if (!contains(hidden, name)) kept.putAssumeCapacity(name, fields);
     return if (status == null) .{ .object = kept } else withField(alloc, value.object, "status", .{ .object = kept });
 }
 
@@ -133,12 +151,20 @@ fn withField(alloc: std.mem.Allocator, object: std.json.ObjectMap, key: []const 
 /// The params Klippy gets: those of the client without the transport keys.
 /// Klippy checks them, so an `objects/query` without `objects` gets its error.
 fn klippyParams(alloc: std.mem.Allocator, params: std.json.Value) !std.json.Value {
-    var sent: std.json.ObjectMap = .empty;
-    if (params == .object) {
-        try sent.ensureTotalCapacity(alloc, params.object.count());
-        for (params.object.keys(), params.object.values()) |key, value| {
-            if (!jsonrpc.isTransportKey(key)) sent.putAssumeCapacity(key, value);
+    if (params != .object) return .{ .object = .empty };
+    const keys = params.object.keys();
+    var has_transport = false;
+    for (keys) |key| {
+        if (jsonrpc.isTransportKey(key)) {
+            has_transport = true;
+            break;
         }
+    }
+    if (!has_transport) return params;
+    var sent: std.json.ObjectMap = .empty;
+    try sent.ensureTotalCapacity(alloc, keys.len);
+    for (keys, params.object.values()) |key, value| {
+        if (!jsonrpc.isTransportKey(key)) sent.putAssumeCapacity(key, value);
     }
     return .{ .object = sent };
 }

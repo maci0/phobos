@@ -593,6 +593,12 @@ pub fn injectTransportKeys(
     caller: Caller,
     identity: bool,
 ) error{OutOfMemory}!void {
+    const extra: usize = @as(usize, 1) +
+        @intFromBool(caller.transport == .WEBSOCKET and caller.connection_id != null) +
+        @intFromBool(identity and caller.user != null) +
+        @intFromBool(identity and caller.remote_ip != null) +
+        @intFromBool(caller.idempotency_key != null);
+    try obj.ensureTotalCapacity(alloc, obj.count() + extra);
     try obj.put(alloc, method_key, .{ .string = @tagName(verb) });
     if (caller.transport == .WEBSOCKET) if (caller.connection_id) |id| try obj.put(alloc, connection_key, .{ .integer = @intCast(id) });
     if (identity) {
@@ -720,7 +726,7 @@ pub const Dispatcher = struct {
                 // item below. A client could not tell an empty reply from the
                 // one to a batch of notifications.
                 if (items.items.len == 0) return invalidRequest(alloc, caller, .null, "empty batch");
-                var out: std.Io.Writer.Allocating = .init(alloc);
+                var out: std.Io.Writer.Allocating = try .initCapacity(alloc, 128);
                 defer out.deinit();
                 // An emergency stop does not wait for the items before it.
                 const stop = stopIndex(items.items);

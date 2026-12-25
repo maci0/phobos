@@ -620,7 +620,7 @@ pub const FileCtx = struct {
     /// `HistoryCtx.Files.metadata`. Runs under Core, so it never parses a file.
     pub fn gcodeMetadataErased(ctx: *anyopaque, arena: std.mem.Allocator, filename: []const u8) ?std.json.Value {
         const self: *FileCtx = @ptrCast(@alignCast(ctx));
-        return fileRecord(self, arena, resolveGcode(self, arena, filename) catch return null, .cached) catch null;
+        return fileRecord(self, arena, resolveGcode(self, arena, filename) catch return null, .cached, null) catch null;
     }
 
     /// Cache the metadata of a gcode file for `gcodeMetadataErased`. Call off Core.
@@ -630,7 +630,7 @@ pub const FileCtx = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const resolved = bus.core.run(io, resolveGcode, .{ self, arena.allocator(), filename }) catch return;
-        _ = fileRecord(self, arena.allocator(), resolved, .parse) catch |err| switch (err) {
+        _ = fileRecord(self, arena.allocator(), resolved, .parse, null) catch |err| switch (err) {
             error.MetadataNotAvailable => {},
             else => std.log.warn("no metadata of {s}: {}", .{ resolved.rel, err }),
         };
@@ -1521,7 +1521,7 @@ fn readDirectory(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: 
                     const record: anyerror!std.json.Value = if (ctx.cachedMetadata(alloc, child.abs, stat.size, mtimeSecs(stat))) |cached|
                         cached
                     else
-                        fileRecord(ctx, alloc, child, .parse);
+                        fileRecord(ctx, alloc, child, .parse, stat);
                     if (record) |metadata| {
                         var fields = metadata.object.iterator();
                         while (fields.next()) |field| try info.object.put(alloc, field.key_ptr.*, field.value_ptr.*);
@@ -1972,25 +1972,28 @@ fn resolveGcode(ctx: *const FileCtx, alloc: std.mem.Allocator, filename: []const
 
 /// The metadata of a gcode file with the last job that printed it. Needs no Core.
 fn metadataOf(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved) !std.json.Value {
-    return withLastJob(ctx, alloc, try fileRecord(ctx, alloc, resolved, .parse));
+    return withLastJob(ctx, alloc, try fileRecord(ctx, alloc, resolved, .parse, null));
 }
 
 /// The metadata of a gcode file from the cache. An uncached file is parsed, or
-/// has no metadata with `.cached`.
-fn fileRecord(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved, uncached: enum { cached, parse }) !std.json.Value {
+/// has no metadata with `.cached`. When `known_stat` is supplied, the caller
+/// already checked `cachedMetadata` for that `(size, mtime)`.
+fn fileRecord(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved, uncached: enum { cached, parse }, known_stat: ?std.Io.File.Stat) !std.json.Value {
     const io = try ctx.requireIo();
     const file = resolved.openFile(io, alloc) catch |err| return switch (accessError(err)) {
         error.NotFound => error.MetadataNotAvailable,
         else => |e| e,
     };
     defer file.close(io);
-    const st = try file.stat(io);
+    const st = known_stat orelse try file.stat(io);
     const mtime = mtimeSecs(st);
 
-    // Return the cached record if the file is unchanged (size + mtime). Avoids
-    // re-reading and re-parsing up to 512 KiB on every request.
-    if (ctx.cachedMetadata(alloc, resolved.abs, st.size, mtime)) |cached| return cached;
-    if (uncached == .cached) return error.MetadataNotAvailable;
+    if (known_stat == null) {
+        // Return the cached record if the file is unchanged (size + mtime). Avoids
+        // re-reading and re-parsing up to 512 KiB on every request.
+        if (ctx.cachedMetadata(alloc, resolved.abs, st.size, mtime)) |cached| return cached;
+        if (uncached == .cached) return error.MetadataNotAvailable;
+    }
 
     const value = try buildMetadata(io, ctx.gpa, alloc, file, st, resolved);
     ctx.cacheMetadata(resolved.abs, st.size, mtime, value);

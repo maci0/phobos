@@ -261,18 +261,20 @@ fn addQueryArgs(alloc: std.mem.Allocator, args: *std.json.ObjectMap, target: []c
 /// objects `{"objects":{"heater_bed":null,"toolhead":["position","status"]}}`.
 fn objectArgs(alloc: std.mem.Allocator, args: std.json.ObjectMap) error{OutOfMemory}!std.json.ObjectMap {
     var objects: std.json.ObjectMap = .empty;
+    if (args.count() > 0) try objects.ensureTotalCapacity(alloc, args.count());
     for (args.keys(), args.values()) |name, value| {
         if (value.string.len == 0) {
-            try objects.put(alloc, name, .null);
+            objects.putAssumeCapacity(name, .null);
             continue;
         }
         var fields: std.json.Array = .init(alloc);
         var parts = std.mem.splitScalar(u8, value.string, ',');
         while (parts.next()) |part| try fields.append(.{ .string = part });
-        try objects.put(alloc, name, .{ .array = fields });
+        objects.putAssumeCapacity(name, .{ .array = fields });
     }
     var wrapped: std.json.ObjectMap = .empty;
-    try wrapped.put(alloc, "objects", .{ .object = objects });
+    try wrapped.ensureTotalCapacity(alloc, 1);
+    wrapped.putAssumeCapacity("objects", .{ .object = objects });
     return wrapped;
 }
 
@@ -379,7 +381,10 @@ fn noRouteResponse(srv: *Server, path: []const u8, alloc: std.mem.Allocator) !Re
 
 /// Wrap a handler result as `{"result": <r>}`.
 fn wrapResult(alloc: std.mem.Allocator, result: std.json.Value) ![]const u8 {
-    return std.json.Stringify.valueAlloc(alloc, .{ .result = jv.StringifyValue{ .value = result } }, .{});
+    var out: Io.Writer.Allocating = try .initCapacity(alloc, 128);
+    errdefer out.deinit();
+    std.json.Stringify.value(.{ .result = jv.StringifyValue{ .value = result } }, .{}, &out.writer) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 /// GET /server/redirect. Moonraker's RedirectHandler without `cors_domains`
@@ -673,9 +678,15 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
 
         const alloc = arena.allocator();
 
-        // Copy head fields before reading the body: the body reader
-        // invalidates the string memory backing `req.head`.
-        const target = try alloc.dupe(u8, req.head.target);
+        // Copy head fields before reading the body or upgrading: the body
+        // reader invalidates the string memory backing `req.head`. Bodyless
+        // non-upgrade GET/HEAD requests never read a body, so borrow directly.
+        const has_body = req.head.transfer_encoding != .none or (req.head.content_length orelse 0) != 0;
+        const upgrade = if (reserved) .none else req.upgradeRequested();
+        const target = if (!has_body and upgrade == .none and (req.head.method == .GET or req.head.method == .HEAD))
+            req.head.target
+        else
+            try alloc.dupe(u8, req.head.target);
         const path = pathOf(target);
         // HEAD exists for file downloads only, as in Moonraker; std.http omits
         // the body.
@@ -690,7 +701,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         if (reserved and !is_jsonrpc and !(req.head.method == .POST and std.mem.eql(u8, path, "/printer/emergency_stop")))
             return refuseRequest(io, &req, alloc, headers, .service_unavailable, too_many_connections, target, creds, started_ns);
 
-        switch (if (reserved) .none else req.upgradeRequested()) {
+        switch (upgrade) {
             .websocket => |key| {
                 // /klippysocket is the bridge; any other path is the client
                 // socket. The session consumes the connection.
@@ -764,7 +775,6 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         // body forces a preflight cross-origin, defence in depth beside
         // the Origin guard above. GET/HEAD/OPTIONS and empty bodies pass;
         // curl-style clients that omit the header on an empty body still work.
-        const has_body = req.head.transfer_encoding != .none or (req.head.content_length orelse 0) != 0;
         if (has_body and is_jsonrpc and !contentTypeIs(creds.content_type, "application/json")) {
             return refuseRequest(io, &req, alloc, headers, .unsupported_media_type, "Unsupported Media Type", target, creds, started_ns);
         }

@@ -13,7 +13,11 @@ pub const StringifyValue = struct {
                 if (!stream.options.escape_unicode and !stream.options.emit_strings_as_arrays) {
                     const kind = classifyAscii(text);
                     if (kind == .plain) {
-                        try stream.print("\"{s}\"", .{text});
+                        try stream.beginWriteRaw();
+                        try stream.writer.writeByte('"');
+                        try stream.writer.writeAll(text);
+                        try stream.writer.writeByte('"');
+                        stream.endWriteRaw();
                         return;
                     }
                     if (text.len >= string_buffer_size and (kind == .needs_escape or std.unicode.utf8ValidateSlice(text))) {
@@ -30,9 +34,19 @@ pub const StringifyValue = struct {
             },
             .object => |object| {
                 try stream.beginObject();
+                const fast_keys = !stream.options.escape_unicode and !stream.options.emit_strings_as_arrays;
                 var it = object.iterator();
                 while (it.next()) |entry| {
-                    try stream.objectField(entry.key_ptr.*);
+                    const key = entry.key_ptr.*;
+                    if (fast_keys and classifyAscii(key) == .plain) {
+                        try stream.beginObjectFieldRaw();
+                        try stream.writer.writeByte('"');
+                        try stream.writer.writeAll(key);
+                        try stream.writer.writeByte('"');
+                        stream.endObjectFieldRaw();
+                    } else {
+                        try stream.objectField(key);
+                    }
                     try stream.write(StringifyValue{ .value = entry.value_ptr.* });
                 }
                 try stream.endObject();
@@ -148,17 +162,15 @@ fn classifyAscii(text: []const u8) AsciiKind {
     var has_escape = false;
     var offset: usize = 0;
     if (std.simd.suggestVectorLength(u8)) |width| {
-        if (text.len >= width) {
-            const Vector = @Vector(width, u8);
-            while (text.len - offset >= width) : (offset += width) {
-                const bytes: Vector = text[offset..][0..width].*;
-                if (@reduce(.Or, bytes >= @as(Vector, @splat(0x80)))) return .non_ascii;
-                if (!has_escape) {
-                    const special = (bytes < @as(Vector, @splat(0x20))) |
-                        (bytes == @as(Vector, @splat('"'))) |
-                        (bytes == @as(Vector, @splat('\\')));
-                    has_escape = @reduce(.Or, special);
-                }
+        const Vector = @Vector(width, u8);
+        while (text.len - offset >= width) : (offset += width) {
+            const bytes: Vector = text[offset..][0..width].*;
+            if (@reduce(.Or, bytes >= @as(Vector, @splat(0x80)))) return .non_ascii;
+            if (!has_escape) {
+                const special = (bytes < @as(Vector, @splat(0x20))) |
+                    (bytes == @as(Vector, @splat('"'))) |
+                    (bytes == @as(Vector, @splat('\\')));
+                has_escape = @reduce(.Or, special);
             }
         }
     }
@@ -543,19 +555,29 @@ pub fn getObj(v: std.json.Value, key: []const u8) ?std.json.ObjectMap {
     };
 }
 
+const rpc_initial_capacity = 128;
+
 /// `{"jsonrpc":"2.0","result":<result>,"id":<id>}`. Caller owns the bytes.
 pub fn successResponse(alloc: std.mem.Allocator, id: std.json.Value, result: std.json.Value) error{OutOfMemory}![]u8 {
-    return std.json.Stringify.valueAlloc(alloc, .{ .jsonrpc = "2.0", .result = StringifyValue{ .value = result }, .id = id }, .{});
+    var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, rpc_initial_capacity);
+    errdefer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    jw.write(.{ .jsonrpc = "2.0", .result = StringifyValue{ .value = result }, .id = id }) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
 }
 
 /// `{"jsonrpc":"2.0","error":{"code":<code>,"message":<message>},"id":<id>}`.
 /// Caller owns the bytes.
 pub fn errorResponse(alloc: std.mem.Allocator, id: std.json.Value, code: i64, message: []const u8) error{OutOfMemory}![]u8 {
-    return std.json.Stringify.valueAlloc(alloc, .{
+    var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, rpc_initial_capacity);
+    errdefer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    jw.write(.{
         .jsonrpc = "2.0",
         .@"error" = .{ .code = code, .message = message },
         .id = id,
-    }, .{});
+    }) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
 }
 
 /// Replace invalid UTF-8 sequences with U+FFFD so hand-built Value

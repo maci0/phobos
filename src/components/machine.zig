@@ -229,6 +229,8 @@ pub const MachineCtx = struct {
     service_action_replays: std.ArrayList(ServiceActionReplay) = .empty,
     /// Handle for the proc_stat timer thread, joined in deinit.
     proc_stat_thread: ?std.Thread = null,
+    /// Cached O_CLOEXEC handle to /proc/self/statm for single-pread idle ticks.
+    statm_file: ?std.Io.File = null,
     /// Rolling sample buffer for moonraker_stats (length `moonraker_stats_len`).
     moonraker_stats: [moonraker_stats_len]MoonrakerSample = @splat(.{}),
     moonraker_stats_head: usize = 0,
@@ -519,6 +521,10 @@ pub const MachineCtx = struct {
             th.join();
             self.proc_stat_thread = null;
         }
+        if (self.statm_file) |f| {
+            f.close(self.io orelse self.clock_io);
+            self.statm_file = null;
+        }
         self.io = null;
         self.conns = null;
         self.bus = null;
@@ -586,19 +592,35 @@ fn pollServicesForClients(self: *MachineCtx, io: std.Io) void {
     self.pollServices(arena.allocator()) catch |err| std.log.warn("service poll failed: {}", .{err});
 }
 
+/// Read RSS (kB) from `/proc/self/statm` with a single `pread` on a cached
+/// `O_CLOEXEC` descriptor and a stack buffer (no per-tick open/close or heap).
+fn readProcMem(self: *MachineCtx, io: std.Io) i64 {
+    const f = self.statm_file orelse blk: {
+        const opened = Dir.cwd().openFile(io, "/proc/self/statm", .{}) catch return 0;
+        self.statm_file = opened;
+        break :blk opened;
+    };
+    var buf: [128]u8 = undefined;
+    const n = f.readPositional(io, &.{buf[0..]}, 0) catch {
+        f.close(io);
+        self.statm_file = null;
+        return 0;
+    };
+    return parseProcMem(buf[0..n]);
+}
+
 /// Record this process's sample, then emit `notify_proc_stat_update` with it and
 /// the host readings. Without a client the host files are not read.
 fn emitProcStatUpdate(self: *MachineCtx, io: std.Io) !void {
     const bus = self.bus orelse return;
-    var arena = std.heap.ArenaAllocator.init(self.gpa);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const memory = if (readFile(io, alloc, "/proc/self/statm")) |txt| parseProcMem(txt) else 0;
-    const sample: MachineCtx.MoonrakerSample = .{ .time = clock.wallSeconds(io), .cpu_usage = procCpuUsage(self, io), .memory = memory };
+    const sample: MachineCtx.MoonrakerSample = .{ .time = clock.wallSeconds(io), .cpu_usage = procCpuUsage(self, io), .memory = readProcMem(self, io) };
     pushMoonrakerSample(self, io, sample);
     const clients = bus.conns.count(io);
     if (clients == 0) return;
+
+    var arena = std.heap.ArenaAllocator.init(self.gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     var event: std.json.ObjectMap = .empty;
     // The queue is only in the GET reply; the notification carries the newest sample.
@@ -644,7 +666,8 @@ fn refreshHostStats(self: *MachineCtx, io: std.Io, scratch: std.mem.Allocator) !
     errdefer next.arena.deinit();
     const alloc = next.arena.allocator();
     if (self.cpu_temp_path == null) self.cpu_temp_path = try cpuTempPath(self.gpa, io, "/sys/class/hwmon");
-    if (readFile(io, scratch, self.cpu_temp_path.?)) |txt| {
+    var temp_buf: [64]u8 = undefined;
+    if (Dir.cwd().readFile(io, self.cpu_temp_path.?, &temp_buf) catch null) |txt| {
         if (parseCpuTemp(txt)) |t| next.cpu_temp = .{ .float = t };
     }
     if (readFile(io, scratch, NET_DEV_PATH)) |txt| {

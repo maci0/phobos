@@ -206,6 +206,15 @@ fn formatRequest(alloc: std.mem.Allocator, method: []const u8, id: u64, params_j
     });
 }
 
+/// Format a JSON-RPC request frame into `buf`, returning null if it does not fit.
+fn formatRequestInto(buf: []u8, method: []const u8, id: u64, params_json: []const u8) ?[]u8 {
+    return std.mem.print(buf, "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"id\":\"{d}\",\"params\":{s}}}", .{
+        method,
+        id,
+        if (params_json.len == 0) "{}" else params_json,
+    }) catch null;
+}
+
 /// Copy `heaters.<field>` strings out of an `objects/query` result.
 /// `available_monitors: null` and a missing heaters object yield nothing.
 fn collectHeaterNames(result: std.json.Value, field: []const u8, alloc: std.mem.Allocator, out: *std.ArrayList([]const u8)) !void {
@@ -250,10 +259,10 @@ const FrameRoute = struct {
 fn serializeParams(alloc: std.mem.Allocator, params: std.json.Value) ![]const u8 {
     if (params == .null) return "";
     if (jv.exceedsDepth(params, jv.max_value_depth)) return error.InvalidParams;
-    var aw: std.Io.Writer.Allocating = .init(alloc);
+    var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 128);
     defer aw.deinit();
     var jw: std.json.Stringify = .{ .writer = &aw.writer };
-    try jw.write(params);
+    try jw.write(jv.StringifyValue{ .value = params });
     return aw.toOwnedSlice();
 }
 
@@ -799,8 +808,14 @@ pub const KlippyCtx = struct {
     /// Returns the gpa-owned response frame.
     fn handshakeRequest(self: *KlippyCtx, io: std.Io, method: []const u8, params_json: []const u8) ![]u8 {
         const id = self.nextId(io);
-        const frame = try formatRequest(self.gpa, method, id, params_json);
-        defer self.gpa.free(frame);
+        var frame_buf: [512]u8 = undefined;
+        var heap_frame: ?[]u8 = null;
+        defer if (heap_frame) |f| self.gpa.free(f);
+        const frame = formatRequestInto(&frame_buf, method, id, params_json) orelse blk: {
+            const f = try formatRequest(self.gpa, method, id, params_json);
+            heap_frame = f;
+            break :blk f;
+        };
         try self.writeFrame(io, frame);
         for (0..handshake_max_frames) |_| {
             const payload = try self.readFrame();
@@ -1215,8 +1230,14 @@ pub const KlippyCtx = struct {
             noteKlippyLatency(io, method, id, started_ns);
         }
 
-        const frame = try formatRequest(alloc, method, id, params_json);
-        defer alloc.free(frame);
+        var frame_buf: [512]u8 = undefined;
+        var heap_frame: ?[]u8 = null;
+        defer if (heap_frame) |f| alloc.free(f);
+        const frame = formatRequestInto(&frame_buf, method, id, params_json) orelse blk: {
+            const f = try formatRequest(alloc, method, id, params_json);
+            heap_frame = f;
+            break :blk f;
+        };
         {
             if (options.release) |core| core.unlock(io);
             defer if (options.release) |core| core.lock(io);
@@ -1476,8 +1497,15 @@ pub const KlippyCtx = struct {
         const io = self.io orelse return error.KlippyDisconnected;
         const params_json = try serializeParams(alloc, params);
         defer if (params_json.len > 0) alloc.free(params_json);
-        const frame = try formatRequest(alloc, method, self.nextId(io), params_json);
-        defer alloc.free(frame);
+        var frame_buf: [512]u8 = undefined;
+        var heap_frame: ?[]u8 = null;
+        defer if (heap_frame) |f| alloc.free(f);
+        const id = self.nextId(io);
+        const frame = formatRequestInto(&frame_buf, method, id, params_json) orelse blk: {
+            const f = try formatRequest(alloc, method, id, params_json);
+            heap_frame = f;
+            break :blk f;
+        };
         try self.writeFrame(io, frame);
     }
 

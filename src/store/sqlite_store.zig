@@ -65,9 +65,9 @@ pub const SqliteStore = struct {
         /// The record ?2 and those below it: '0' is the character after '/'.
         const path_records = "namespace=?1 AND key>=?2 AND key<?2||'0' AND (key=?2 OR key>?2||'/')";
         /// Canonical keys are hex with at least 6 digits, so numeric order is
-        /// (length, text). The flag reads only the first value byte, never a
-        /// whole record.
-        const page_keys = "SELECT key, (hex(substr(value,1,1))='7B' AND length(value) >= 2) FROM namespace_store WHERE namespace='history' ORDER BY ";
+        /// (length, text). Selecting value inline avoids N+1 point lookups on
+        /// every history page.
+        const page_keys = "SELECT key, value FROM namespace_store WHERE namespace='history' ORDER BY ";
         const page_ids = "SELECT job_id FROM job_history WHERE job_id >= 0 AND NOT EXISTS " ++
             "(SELECT 1 FROM namespace_store WHERE namespace='history' AND key=printf('%06llX',job_history.job_id)) ORDER BY job_id ";
 
@@ -648,9 +648,18 @@ pub const SqliteStore = struct {
         return .{ .object = obj };
     }
 
-    /// Select the page's job ids first, then decode only those jobs. A KV key
-    /// or value outside the canonical shape returns null, and the caller reads
-    /// the whole namespace instead.
+    fn canonicalHistoryId(key: []const u8, raw: []const u8) ?u64 {
+        const id = std.fmt.parseInt(u64, key, 16) catch return null;
+        var canonical: [16]u8 = undefined;
+        if (!std.mem.eql(u8, key, std.mem.print(&canonical, "{X:0>6}", .{id}) catch unreachable)) return null;
+        if (raw.len < 2 or raw[0] != '{') return null;
+        return id;
+    }
+
+    /// Walk canonical history rows in page order, decoding selected KV values
+    /// inline from the same scan instead of issuing N+1 point lookups. A KV
+    /// key or value outside the canonical shape returns null, and the caller
+    /// reads the whole namespace instead.
     pub fn getHistoryPage(self: *SqliteStore, arena: std.mem.Allocator, page: ds.HistoryPage) Error!?[]ds.HistoryJob {
         self.lockRmw();
         defer self.unlockRmw();
@@ -665,39 +674,53 @@ pub const SqliteStore = struct {
         const limit = if (page.limit > 0) std.math.lossyCast(usize, page.limit) else std.math.maxInt(usize);
         // Neither source can contribute an id past this many to the page.
         const bound = start +| limit;
-        var jobs: std.ArrayList(Job) = .empty;
-        // Open until the page is read: each record would otherwise start and
-        // end a read transaction of its own.
+        // Open until the page is read: in the merged job_history path, each
+        // record lookup would otherwise start and end a read transaction of its own.
         const keys = try self.cachedStmt(if (page.ascending) .history_keys_asc else .history_keys_desc);
         defer resetStmt(keys);
+        if (!try self.hasTable("job_history")) {
+            var result: std.ArrayList(ds.HistoryJob) = .empty;
+            var idx: usize = 0;
+            while (idx < bound) : (idx += 1) {
+                switch (c.sqlite3_step(keys)) {
+                    c.SQLITE_ROW => {},
+                    c.SQLITE_DONE => break,
+                    else => return Error.BackendError,
+                }
+                const key = colBytes(keys, 0);
+                const raw = colBytes(keys, 1);
+                if (canonicalHistoryId(key, raw) == null) return null;
+                if (idx < start) continue;
+                try result.append(arena, .{
+                    .key = try arena.dupe(u8, key),
+                    .val = try decodeRecord(arena, raw),
+                });
+            }
+            return try result.toOwnedSlice(arena);
+        }
+        var jobs: std.ArrayList(Job) = .empty;
         while (jobs.items.len < bound) {
             switch (c.sqlite3_step(keys)) {
                 c.SQLITE_ROW => {},
                 c.SQLITE_DONE => break,
                 else => return Error.BackendError,
             }
-            const key = colBytes(keys, 0);
-            const id = std.fmt.parseInt(u64, key, 16) catch return null;
-            var canonical: [16]u8 = undefined;
-            if (!std.mem.eql(u8, key, std.mem.print(&canonical, "{X:0>6}", .{id}) catch unreachable)) return null;
-            if (c.sqlite3_column_int64(keys, 1) == 0) return null;
+            const id = canonicalHistoryId(colBytes(keys, 0), colBytes(keys, 1)) orelse return null;
             try jobs.append(arena, .{ .id = id, .from_kv = true });
         }
-        if (try self.hasTable("job_history")) {
-            if (jobs.items.len == 0) return try self.tablePage(arena, page);
-            const from_kv = jobs.items.len;
-            const stmt = try self.cachedStmt(if (page.ascending) .table_ids_asc else .table_ids_desc);
-            defer resetStmt(stmt);
-            while (jobs.items.len - from_kv < bound) {
-                switch (c.sqlite3_step(stmt)) {
-                    c.SQLITE_ROW => {},
-                    c.SQLITE_DONE => break,
-                    else => return Error.BackendError,
-                }
-                try jobs.append(arena, .{ .id = @intCast(c.sqlite3_column_int64(stmt, 0)), .from_kv = false });
+        if (jobs.items.len == 0) return try self.tablePage(arena, page);
+        const from_kv = jobs.items.len;
+        const stmt = try self.cachedStmt(if (page.ascending) .table_ids_asc else .table_ids_desc);
+        defer resetStmt(stmt);
+        while (jobs.items.len - from_kv < bound) {
+            switch (c.sqlite3_step(stmt)) {
+                c.SQLITE_ROW => {},
+                c.SQLITE_DONE => break,
+                else => return Error.BackendError,
             }
-            std.mem.sortUnstable(Job, jobs.items, page.ascending, Job.before);
+            try jobs.append(arena, .{ .id = @intCast(c.sqlite3_column_int64(stmt, 0)), .from_kv = false });
         }
+        std.mem.sortUnstable(Job, jobs.items, page.ascending, Job.before);
         const from = @min(start, jobs.items.len);
         const selected = jobs.items[from..][0..@min(limit, jobs.items.len - from)];
         const result = try arena.alloc(ds.HistoryJob, selected.len);

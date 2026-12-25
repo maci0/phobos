@@ -806,8 +806,9 @@ fn prepareRefreshWait(self: *AnnouncementsCtx, next_refresh: i96) i96 {
 
 fn announcementsRefreshTimerThread(self: *AnnouncementsCtx) void {
     const io = self.io orelse return;
-    const interval = UPDATE_CHECK_TIME * std.time.ns_per_s;
-    var next_refresh = std.Io.Clock.awake.now(self.clock_io).nanoseconds + interval;
+    const base_ms = UPDATE_CHECK_TIME * std.time.ms_per_s;
+    var next_refresh = std.Io.Clock.awake.now(self.clock_io).nanoseconds +
+        @as(i96, sleep.jitterBackoffMs(self.clock_io, base_ms)) * std.time.ns_per_ms;
     while (!self.refresh_stop.isSet()) {
         const deadline = self.bus.core.run(io, prepareRefreshWait, .{ self, next_refresh });
         self.refresh_wake.waitTimeout(io, .{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline } } }) catch |err| switch (err) {
@@ -816,16 +817,20 @@ fn announcementsRefreshTimerThread(self: *AnnouncementsCtx) void {
         };
         if (self.refresh_stop.isSet()) return;
 
+        const wake_due = clock.wallSecondsInt(self.clock_io) >= self.wake_at.load(.monotonic);
+        const now = std.Io.Clock.awake.now(self.clock_io).nanoseconds;
+        const refresh_due = now >= next_refresh;
+        if (!wake_due and !refresh_due) continue;
+
         // Arena for one cycle. smp_allocator is thread-safe.
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
-        if (clock.wallSecondsInt(self.clock_io) >= self.wake_at.load(.monotonic)) {
+        if (wake_due) {
             self.bus.core.run(io, checkWakes, .{ self, arena.allocator() }) catch |err|
                 std.log.warn("announcement wake check failed: {}", .{err});
         }
-        const now = std.Io.Clock.awake.now(self.clock_io).nanoseconds;
-        if (now < next_refresh) continue;
-        next_refresh = now + interval;
+        if (!refresh_due) continue;
+        next_refresh = now + @as(i96, sleep.jitterBackoffMs(self.clock_io, base_ms)) * std.time.ns_per_ms;
         self.bus.core.run(io, refreshAll, .{ self, arena.allocator() });
     }
 }
