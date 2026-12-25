@@ -75,6 +75,44 @@ fn lineNumber(text: []const u8, offset: usize) usize {
     return number;
 }
 
+/// The lines of a file. Moonraker splits a config file with `str.splitlines`,
+/// which also ends a line at the rarer separators. Blank lines may be added.
+const Lines = struct {
+    text: []const u8,
+    /// Split at LF and CR only, as `configparser` alone does.
+    plain: bool,
+    index: ?usize = 0,
+
+    fn next(self: *Lines) ?[]const u8 {
+        const start = self.index orelse return null;
+        var i = start;
+        while (i < self.text.len) {
+            const size = self.separator(self.text[i..]);
+            if (size > 0) {
+                self.index = i + size;
+                return self.text[start..i];
+            }
+            i += unicode_case.firstCodepointLen(self.text[i..]);
+        }
+        self.index = null;
+        return self.text[start..];
+    }
+
+    /// Length of the separator that `rest` starts with, or 0.
+    fn separator(self: Lines, rest: []const u8) usize {
+        return switch (rest[0]) {
+            '\n', '\r' => 1,
+            0x0b, 0x0c, 0x1c...0x1e => if (self.plain) 0 else 1,
+            0xc2, 0xe2 => {
+                if (self.plain) return 0;
+                for ([_][]const u8{ "\u{85}", "\u{2028}", "\u{2029}" }) |s| if (std.mem.startsWith(u8, rest, s)) return s.len;
+                return 0;
+            },
+            else => 0,
+        };
+    }
+};
+
 // --- ConfigParser ---
 
 /// True when the text contains x/X: std.fmt.parseFloat would read a
@@ -249,8 +287,7 @@ pub const ConfigParser = struct {
             section_options.deinit(self.alloc);
         }
 
-        // Python's universal newlines: LF, CR LF or CR. Blank lines are skipped.
-        var lines = std.mem.splitAny(u8, text, "\r\n");
+        var lines: Lines = .{ .text = text, .plain = !self.process_includes };
         while (lines.next()) |raw_line| {
             const place: Place = .{ .file = base_file, .text = text, .line = raw_line };
             // Expand tabs (4-space stops — Moonraker uses expandtabs(4)).
@@ -270,7 +307,8 @@ pub const ConfigParser = struct {
 
             const processed = if (self.inline_comments) stripInlineComment(line_exp) else line_exp;
 
-            const line_indent = std.mem.findNone(u8, processed, " ") orelse processed.len;
+            const margin = processed.len - unicode_case.trimStartWhere(processed, unicode_case.isWhitespace).len;
+            const line_indent = unicode_case.codepointCount(processed[0..margin]);
 
             // Multi-line continuation: more indented than the key line.
             if (current_key != null and line_indent > current_indent) {
@@ -322,7 +360,8 @@ pub const ConfigParser = struct {
                     return ConfigError.OutOfMemory;
                 };
 
-                current_section = try self.getOrCreateSection(sec_name);
+                // `configparser` reads up to the last bracket: [power relay[1]].
+                current_section = try self.getOrCreateSection(unicode_case.trim(stripped[1..std.mem.findScalarLast(u8, stripped, ']').?]));
                 if (base_file != null)
                     self.files.items[file_index].sections.append(self.alloc, current_section.?) catch return ConfigError.OutOfMemory;
                 current_indent = 0;
@@ -1136,6 +1175,41 @@ test "files lists every file with its sections" {
     try std.testing.expectStringEndsWith(p.files.items[1].path, "/b.cfg");
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "a", "c" }), p.files.items[0].sections.items);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "b", "a" }), p.files.items[1].sections.items);
+}
+
+test "parse: lines, margins and names as in Moonraker" {
+    var p = ConfigParser.init(std.testing.allocator);
+    defer p.deinit();
+    try p.parseString("[power relay[1]] x\na: 1\n\u{a0}\u{a0}two\n\u{2003}three\nb: 1\u{85}c: 2\x0cd: 3\u{2028}e: \x1c 4\nf: \u{e2}\u{c2}\n");
+    for ([_][2][]const u8{ .{ "a", "1\ntwo\nthree" }, .{ "b", "1" }, .{ "c", "2" }, .{ "d", "3" }, .{ "e", "\n4" }, .{ "f", "\u{e2}\u{c2}" } }) |case|
+        try std.testing.expectEqualStrings(case[1], p.get("power relay[1]", case[0]).?);
+
+    var plain = ConfigParser.init(std.testing.allocator);
+    defer plain.deinit();
+    plain.process_includes = false;
+    try plain.parseString("[a]\nx: 1\x0cy: 2\u{2028}\n");
+    try std.testing.expectEqualStrings("1\x0cy: 2", plain.get("a", "x").?);
+}
+
+test "fuzz Lines: the parts and their separators make up the text" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const parts = [_][]const u8{ "a", "\n", "\r", "\x0b", "\x1e", "\u{85}", "\u{2028}", "\u{2027}", "\u{e9}" };
+            var buf: [64]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            for (0..smith.valueRangeAtMostWithHash(u8, 0, 20, 0)) |_|
+                w.writeAll(parts[smith.valueRangeAtMostWithHash(u8, 0, parts.len - 1, 1)]) catch unreachable;
+            const text = w.buffered();
+            var lines: Lines = .{ .text = text, .plain = false };
+            var end: usize = 0;
+            while (lines.next()) |line| {
+                try std.testing.expectEqual(@intFromPtr(text.ptr) + end, @intFromPtr(line.ptr));
+                for (parts[1..7]) |s| try std.testing.expectEqual(null, std.mem.find(u8, line, s));
+                end = lines.index orelse text.len;
+            }
+            try std.testing.expectEqual(text.len, end);
+        }
+    }.run, .{});
 }
 
 test "refuse names the section and option, out of memory stays unnamed" {
