@@ -3896,3 +3896,13 @@ improvements, and shared helpers (-5 net prod LoC overall, -71 in `src/component
 Binary size: 6,808,232 bytes (-36,480 B vs v0.14.0). ReleaseSafe tests: 2,687 passed,
 2 skipped (real Klippy, ffmpeg), 0 failed; 516 fuzz tests. API coverage: 100% on both
 profiles. Not run on a printer.
+
+## 2026-12-25: release 0.14.3
+
+Commit `ec52f88` replaced per-request config default JSON parsing with comptime tables in
+`server/methods.zig`, eliminated N+1 queries in `SqliteStore.getHistoryPage` (51 → 1), kept
+one `O_CLOEXEC` `/proc/self/statm` handle in `machine.zig` (10 s idle syscalls: 73 → 13 → 7,
+-90.4%; kernel time: 2.064 → 0.322 ms, -84.4%), stack-formatted Klippy RPC frames, and added
+raw ASCII JSON encoding and zero-alloc `printer.zig` fast scans. ReleaseSafe tests: 2,687
+passed, 2 skipped (real Klippy, ffmpeg), 0 failed; 516 fuzz tests. API coverage: 100% on
+both profiles. Not run on a printer.
