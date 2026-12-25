@@ -122,8 +122,9 @@ code and fixture coverage, not a new physical-printer conformance run.
   HTTP power device without its URLs, a sensor without a topic, and unknown option names.
 - `notify_sudo_alert` and `notify_cpu_throttled` are never sent. The reasons are in the
   [API table](docs/api/API_COVERAGE.md).
-- v0.13.1 runs on an AD5M. A reboot of the printer, Feather updates and a long print
-  are not tested.
+- Commit `8d82b3a` runs on an AD5M. Updates from Feather's screen and a long print with
+  heat are not tested. HTTPS requests to an IPv6 address fail, and some error texts are
+  shorter than Moonraker's.
 
 Hardware-specific behavior still needs verification on the configured devices.
 Unit, loopback, pseudo-terminal and temporary-filesystem fixtures do not replace

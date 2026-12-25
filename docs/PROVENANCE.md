@@ -3594,3 +3594,53 @@ Every request was answered, no status update came before a subscribe reply, and 
 client received updates after it. v0.13.0 had shown no early update in 202 tries either,
 so this does not prove the fix; the end-to-end test does. The physical tests were not
 repeated.
+
+## 2026-12-25: more tests on the AD5M and five fixes
+
+The owner asked for more tests on the printer and for fixes of what they find. The
+printer had just been switched on, and v0.13.1 was running.
+
+Found and fixed:
+
+- `.css` and `.svg` files were sent as `application/octet-stream` with `nosniff`, so
+  browsers refused the custom themes of Fluidd and Mainsail. Downloads now name the type
+  of known files. HTML and JavaScript do not get one.
+- `server.files.list` took 1.1 to 1.3 s. The gcodes root of this printer is `/data`, and
+  the listing walked the excluded `.mod` tree before leaving it out. It no longer enters
+  excluded directories and takes 12 to 31 ms.
+- `server.webcams.test` called both Forge-X cameras unreachable. Port 80 is an IPv6
+  socket, and Zig's HTTP client refuses `[::1]` as a host name. Plain HTTP requests to
+  IPv6 addresses now work, for Spoolman and power devices too. HTTPS to such an address
+  still fails.
+- Creating a folder that exists and deleting one with content both said "Invalid
+  params". They now say "File exists" and "Directory not empty".
+- `/server/files/klippy.log` and `/server/files/moonraker.log`, which Fluidd and Mainsail
+  offer as log downloads, returned 400. They now return Klipper's log and phobos's own.
+
+Tested without a fault:
+
+- phobos started with the printer and was ready together with Klipper after 18 s. The
+  clock then jumped by 4 h 40 min.
+- A job of cold moves ran to its end in 27.6 min. For 14 minutes of it, four clients and
+  6,130 requests gave no error and no reply over 0.33 s. An earlier minute had one 7 s
+  pause for all clients. It did not come back, and its cause is not known.
+- Broken HTTP and WebSocket input, 40 half-open connections, 30 aborted subscriptions, an
+  aborted upload and a 20 MB upload during the job: clean refusals, no open file left
+  over, peak RSS 11,272 KiB.
+- Moonraker from Forge-X ran next to phobos with its own data directory. About 100
+  answers were compared by status and fields. Besides the logs above, the differences
+  were numbers without `.0`, shorter error texts, and 404 where Moonraker answers 400 for
+  a missing file.
+- Metadata of the five real G-code files matched Moonraker's parser, except for the
+  missing 32x32 image and the estimated time, which Moonraker reads as 0.
+- Fluidd was updated from v1.38.2 to v1.39.0 and rolled back. Its files equaled those
+  before. The version kept for a rollback is now v1.39.0 instead of v1.38.1.
+- Users, tokens, webcams, the database, the job queue, file operations, a Klipper restart
+  (8.4 s) and the pages of both web interfaces.
+
+The build of commit `8d82b3a` runs on the printer in place of v0.13.1 and still calls
+itself 0.13.1. The fixes were checked there, and the log downloads and both themes in a
+browser or by request. Settings, history and webcams were unchanged. All CI jobs passed
+for that commit. The changes are not in a release. Feather's own update screen and a
+long print with heat were not tested. The test job and its file were deleted; the
+history totals still count the job.
