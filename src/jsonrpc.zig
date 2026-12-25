@@ -135,6 +135,9 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.Forbidden => .{ .forbidden, "Forbidden" },
         // file_manager.py _handle_operation_check.
         error.FileInUse => .{ .forbidden, "File currently in use" },
+        // os.mkdir, os.rmdir and shutil refusals.
+        error.FileExists => .{ .bad_request, "File exists" },
+        error.DirNotEmpty => .{ .bad_request, "Directory not empty" },
         error.SourceNotRemoved => .{ .internal_server_error, "The copy is complete, but the source could not be removed" },
         error.NotFound => .{ .not_found, "Not Found" },
         // file_manager.py get_file_metadata.
@@ -1288,6 +1291,12 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(@as(i64, 429), (try errorReply(error.TooManyAttempts, .null, a)).rpc_code);
     try std.testing.expectEqual(@as(i64, 429), (try errorReply(error.TooManyJobs, .null, a)).rpc_code);
     try std.testing.expectEqual(@as(i64, 400), (try errorReply(error.InvalidParams, .null, a)).rpc_code);
+    const exists = try errorReply(error.FileExists, .null, a);
+    try std.testing.expectEqual(std.http.Status.bad_request, exists.status);
+    try std.testing.expectEqualStrings("File exists", exists.message);
+    const not_empty = try errorReply(error.DirNotEmpty, .null, a);
+    try std.testing.expectEqual(std.http.Status.bad_request, not_empty.status);
+    try std.testing.expectEqualStrings("Directory not empty", not_empty.message);
     try std.testing.expectEqual(@as(i64, 503), (try errorReply(error.KlippyDisconnected, .null, a)).rpc_code);
     const lost = try errorReply(error.KlippyConnectionLost, .null, a);
     try std.testing.expectEqual(@as(i64, 503), lost.rpc_code);

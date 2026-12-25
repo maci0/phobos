@@ -1077,7 +1077,8 @@ fn accessError(err: anyerror) anyerror {
     return switch (err) {
         error.FileNotFound, error.NotDir => error.NotFound,
         error.SymLinkLoop, error.AccessDenied, error.PermissionDenied => error.Forbidden,
-        error.NameTooLong, error.BadPathName, error.DirNotEmpty, error.PathAlreadyExists => error.InvalidParams,
+        error.NameTooLong, error.BadPathName => error.InvalidParams,
+        error.PathAlreadyExists => error.FileExists,
         else => err,
     };
 }
@@ -1577,9 +1578,9 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
                 return buildNotifyInfo(io, alloc, recorded, target.root, target.rel, target.abs, null);
             }
         }
-        if (copies_tree and dst_kind != .missing) return error.InvalidParams;
+        if (copies_tree and dst_kind != .missing) return error.FileExists;
     } else if (dst_kind == .dir and try resolvedKind(io, alloc, target) != .missing) {
-        return error.InvalidParams; // shutil.move never overwrites inside a directory
+        return error.FileExists; // shutil.move never overwrites inside a directory
     }
 
     var action: []const u8 = undefined;
@@ -1633,7 +1634,7 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
 /// source. Call under Core, which is released during the copy.
 fn moveByCopy(ctx: *const FileCtx, io: std.Io, alloc: std.mem.Allocator, source: Resolved, target: Resolved, source_parent: Resolved.Parent, target_parent: Resolved.Parent, kind: StatKind) !void {
     if (kind == .dir) {
-        if (try resolvedKind(io, alloc, target) != .missing) return error.InvalidParams;
+        if (try resolvedKind(io, alloc, target) != .missing) return error.FileExists;
         errdefer target_parent.dir.deleteTree(io, target_parent.name) catch |cleanup|
             std.log.warn("partial copy {s} left behind: {s}", .{ target.rel, @errorName(cleanup) });
         try ctx.outsideCore(io, copyTree, .{ io, alloc, source, target });
@@ -3331,7 +3332,7 @@ test "handlePostDirectory: mkdir then notify info shape" {
     try testing.expectEqual(StatKind.dir, tr.exists("gcodes/newdir"));
 
     // os.mkdir semantics: no parents, no existing entry.
-    try testing.expectError(error.InvalidParams, handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/newdir\"}"), a));
+    try testing.expectError(error.FileExists, handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/newdir\"}"), a));
     try testing.expectError(error.InvalidParams, handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/missing/child\"}"), a));
     try testing.expectEqual(StatKind.missing, tr.exists("gcodes/missing"));
 }
@@ -3353,7 +3354,7 @@ test "handlePostDirectory: keyed retry of applied mkdir succeeds, unkeyed still 
     try testing.expectEqualStrings("keyed", retry.object.get("item").?.object.get("path").?.string);
     try testing.expectEqual(StatKind.dir, tr.exists("gcodes/keyed"));
     // A different key is a new logical mkdir: existing entry still errors.
-    try testing.expectError(error.InvalidParams, handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/keyed\",\"_idempotency_key\":\"mk2\"}"), a));
+    try testing.expectError(error.FileExists, handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/keyed\",\"_idempotency_key\":\"mk2\"}"), a));
     // Same key, different path: not a replay of mk1.
     const other = try handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/other\",\"_idempotency_key\":\"mk1\"}"), a);
     try testing.expectEqualStrings("other", other.object.get("item").?.object.get("path").?.string);
@@ -3497,7 +3498,7 @@ test "handleDeleteDirectory: rmdir empty and force recursive" {
     const r1 = try handleDeleteDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/empty\"}"), a);
     try testing.expectEqualStrings("delete_dir", r1.object.get("action").?.string);
 
-    try testing.expectError(error.InvalidParams, handleDeleteDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/full\"}"), a));
+    try testing.expectError(error.DirNotEmpty, handleDeleteDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/full\"}"), a));
     const r2 = try handleDeleteDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/full\",\"force\":true}"), a);
     try testing.expectEqualStrings("delete_dir", r2.object.get("action").?.string);
 }
@@ -3683,12 +3684,12 @@ test "handleCopy/Move: an occupied destination is refused like shutil" {
     var c = tr.ctx();
     defer c.deinit();
     // Moving into a directory does not overwrite the file it already holds.
-    try testing.expectError(error.InvalidParams, handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/sub\"}"), a));
+    try testing.expectError(error.FileExists, handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/sub\"}"), a));
     try testing.expectEqualStrings("keep\n", try tr.tmp.dir.readFileAlloc(tr.io, "gcodes/sub/a.gcode", a, .limited(32)));
     try testing.expectEqual(StatKind.file, tr.exists("gcodes/a.gcode"));
     // Copying a directory neither merges into nor nests in an existing one.
-    try testing.expectError(error.InvalidParams, handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/tree\",\"dest\":\"gcodes/sub\"}"), a));
-    try testing.expectError(error.InvalidParams, handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/tree\",\"dest\":\"gcodes/a.gcode\"}"), a));
+    try testing.expectError(error.FileExists, handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/tree\",\"dest\":\"gcodes/sub\"}"), a));
+    try testing.expectError(error.FileExists, handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/tree\",\"dest\":\"gcodes/a.gcode\"}"), a));
     try testing.expectEqual(StatKind.missing, tr.exists("gcodes/sub/tree"));
     // Naming the file itself still overwrites it.
     _ = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/sub/a.gcode\"}"), a);
