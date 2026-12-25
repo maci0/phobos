@@ -139,7 +139,7 @@
   <header class="intro">
     <h2 id="forge-x-title">Adventurer 5M with <b>Forge-X</b></h2>
     <p>phobos takes Moonraker’s place on port 7125 and opens its database, so your files, print history and Fluidd stay as they are.</p>
-    <p data-when="moonraker">Do you log in to Moonraker with a name and password, or does a program use its API key? Releases up to v0.13.2 do not take those over. Create the accounts again after the change, and give the programs the new key.</p>
+    <p data-when="moonraker">Do you log in to Moonraker with a name and password, or does a program use its API key? phobos takes both over at its first start, and passwords stay valid. Releases up to v0.13.2 do not.</p>
     <p>The installation and the start by the boot script have been checked on a real Adventurer 5M. The backup and the way back have not been run there with the commands printed here.</p>
     <p>You need a computer with a terminal, SSH access to the printer as root, and a printer that has nothing to do.</p>
     <fieldset class="switch">
@@ -594,7 +594,7 @@ scripts/build-release.sh --verify-only --output .scratch/ad5x-build ad5x-mipsel<
   <header class="intro">
     <h2 id="other-title">Another Klipper host</h2>
     <p>phobos is one static file. It brings its own libraries, so the processor and the Linux kernel decide which of the eight builds fits. Log in to the machine that runs Klipper and do everything there.</p>
-    <p>phobos opens Moonraker’s database, so your files and print history stay as they are. Accounts and the API key do not carry over: releases up to v0.13.2 do not read them. If you use them, create the accounts again after the change, and give your programs the new key.</p>
+    <p>phobos opens Moonraker’s database, so your files and print history stay as they are. At its first start it also takes over the accounts and the API key. Releases up to v0.13.2 do not read them.</p>
     <div class="stop">
       <p>Nobody has tested this on your board.</p>
       <ul>

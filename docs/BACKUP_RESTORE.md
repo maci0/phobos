@@ -340,7 +340,7 @@ and metadata stay. Moonraker keeps users and the API key in a table of their own
 copies them at the first start on which it has no users itself, and after the restore of a
 backup made by Moonraker. Passwords, the API key and sessions stay valid. A user name with
 `.`, `/`, `\` or a control character is left out; the log says how many accounts were taken.
-Releases up to v0.13.2 do not copy them yet: after a change to one of those, create the users
+Releases up to v0.13.2 do not copy them: after a change to one of those, create the users
 again and give your programs the new API key.
 
 This works in one direction only: Moonraker does not see users, jobs or an API key that phobos

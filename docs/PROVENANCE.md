@@ -3871,3 +3871,10 @@ behavior was kept: the reply and the `Location` header of an upload, and the ref
 
 The condensed documents and the first drafts of the website from the same checkout are in the history,
 but the versions on `main` replace them. Not checked: the printer.
+
+## 2026-12-25: release 0.14.0
+
+The owner asked for a minor release after the merge. On a virtual machine the Debug tests of the merged
+code had 2,681 passed and 1 skipped, the test against a real Klipper. CI run 51753792485 covers the same
+commit in all modes. The README, the guides and the website name the new version, and no longer say
+that accounts have to be created again. No build of the merged code has run on a printer.
