@@ -12,11 +12,11 @@ pub const Error = error{
 };
 
 /// Parse a boolean from configparser-compatible strings.
-/// Returns null if the value is unrecognised.
+/// Returns null if the value is unrecognized.
 pub fn parseBool(raw: []const u8) ?bool {
     const v = unicode_case.trim(raw);
-    // Python configparser compares the lowered value; fold beyond ASCII
-    // so e.g. a long-s or ligature spelling matches like .lower()/.upper().
+    // Python configparser compares the lowered value. Fold beyond ASCII, so
+    // that e.g. a long-s or ligature spelling matches like .lower()/.upper().
     inline for (.{ "true", "yes", "1", "on" }) |tok| {
         if (unicode_case.eqlFoldToken(v, tok)) return true;
     }
@@ -62,7 +62,7 @@ test "fuzz parseBool: never panics on arbitrary input" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var buf: [256]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
-            // Use only the first 32 bytes as the "value" to keep it sane-ish.
+            // Use only the first 32 bytes as the value.
             const val = buf[0..@min(32, buf.len)];
             _ = parseBool(val);
         }

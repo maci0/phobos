@@ -1,7 +1,7 @@
 //! File roots and exclude matching shared by the file manager and its
 //! inotify observer.
 //!
-//! Split out of `file_manager.zig` so `file_observer.zig` can name `Root`,
+//! Separate from `file_manager.zig` so that `file_observer.zig` can name `Root`,
 //! `SourceItem` and the exclude test without importing the manager (which
 //! imports the observer to start it). `file_manager` re-exports both types
 //! and delegates `FileCtx.pathExcluded` here.
@@ -13,7 +13,7 @@ pub const Root = struct {
     name: []const u8,
     /// Absolute, canonical path to the root directory.
     path: []const u8,
-    /// True → "rw" permissions; false → "r" (read-only).
+    /// True gives the permissions "rw", false gives "r" (read-only).
     full_access: bool,
 
     pub fn permissions(self: Root) []const u8 {
@@ -41,8 +41,8 @@ test "pathExcluded: exact and nested excludes" {
     try std.testing.expect(pathExcluded(&.{"gcodes/sub"}, "gcodes", "sub/f.gcode"));
     try std.testing.expect(!pathExcluded(&.{"gcodes/sub"}, "gcodes", "sub.gcode"));
     try std.testing.expect(!pathExcluded(&.{}, "gcodes", "a.gcode"));
-    // Boundary: exclude equal to the root excludes everything under it;
-    // a merely prefix-sharing root ("gcodes2") must not match.
+    // An exclude equal to the root excludes everything under it. A root that
+    // only shares the prefix ("gcodes2") must not match.
     try std.testing.expect(pathExcluded(&.{"gcodes"}, "gcodes", "anything/deep.gcode"));
     try std.testing.expect(pathExcluded(&.{"gcodes"}, "gcodes", ""));
     try std.testing.expect(!pathExcluded(&.{"gcodes2/sub"}, "gcodes", "sub/f.gcode"));

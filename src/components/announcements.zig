@@ -968,7 +968,7 @@ pub fn handleListFeeds(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Alloca
     return .{ .object = obj };
 }
 
-/// POST /server/announcements/feed — add a new feed
+/// POST /server/announcements/feed: add a new feed
 pub fn handlePostFeed(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *AnnouncementsCtx = @ptrCast(@alignCast(ctx));
     // Normalize to lowercase (matches announcements.py `name.lower()`);
@@ -990,7 +990,7 @@ pub fn handlePostFeed(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Al
     return .{ .object = obj };
 }
 
-/// DELETE /server/announcements/feed — remove a stored feed
+/// DELETE /server/announcements/feed: remove a stored feed
 pub fn handleDeleteFeed(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *AnnouncementsCtx = @ptrCast(@alignCast(ctx));
     const name = try unicode_case.lower(alloc, try webreq.required([]const u8, params, "name"));

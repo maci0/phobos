@@ -5,12 +5,12 @@
 //! uses it: a field holds the text before its first child element, only the
 //! first occurrence of a field counts, whitespace is kept, the five predefined
 //! entities and numeric character references are decoded, CDATA is literal,
-//! and comments, processing instructions and declarations are skipped. No DOM:
-//! just enough for the Moonlight announcement feeds.
+//! and comments, processing instructions and declarations are skipped. It builds
+//! no DOM and covers only what the Moonlight announcement feeds need.
 //!
 //! Parsed item fields:
 //!   guid, title, link, description, category (priority),
-//!   pubDate (RFC 2822 → unix timestamp, null when unparseable)
+//!   pubDate (RFC 2822 date as a unix timestamp, null when unparseable)
 //!
 //! Usage:
 //!   const feed = try parse(alloc, xml_data);
@@ -50,7 +50,7 @@ pub const Feed = struct {
     }
 };
 
-// --- Tokeniser ---
+// --- Tokenizer ---
 
 const TokenType = enum {
     start_tag, // <tag>
@@ -69,7 +69,7 @@ const Token = struct {
     text: []const u8 = "",
 };
 
-/// Lightweight zero-alloc XML tokeniser.
+/// XML tokenizer that does not allocate.
 const Tokenizer = struct {
     src: []const u8,
     pos: usize,
@@ -132,7 +132,7 @@ const Tokenizer = struct {
 
 // --- RSS 2.0 parser ---
 
-/// Recognised element names inside <item>. Names match `RssItem` fields
+/// Recognized element names inside <item>. Names match `RssItem` fields
 /// except `pubdate`, which becomes `RssItem.date`.
 const Field = enum { guid, title, link, description, category, pubdate };
 const item_fields = std.StaticStringMap(Field).initComptime(.{
@@ -144,7 +144,7 @@ const item_fields = std.StaticStringMap(Field).initComptime(.{
 pub fn parse(alloc: std.mem.Allocator, xml: []const u8) !Feed {
     // Honor a declared ISO-8859-1/windows-1252 encoding (ElementTree
     // decodes it): transcode to UTF-8 first. Undeclared or UTF-8 input
-    // must already be valid UTF-8, as before.
+    // must already be valid UTF-8.
     const owned = try transcodeDeclaredLatin1(alloc, xml);
     defer if (owned) |buf| alloc.free(buf);
     const text = owned orelse xml;
@@ -245,8 +245,8 @@ fn transcodeDeclaredLatin1(alloc: std.mem.Allocator, xml: []const u8) !?[]u8 {
     const is_cp1252 = std.ascii.eqlIgnoreCase(name, "windows-1252") or std.ascii.eqlIgnoreCase(name, "cp1252") or
         std.ascii.eqlIgnoreCase(name, "CP-1252");
     if (!is_latin1 and !is_cp1252) return null;
-    // Worst case every byte becomes a 3-byte UTF-8 sequence (cp1252
-    // specials in 0x80..0x9F are ≤ U+2122).
+    // In the worst case every byte becomes a 3-byte UTF-8 sequence (the
+    // cp1252 specials in 0x80..0x9F are at most U+2122).
     const out = try alloc.alloc(u8, xml.len * 3);
     errdefer alloc.free(out);
     var w: usize = 0;
@@ -265,7 +265,7 @@ fn transcodeDeclaredLatin1(alloc: std.mem.Allocator, xml: []const u8) !?[]u8 {
 }
 
 fn cp1252High(byte: u8) ?u21 {
-    // windows-1252 map for 0x80..0x9F; 0x81/0x8D/0x8F/0x90/0x9D undefined.
+    // windows-1252 map for 0x80..0x9F; 0x81, 0x8D, 0x8F, 0x90 and 0x9D are undefined.
     return switch (byte) {
         0x80 => 0x20AC,
         0x82 => 0x201A,
@@ -345,8 +345,8 @@ fn decodeEntity(name: []const u8, buf: *[4]u8) ?[]const u8 {
         std.fmt.parseInt(u21, name[1..], 10) catch return null;
     // XML 1.0 Char production: tab/LF/CR, U+0020..D7FF, U+E000..FFFD,
     // U+10000..10FFFF. References outside it (&#0;, &#xD800;, &#xFFFE;) are
-    // malformed XML — Python's ElementTree rejects them — so the reference
-    // stays literal instead of decoding to bytes no consumer can represent.
+    // malformed XML, which Python's ElementTree rejects. The reference stays
+    // literal here, because no consumer can represent the decoded bytes.
     if (!(cp == 0x9 or cp == 0xA or cp == 0xD or (cp >= 0x20 and cp <= 0xD7FF) or (cp >= 0xE000 and cp <= 0xFFFD) or (cp >= 0x10000 and cp <= 0x10FFFF))) return null;
     const n = std.unicode.utf8Encode(cp, buf) catch return null;
     return buf[0..n];
@@ -672,7 +672,7 @@ test "fuzz appendDecoded: output never exceeds input and never crashes" {
 }
 
 test "parseRfc2822: Mon, 15 Jan 2024 12:00:00 GMT" {
-    // 2024-01-15 12:00:00 UTC = 1705320000
+    // 2024-01-15 12:00:00 UTC is 1705320000.
     try testing.expectEqual(@as(?f64, 1705320000), parseRfc2822("Mon, 15 Jan 2024 12:00:00 GMT"));
 }
 
@@ -681,7 +681,7 @@ test "parseRfc2822: no day-of-week" {
 }
 
 test "parseRfc2822: with timezone offset" {
-    // 15 Jan 2024 07:00:00 EST = 15 Jan 2024 12:00:00 UTC
+    // 15 Jan 2024 07:00:00 EST is 15 Jan 2024 12:00:00 UTC.
     try testing.expectEqual(@as(?f64, 1705320000), parseRfc2822("15 Jan 2024 07:00:00 EST"));
     try testing.expectEqual(@as(?f64, 1705320000), parseRfc2822("15 Jan 2024 08:00:00 ast"));
 }
@@ -689,7 +689,7 @@ test "parseRfc2822: with timezone offset" {
 test "parseRfc2822: optional seconds and two-digit years" {
     try testing.expectEqual(@as(?f64, 1705320000), parseRfc2822("Mon, 15 Jan 2024 12:00 GMT"));
     try testing.expectEqual(@as(?f64, 1705320000), parseRfc2822("15 Jan 24 12:00:00 GMT"));
-    // 70 → 1970; 69 → 1969 is before the epoch.
+    // 70 means 1970. 69 means 1969, which is before the epoch.
     try testing.expectEqual(@as(?f64, 0), parseRfc2822("01 Jan 70 00:00 GMT"));
     try testing.expectEqual(@as(?f64, null), parseRfc2822("01 Jan 69 00:00 GMT"));
     try testing.expectEqual(@as(?f64, null), parseRfc2822("01 Jan 2024 12 GMT"));
@@ -718,9 +718,9 @@ test "parse: declared ISO-8859-1 and windows-1252 bodies transcode to UTF-8" {
         defer feed.deinit(alloc);
         try testing.expectEqualStrings("\u{201c}caf\u{e9}\u{201d} \u{2026}", feed.items[0].title);
     }
-    // Undeclared Latin-1 bytes still reject, as before.
+    // Latin-1 bytes without a declaration are rejected.
     try testing.expectError(error.InvalidUtf8, parse(alloc, "<rss><channel><title>caf\xe9</title></channel></rss>"));
-    // Undefined windows-1252 byte (0x81) rejects the feed.
+    // An undefined windows-1252 byte (0x81) rejects the feed.
     try testing.expectError(error.InvalidUtf8, parse(alloc, "<?xml version=\"1.0\" encoding=\"windows-1252\"?><rss><channel><title>\x81</title></channel></rss>"));
 }
 
@@ -866,10 +866,11 @@ test "fuzz RSS calendar fields agree with the standard epoch calendar" {
 test "fuzz parse: structure-aware mutations of a valid feed preserve invariants" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
-            // Seed from a committed, well-formed feed shape (no captured
-            // traffic), then mutate/truncate spans so the tokenizer,
-            // entity decoder, CDATA/comment skips, latin1 transcode and
-            // RFC2822 date path are reached — random bytes rarely do.
+            // Start from a well-formed feed written by hand (no captured
+            // traffic), then mutate or truncate spans, so that the tokenizer,
+            // the entity decoder, the CDATA and comment skips, the latin1
+            // transcode and the RFC 2822 date path are reached. Random bytes
+            // rarely reach them.
             const seed =
                 \\<?xml version="1.0" encoding="UTF-8"?>
                 \\<rss version="2.0"><channel><title>Feed &amp; Co</title>
@@ -900,7 +901,7 @@ test "fuzz parse: structure-aware mutations of a valid feed preserve invariants"
             defer feed.deinit(testing.allocator);
             try testing.expect(std.unicode.utf8ValidateSlice(feed.title));
             for (feed.items) |item| {
-                // Only items with a guid survive (documented contract).
+                // Only items with a guid survive.
                 try testing.expect(item.guid.len > 0);
                 inline for (@typeInfo(RssItem).@"struct".field_names) |field| {
                     if (@TypeOf(@field(item, field)) == []const u8)

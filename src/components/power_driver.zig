@@ -384,7 +384,7 @@ pub const Driver = struct {
         const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .write_only });
         defer file.close(io);
         const low: Str = if (pin.inverted) "1" else "0";
-        defer file.writePositionalAll(io, low, 0) catch |err| std.log.warn("RF idle write failed: {s}", .{@errorName(err)});
+        defer file.writePositionalAll(io, low, 0) catch |err| std.log.warn("cannot set the RF transmit pin back to idle: {s}", .{@errorName(err)});
         for (0..10) |_| for (0..25) |i| {
             const bit = i < 24 and i >= 24 - code.len and code[i + code.len - 24] == '1';
             try file.writePositionalAll(io, if (pin.inverted) "0" else "1", 0);

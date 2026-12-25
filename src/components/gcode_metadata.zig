@@ -949,8 +949,8 @@ fn blockHeader(line: []const u8) ?struct { i64, i64, i64 } {
 const testing = std.testing;
 
 /// Parse `text` as a whole file and compare the listed fields; every field not
-/// listed must be absent (`slicer*` and the byte offsets are always compared
-/// only when listed).
+/// listed must be absent (`slicer*` and the byte offsets are compared only
+/// when listed).
 fn expectParsed(text: []const u8, expected: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

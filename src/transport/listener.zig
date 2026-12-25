@@ -1,8 +1,8 @@
-//! TCP listener bootstrap: a thin listener over `std.Io.net` running on the
-//! `std.Io.Threaded` backend. Owns the accept loop and per-connection task
-//! spawning. Socket I/O uses `std.Io`; TCP options and SO_REUSEADDR use typed libc because
-//! `std.Io.net` has no socket-option setter for them, and its `reuse_address`
-//! would also set SO_REUSEPORT, letting a second daemon bind the same port.
+//! TCP listener over `std.Io.net`, running on the `std.Io.Threaded` backend.
+//! Owns the accept loop and starts a task per connection. Socket I/O uses
+//! `std.Io`; TCP options and SO_REUSEADDR use typed libc because `std.Io.net`
+//! has no socket-option setter for them, and its `reuse_address` would also set
+//! SO_REUSEPORT, letting a second daemon bind the same port.
 
 const std = @import("std");
 const Io = std.Io;
@@ -158,10 +158,10 @@ pub const Listener = struct {
 
     /// Upper bound on connection handlers running at once. `std.Io.Threaded`
     /// grows its worker pool to the peak number of concurrent `concurrent` tasks
-    /// and never shrinks it, so an unbounded accept loop lets a burst of slow
-    /// (e.g. Klippy-blocked) connections balloon the thread + fd count without
-    /// limit. Capping concurrent handlers turns that into backpressure: excess
-    /// connections wait in the listen backlog instead of spawning a worker.
+    /// and never shrinks it, so with an unbounded accept loop a burst of slow
+    /// (e.g. Klippy-blocked) connections would raise the thread and fd count
+    /// without limit. With this bound, excess connections wait in the listen
+    /// backlog instead of starting a worker.
     pub const max_concurrent_conns = 128;
 
     /// Handlers that `reserve_handler` may run above `max_concurrent_conns`.
@@ -169,9 +169,9 @@ pub const Listener = struct {
 
     /// Per-handler stack size used by the daemon's owned Threaded backend. The
     /// deepest handler path (streaming upload: 64 KB read + 32 KB write buffers
-    /// nested under the connection's 24 KB) peaks ~120 KB; 1 MB is ~8× headroom.
-    /// Referenced by runtime initialization and stack-stress tests so they can't
-    /// validate a size production no longer uses.
+    /// nested under the connection's 24 KB) needs about 120 KB at its peak, so
+    /// 1 MB is about 8 times that. Runtime initialization and the stack-stress
+    /// tests both use this constant, so the tests check the size in production.
     pub const handler_stack_size: usize = 1 << 20;
 
     fn connTaskCtxBounded(ctx: *anyopaque, io: Io, stream: net.Stream, handler: CtxHandler, sem: *Io.Semaphore, open: *std.atomic.Value(u32), reserve: ?*Reserve) void {
@@ -186,10 +186,10 @@ pub const Listener = struct {
 
     /// Accept loop: run `handler` with `ctx` for each connection on its own
     /// task, at most `max_concurrent_conns` at once, plus `reserved_conns` with
-    /// a `reserve_handler`. A failed accept of one
-    /// connection does not stop the loop; descriptor or memory exhaustion
-    /// waits `accept_retry_delay` first. Returns when the listener shuts down
-    /// or the loop is canceled, after canceling and joining live connections.
+    /// a `reserve_handler`. A failed accept of one connection does not stop the
+    /// loop; descriptor or memory exhaustion waits `accept_retry_delay` first.
+    /// Returns when the listener shuts down or the loop is canceled, after
+    /// canceling and joining live connections.
     pub fn serveWith(self: *Listener, io: Io, ctx: *anyopaque, handler: CtxHandler) !void {
         var group: Io.Group = .init;
         var shut_down = false;
@@ -197,7 +197,7 @@ pub const Listener = struct {
             if (self.on_stop) |onStop| onStop(ctx);
             var limit: ?Io.Future(void) = null;
             if (shut_down and self.on_overdue != null) limit = io.concurrent(limitJoin, .{ self, io }) catch |err| none: {
-                std.log.warn("listener join has no time limit ({s})", .{@errorName(err)});
+                std.log.warn("shutdown waits for open connections without a time limit ({s})", .{@errorName(err)});
                 break :none null;
             };
             group.cancel(io);
@@ -215,12 +215,12 @@ pub const Listener = struct {
                 },
                 error.ConnectionAborted, error.ProtocolFailure, error.BlockedByFirewall => continue,
                 error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => {
-                    std.log.warn("listener accept saturated ({s}); retrying in {d}s", .{ @errorName(err), accept_retry_delay.toSeconds() });
+                    std.log.warn("cannot accept a connection ({s}); trying again in {d}s", .{ @errorName(err), accept_retry_delay.toSeconds() });
                     try io.sleep(accept_retry_delay, .awake);
                     continue;
                 },
                 error.NetworkDown, error.WouldBlock, error.Unexpected => {
-                    std.log.warn("listener accept loop ended ({s})", .{@errorName(err)});
+                    std.log.warn("listener stopped accepting connections ({s})", .{@errorName(err)});
                     return err;
                 },
             };
@@ -229,7 +229,7 @@ pub const Listener = struct {
             // flight, so the worker pool can't grow past the cap.
             sem.wait(io) catch |err| {
                 stream.close(io);
-                std.log.warn("listener connection slot wait failed ({s})", .{@errorName(err)});
+                std.log.warn("listener stopped while waiting for a free connection slot ({s})", .{@errorName(err)});
                 return err;
             };
             const reserved = open.load(.monotonic) == max_concurrent_conns;
@@ -237,11 +237,11 @@ pub const Listener = struct {
             const serve = if (reserved) self.reserve_handler.? else handler;
             group.concurrent(io, connTaskCtxBounded, .{ ctx, io, stream, serve, &sem, &open, if (reserved) &reserve else null }) catch |err| {
                 if (reserved) reserve.remove(io, stream) else _ = open.fetchSub(1, .monotonic);
-                // Spawn failed after acquiring sem: release the slot and close
-                // the accepted stream, else both leak and the listener wedges.
+                // The spawn failed after acquiring sem: release the slot and close
+                // the accepted stream, or both leak and the listener gets stuck.
                 sem.post(io);
                 stream.close(io);
-                std.log.warn("failed to spawn connection handler: {s}", .{@errorName(err)});
+                std.log.warn("connection closed, its handler could not start: {s}", .{@errorName(err)});
                 continue;
             };
         }
@@ -493,7 +493,7 @@ test "canceling a saturated listener releases the accepted connection" {
     try io.sleep(.fromMilliseconds(30), .awake);
     var canceler = try io.concurrent(Ctx.cancel, .{&ctx});
     const timely = if (ctx.canceled.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } })) |_| true else |_| false;
-    // A regression must fail rather than leave uncancelable workers wedged.
+    // A regression must fail rather than leave uncancelable workers stuck.
     for (clients[0..count]) |client| client.shutdown(io, .both) catch {};
     canceler.await(io);
     try std.testing.expect(timely);

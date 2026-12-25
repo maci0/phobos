@@ -1,5 +1,5 @@
-//! Compatibility profile (`--compat moonraker|forge-x`): the single enum
-//! selecting Moonraker vs Forge-X surface behaviour across components.
+//! Compatibility profile (`--compat moonraker|forge-x`): one enum that selects
+//! Moonraker or Forge-X behavior for all components.
 
 const std = @import("std");
 

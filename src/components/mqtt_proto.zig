@@ -1,11 +1,12 @@
 //! MQTT 3.1, 3.1.1 and 5 control-packet codec.
 //!
-//! Transport-agnostic. The client (`mqtt_client.zig`) and its test broker
-//! double build on this. Implements the subset Moonraker needs: CONNECT/CONNACK,
-//! PUBLISH with the QoS 1 and QoS 2 acknowledgements, SUBSCRIBE/SUBACK,
-//! PINGREQ/PINGRESP and DISCONNECT.
+//! Independent of the transport. The client (`mqtt_client.zig`) and its test
+//! broker double build on this. Implements the subset Moonraker needs:
+//! CONNECT/CONNACK, PUBLISH with the QoS 1 and QoS 2 acknowledgements,
+//! SUBSCRIBE/SUBACK, PINGREQ/PINGRESP and DISCONNECT.
 //!
-//! Protocol levels 3, 4 and 5 use separate wire layouts; no version fallback.
+//! Protocol levels 3, 4 and 5 use separate wire layouts. The codec does not fall
+//! back to another version.
 
 const std = @import("std");
 
@@ -114,8 +115,8 @@ fn readStr(data: []const u8, off: usize) !struct { s: []const u8, next: usize } 
 // Encoders: each returns an owned slice the caller frees.
 // ===========================================================================
 
-/// Prepend the fixed header (type|flags + remaining length) to `body`, returning
-/// a fresh owned packet.
+/// Prepend the fixed header (type, flags and remaining length) to `body` and
+/// return a new packet, which the caller owns.
 fn frame(alloc: std.mem.Allocator, ptype: PacketType, flags: u4, body: []const u8) ![]u8 {
     if (body.len > max_remaining_length) return error.ValueTooLarge;
     var rl_buf: [4]u8 = undefined;
@@ -292,8 +293,8 @@ pub fn ack(ptype: PacketType, packet_id: u16) [4]u8 {
 pub const Packet = struct {
     ptype: PacketType,
     flags: u4,
-    /// The variable-header + payload bytes (everything after the fixed header).
-    /// Borrows from the input buffer; copy it if it must outlive that.
+    /// The bytes of the variable header and payload (everything after the fixed
+    /// header). Borrows from the input buffer; copy it if it must outlive that.
     body: []const u8,
 
     /// Split the fixed-header first byte into type and flags.
@@ -332,8 +333,8 @@ pub const PublishView = struct {
     packet_id: u16, // 0 when qos == 0
 };
 
-/// Interpret a decoded PUBLISH packet's body + flags. QoS 3 is reserved and
-/// makes the packet malformed (MQTT 3.3.1.2).
+/// Interpret the body and flags of a decoded PUBLISH packet. QoS 3 is reserved
+/// and makes the packet malformed (MQTT 3.3.1.2).
 pub fn parsePublish(protocol: Protocol, pkt: Packet) !PublishView {
     if (pkt.ptype != .publish) return error.NotPublish;
     const qos: u2 = @intCast((pkt.flags >> 1) & 0x3);

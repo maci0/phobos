@@ -3,8 +3,8 @@
 //! Children run in their own process group (`pgid: 0` at spawn). On
 //! timeout or cancellation the whole group is ended, so grandchildren
 //! spawned by the child (a shell script's `sleep`, a pipeline stage) are
-//! not orphaned holding the output pipes open. `std.process.run`/`Child.kill` signals only the
-//! direct pid, which leaves those grandchildren behind.
+//! not orphaned holding the output pipes open. `std.process.run`/`Child.kill`
+//! signals only the direct pid, which leaves those grandchildren behind.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -104,7 +104,7 @@ fn runGroup(alloc: std.mem.Allocator, io: std.Io, options: std.process.RunOption
 
 /// End the child's process group and reap the child: SIGTERM, up to `term_grace`
 /// for the group to exit, then SIGKILL. A child that was already waited for gets
-/// no grace; only processes it left behind remain. Uncancelable. Group signalling
+/// no grace; only processes it left behind remain. Uncancelable. Group signaling
 /// is unavailable on Windows, where `child.kill` alone applies.
 /// Exported for callers that spawn directly (e.g. machine's password
 /// check) and must not orphan grandchildren the way a leader-only

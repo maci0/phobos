@@ -1,21 +1,21 @@
-//! SqliteStore — a SQLite-backed DataStore, drop-in compatible with Moonraker's
+//! SqliteStore: a SQLite-backed DataStore, compatible with Moonraker's
 //! `moonraker-sql.db` (the database backend current Moonraker uses).
 //!
 //! Stores the namespaced key/value data in the `namespace_store` table
 //! (`namespace TEXT, key TEXT, value record, PRIMARY KEY(namespace,key)`), with
-//! Moonraker's exact `record` value encoding so an existing Moonraker database
-//! reads/writes interchangeably:
-//!   int   → 'q' + 8-byte little-endian i64
-//!   float → 'd' + 8-byte little-endian f64
-//!   bool  → '?' + 1 byte
-//!   str   → 's' + UTF-8 bytes
-//!   list  → raw JSON (begins '[')
-//!   dict  → raw JSON (begins '{')
-//!   None  → 0x00
+//! Moonraker's exact `record` value encoding, so that both programs can read
+//! and write the same database:
+//!   int:   'q' + 8-byte little-endian i64
+//!   float: 'd' + 8-byte little-endian f64
+//!   bool:  '?' + 1 byte
+//!   str:   's' + UTF-8 bytes
+//!   list:  raw JSON (begins '[')
+//!   dict:  raw JSON (begins '{')
+//!   None:  0x00
 //!
 //! Dotted-key path semantics are shared with the other backends via
-//! `datastore.zig`. SQLite is opened SERIALIZED (FULLMUTEX) so it is safe across
-//! phobos's threads.
+//! `datastore.zig`. SQLite is opened in serialized mode (FULLMUTEX), so it is
+//! safe across phobos's threads.
 
 const std = @import("std");
 const json = std.json;
@@ -61,7 +61,7 @@ pub const SqliteStore = struct {
 
         /// The record ?2 and those below it: '0' is the character after '/'.
         const path_records = "namespace=?1 AND key>=?2 AND key<?2||'0' AND (key=?2 OR key>?2||'/')";
-        /// Canonical keys are minimum-width-6 hex, so numeric order is
+        /// Canonical keys are hex with at least 6 digits, so numeric order is
         /// (length, text). The flag reads only the first value byte, never a
         /// whole record.
         const page_keys = "SELECT key, (hex(substr(value,1,1))='7B' AND length(value) >= 2) FROM namespace_store WHERE namespace='history' ORDER BY ";
@@ -286,7 +286,7 @@ pub const SqliteStore = struct {
         return c.sqlite3_column_int64(stmt, 0);
     }
 
-    /// Test/fixture entry point: history tests in components drive a real
+    /// For tests and fixtures: history tests in components drive a real
     /// store, so the raw-SQL helper must be visible across modules.
     pub fn execSql(self: *SqliteStore, sql: [:0]const u8) Error!void {
         if (c.sqlite3_exec(self.db, sql.ptr, null, null, null) != c.SQLITE_OK) return Error.BackendError;
@@ -333,8 +333,8 @@ pub const SqliteStore = struct {
                 return buf;
             },
             .number_string => |s| {
-                // A JSON number that didn't fit i64/f64 — store as int if it parses,
-                // else float, mirroring Moonraker's typed encoding.
+                // A JSON number that didn't fit i64/f64. Store it as int if it
+                // parses, else as float, like Moonraker's typed encoding.
                 if (std.fmt.parseInt(i64, s, 10)) |i| {
                     return encodeRecord(arena, .{ .integer = i });
                 } else |_| {
@@ -343,9 +343,9 @@ pub const SqliteStore = struct {
                 }
             },
             .array, .object => {
-                // Raw JSON (begins '[' or '{') — matches Moonraker's list/dict.
-                // Use phobos's StringifyValue (SIMD plain-ASCII fast path) on
-                // this per-write path instead of the raw std encoder.
+                // Raw JSON (begins '[' or '{'), as Moonraker stores a list or dict.
+                // This runs on every write, so use phobos's StringifyValue (SIMD
+                // plain-ASCII fast path) instead of the raw std encoder.
                 var aw: std.Io.Writer.Allocating = .init(arena);
                 var jw: json.Stringify = .{ .writer = &aw.writer };
                 jw.write(jv.StringifyValue{ .value = value }) catch return error.OutOfMemory;
@@ -850,11 +850,11 @@ pub const SqliteStore = struct {
         const cwd = std.Io.Dir.cwd();
         cwd.deleteFile(self.io, tmp_path) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => std.log.warn("sqlite backup staging {s} removal failed: {s}", .{ tmp_path, @errorName(err) }),
+            else => std.log.warn("cannot remove the old temporary sqlite backup {s}: {s}", .{ tmp_path, @errorName(err) }),
         };
         errdefer cwd.deleteFile(self.io, tmp_path) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => std.log.warn("sqlite backup staging {s} cleanup failed: {s}", .{ tmp_path, @errorName(err) }),
+            else => std.log.warn("cannot remove the temporary file {s} of a failed sqlite backup: {s}", .{ tmp_path, @errorName(err) }),
         };
         {
             const dest = try openDb(tmp_path);
@@ -1077,7 +1077,7 @@ fn colJson(arena: std.mem.Allocator, stmt: *c.sqlite3_stmt, idx: c_int, default:
 }
 
 /// A `job_history` row mapped to phobos's `{job_id: job}` shape. `key` (the
-/// 6-hex job id) is shared with the job object's `job_id` field — both borrow
+/// 6-hex job id) is shared with the job object's `job_id` field: both borrow
 /// the same arena-owned string.
 const MappedJob = struct { key: []const u8, value: json.Value };
 
@@ -1183,7 +1183,7 @@ test "SqliteStore reuses prepared put/delete statements across writes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // Repeated writes/deletes exercise reset+rebind of the cached statements.
+    // Repeated writes and deletes reset and rebind the cached statements.
     try db.insertItem(a, "test", "k1", .{ .integer = 1 });
     try db.insertItem(a, "test", "k2", .{ .integer = 2 });
     try db.insertItem(a, "test", "k1", .{ .integer = 3 });
@@ -1214,8 +1214,9 @@ test "SqliteStore.open restricts live database file to owner-only" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try db.insertItem(arena.allocator(), "proof", "k", .{ .integer = 7 });
-    // Live DB holds API keys/JWT seeds: owner-only regardless of umask,
-    // like the backup staging file (see createBackup).
+    // The live database holds API keys and JWT seeds, so only the owner may
+    // read it, whatever the umask, like the backup staging file (see
+    // backupDatabase).
     {
         var bf = try std.Io.Dir.cwd().openFile(io, std.mem.sliceTo(path, 0), .{});
         defer bf.close(io);
@@ -1322,7 +1323,7 @@ test "SqliteStore backup publishes a verified durable file atomically" {
     var tmp_buf: [512]u8 = undefined;
     const tmp_path = try std.mem.printSentinel(&tmp_buf, "{s}/snap.db.tmp", .{root}, 0);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, std.mem.sliceTo(tmp_path, 0), .{}));
-    // Secret-bearing backups publish owner-only regardless of umask.
+    // A backup holds secrets, so only the owner may read it, whatever the umask.
     {
         var bf = try std.Io.Dir.cwd().openFile(io, dest_path, .{});
         defer bf.close(io);
@@ -1358,7 +1359,7 @@ test "SqliteStore restore reverts migrated job_history and rejects corrupt backu
     var dest_buf: [512]u8 = undefined;
     const dest_path = try std.mem.printSentinel(&dest_buf, "{s}/snap.db", .{root}, 0);
     try db.backupDatabase(a, dest_path);
-    // Post-backup migrated job must not survive restore.
+    // A migrated job added after the backup must not survive the restore.
     try db.execSql("INSERT INTO job_history VALUES (2,'me','b.gcode','cancelled',300.0,350.0,40.0,50.0,10.0,NULL,'[]','default');");
     _ = try db.restoreDatabase(a, dest_path);
     try testing.expect(try db.hasTable("job_history"));
@@ -1695,11 +1696,11 @@ test "SqliteStore restore copies job_history by column name within the live sche
     const a = arena.allocator();
 
     // Live schema: current Moonraker job_history, columns in this order.
-    // This happy-path fixture keeps the backup sequence identical and
-    // checks user/filename do not swap; restoreDatabase refuses a backup
-    // only when it lacks a read-path or required NOT NULL column, and
-    // the by-name copy (see the reordered-columns test below) keeps
-    // reordered columns from swapping values.
+    // The backup has the same columns in the same order, and the test checks
+    // that user and filename do not swap. restoreDatabase refuses a backup
+    // only when it lacks a read-path or required NOT NULL column. The copy by
+    // name (see the reordered-columns test below) keeps reordered columns from
+    // swapping values.
     var live_buf: [512]u8 = undefined;
     const live_path = try std.mem.printSentinel(&live_buf, "{s}/live.db", .{root}, 0);
     var live = try SqliteStore.open(io, live_path);
@@ -1735,12 +1736,12 @@ test "SqliteStore restore copies job_history by column name within the live sche
     try testing.expectEqualStrings("default", colBytes(stmt, 3));
     try testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(stmt));
 
-    // A drifted backup missing instance_id (live NOT NULL but with the
-    // 'default' default above, so tableCanCopyByName permits it) plus an
-    // extra future_col restores by name: future_col drops, instance_id
-    // takes its default, and user/filename land in their own columns.
-    // Backups missing a read-path or no-default NOT NULL column are
-    // refused instead — see the missing-columns tests below.
+    // A backup that lacks instance_id (live NOT NULL, but with the 'default'
+    // default above, so copyTableByName accepts it) and has an extra
+    // future_col restores by name: future_col is dropped, instance_id takes
+    // its default, and user/filename land in their own columns. A backup
+    // that lacks a read-path column or a NOT NULL column without a default is
+    // refused; see the missing-columns tests below.
     {
         var drift_buf: [512]u8 = undefined;
         const drift_path = try std.mem.printSentinel(&drift_buf, "{s}/drift.db", .{root}, 0);
@@ -2075,7 +2076,7 @@ test "SqliteStore: open adds the history-order index to a plain namespace_store"
         const sql = colBytes(stmt, 0);
         try testing.expect(std.mem.find(u8, sql, "length(key)") != null);
     }
-    // Reopen stays idempotent (IF NOT EXISTS): no duplicate-index error.
+    // Opening again must not fail on the existing index (IF NOT EXISTS).
     var s2 = try SqliteStore.open(io, path);
     defer s2.deinit();
 }
@@ -2293,8 +2294,8 @@ test "SqliteStore: CHECK rejects empty namespace/key/value; legacy table migrate
     defer testing.allocator.free(root);
     var path_buf: [512]u8 = undefined;
     const path = try std.mem.printSentinel(&path_buf, "{s}/db.sqlite", .{root}, 0);
-    // Legacy pre-CHECK schema (as an older phobos/Moonraker DB has it), with
-    // one valid row and one empty-namespace row that violates the new CHECK.
+    // A legacy schema without the CHECKs (as an older phobos/Moonraker DB has
+    // it), with one valid row and one empty-namespace row that violates a CHECK.
     {
         var legacy = try SqliteStore.open(io, path);
         try legacy.execSql("DROP TABLE namespace_store;");
@@ -2303,8 +2304,8 @@ test "SqliteStore: CHECK rejects empty namespace/key/value; legacy table migrate
         try legacy.execSql("INSERT INTO namespace_store VALUES ('','bad',x'00');");
         legacy.deinit();
     }
-    // Reopen migrates: valid row survives, empty row is dropped (warned),
-    // and the CHECK now enforces at the DB level.
+    // Opening it again migrates it: the valid row survives, the empty row is
+    // dropped with a warning, and the table enforces the CHECKs.
     var s = try SqliteStore.open(io, path);
     {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -2315,7 +2316,7 @@ test "SqliteStore: CHECK rejects empty namespace/key/value; legacy table migrate
     try testing.expectError(Error.BackendError, s.execSql("INSERT INTO namespace_store VALUES ('','k',x'00');"));
     try testing.expectError(Error.BackendError, s.execSql("INSERT INTO namespace_store VALUES ('ns','',x'00');"));
     try testing.expectError(Error.BackendError, s.execSql("INSERT INTO namespace_store VALUES ('ns','k',x'');"));
-    // Reopen is a no-op (table already carries CHECKs).
+    // Opening it once more changes nothing (the table already has the CHECKs).
     s.deinit();
     var s2 = try SqliteStore.open(io, path);
     defer s2.deinit();
@@ -2337,9 +2338,9 @@ test "SqliteStore: PK-less legacy table with duplicate rows migrates in place" {
     defer testing.allocator.free(root);
     var path_buf: [512]u8 = undefined;
     const path = try std.mem.printSentinel(&path_buf, "{s}/db.sqlite", .{root}, 0);
-    // PK-less legacy schema: (namespace,key) duplicates a primary-keyed
-    // table cannot hold. open()'s guarded rebuild must skip the
-    // duplicate (first row wins), not abort on its UNIQUE violation.
+    // A legacy schema without a primary key can hold (namespace,key)
+    // duplicates, which the rebuilt table cannot. The rebuild in open() must
+    // skip the duplicate (first row wins) and not abort on its UNIQUE violation.
     {
         var legacy = try SqliteStore.open(io, path);
         try legacy.execSql("DROP TABLE namespace_store;");
@@ -2359,7 +2360,7 @@ test "SqliteStore: PK-less legacy table with duplicate rows migrates in place" {
     });
     const ns = try s.getNamespace(a, "demo");
     try testing.expectEqual(@as(usize, 2), ns.object.count());
-    // The rebuilt table carries the PK: a duplicate insert fails.
+    // The rebuilt table has the primary key: a duplicate insert fails.
     try testing.expectError(Error.BackendError, s.execSql("INSERT INTO namespace_store VALUES ('demo','k',x'00');"));
 }
 
@@ -2395,8 +2396,8 @@ test "SqliteStore: partial CHECK migrates; extra-column table is not rebuilt" {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    // Partial CHECK (only namespace length): key/value stay unchecked
-    // unless the rebuild fires, so the empty-key row must be dropped and
+    // A table with only the CHECK on the namespace length: key and value stay
+    // unchecked unless it is rebuilt, so the empty-key row must be dropped and
     // all three CHECKs enforced afterwards.
     {
         var tmp = testing.tmpDir(.{});
@@ -2422,8 +2423,8 @@ test "SqliteStore: partial CHECK migrates; extra-column table is not rebuilt" {
         const a = arena.allocator();
         try testing.expectEqual(@as(i64, 113), (try s.getItem(a, "demo", "k")).?.integer);
     }
-    // Extra-column table: not the exact legacy shape, so no rebuild may
-    // silently drop the extra column. The table must survive open intact
+    // A table with an extra column does not have the exact legacy shape, so no
+    // rebuild may silently drop that column. The table must survive open intact
     // (restoreDatabase still refuses such a shape later).
     {
         var tmp = testing.tmpDir(.{});
@@ -2514,9 +2515,9 @@ test "SqliteStore: insert/get/update/delete + persistence (in-file)" {
         defer s.deinit();
         try testing.expectEqual(@as(i64, 4), (try s.getItem(a, "moonraker", "file_manager.metadata_version")).?.integer);
         const names = try s.listNamespaces(a);
-        // Exact: only "moonraker" was inserted. len>=1 passed even if
-        // listNamespaces returned a wrong/garbage namespace (e.g. a
-        // column-offset bug), which backup/restore would then act on.
+        // Only "moonraker" was inserted. `len >= 1` would also accept a
+        // wrong namespace (e.g. from a column-offset bug), and
+        // backup/restore would then act on it.
         try testing.expectEqual(@as(usize, 1), names.len);
         try testing.expectEqualStrings("moonraker", names[0]);
         const removed = try s.deleteItem(a, "moonraker", "instance_id");
@@ -2723,7 +2724,7 @@ test "SqliteStore: reads Moonraker job_history/job_totals tables (drop-in compat
     const path = try a.printSentinel("{s}/moonraker-sql.db", .{root}, 0);
     var s = try SqliteStore.open(testing.io, path);
     defer s.deinit();
-    // Recreate Moonraker's dedicated history tables + a couple of rows.
+    // Moonraker's dedicated history tables with a few rows.
     try s.execSql(
         \\CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, user TEXT NOT NULL,
         \\ filename TEXT, status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,
@@ -2746,7 +2747,7 @@ test "SqliteStore: reads Moonraker job_history/job_totals tables (drop-in compat
         \\ ('history','longest_job',150.0,NULL,'default');
     );
 
-    // getNamespace("history") maps rows → {hex_job_id: job}.
+    // getNamespace("history") maps the rows to {hex_job_id: job}.
     const hist = try s.getNamespace(a, "history");
     try testing.expect(hist == .object);
     try testing.expectEqual(@as(usize, 2), hist.object.count());
@@ -2763,7 +2764,7 @@ test "SqliteStore: reads Moonraker job_history/job_totals tables (drop-in compat
     const totals = (try s.getItem(a, "history_totals", "totals")).?.object;
     try testing.expectEqual(@as(f64, 2.0), totals.get("total_jobs").?.float);
     try testing.expectEqual(@as(f64, 52.5), totals.get("total_filament_used").?.float);
-    try testing.expectEqual(@as(f64, 150.0), totals.get("longest_job").?.float); // uses maximum col
+    try testing.expectEqual(@as(f64, 150.0), totals.get("longest_job").?.float); // from the maximum column
 }
 
 test "SqliteStore restore brings migrated history into a database without the tables" {
@@ -2840,9 +2841,9 @@ test "SqliteStore restore refuses backups missing read columns before mutation" 
     var live = try SqliteStore.open(io, try a.dupeSentinel(u8, live_path, 0));
     defer live.deinit();
     try createJobHistory(&live);
-    // Backup job_history missing the app-read `metadata` column: a by-name
-    // copy would default it on every row, so restore refuses up front and
-    // leaves the live rows untouched.
+    // The backup's job_history lacks the `metadata` column that phobos reads. A
+    // by-name copy would default it on every row, so restore refuses before it
+    // copies and leaves the live rows untouched.
     {
         var bad = try SqliteStore.open(io, try a.dupeSentinel(u8, src_path, 0));
         try bad.execSql(
@@ -2877,7 +2878,7 @@ test "fuzz SqliteStore restore: missing NOT NULL no-default column refuses befor
             const keep_len = smith.valueRangeAtMostWithHash(u32, 0, 64, 0);
             smith.bytesWithHash(keep[0..keep_len], 1);
             try live.insertItem(a, "demo", "k", .{ .integer = @intCast(keep_len) });
-            // Backup predates instance_id, which live requires NOT NULL
+            // The backup is older than instance_id, which live requires NOT NULL
             // with no default: the by-name copy cannot supply it.
             {
                 var src = try SqliteStore.open(io, src_path);
@@ -2935,10 +2936,10 @@ test "SqliteStore restore validates the attached backup, not the live schema" {
 }
 
 test "fuzz SqliteStore restore: mutated backups never crash or mutate on error" {
-    // restoreDatabase ATTACHes an operator-supplied SQLite file and copies
-    // its schema/data into the live DB; no prior fuzz target reached it.
-    // Pair invariant: on error the live sentinel row is unchanged; on
-    // success the store stays readable with a harness-written row.
+    // restoreDatabase ATTACHes an SQLite file that the operator supplies and
+    // copies its schema/data into the live DB. On error the live sentinel row
+    // must be unchanged; on success the store must stay readable with a row
+    // written by this test.
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var arena = std.heap.ArenaAllocator.init(testing.allocator);

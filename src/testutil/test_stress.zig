@@ -72,7 +72,7 @@ test "1MB stack: serializing a value at the accepted depth limit is safe" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     // A value exactly at max_value_depth passes the guard and must serialize
-    // without tripping std.json.Stringify's fixed nesting stack or overflowing.
+    // without overflowing std.json.Stringify's fixed nesting stack or the thread's.
     const v = try buildNested(arena.allocator(), jv.max_value_depth);
     try std.testing.expect(!jv.exceedsDepth(v, jv.max_value_depth));
     var ok = false;

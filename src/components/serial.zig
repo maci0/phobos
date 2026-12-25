@@ -1,11 +1,11 @@
-//! Minimal serial-port (UART / USB-CDC) driver over `std.Io.File` + termios.
+//! Minimal serial-port (UART / USB-CDC) driver over `std.Io.File` and termios.
 //!
 //! Used by PanelDue, serial WLED strips and the TD-1 filament sensor. Opens the
 //! character device read/write and configures it for raw 8N1 at the requested
-//! baud (termios best-effort: failures, e.g. on a non-tty, are ignored so the
-//! byte path still works). An unsupported baud rate is an error. Writes block
-//! until complete; a read waits at most `read_timeout_ds` for the first byte and
-//! returns 0 when none arrives.
+//! baud. Termios failures, e.g. on a non-tty, are ignored so that bytes still
+//! pass. An unsupported baud rate is an error. Writes block until complete; a
+//! read waits at most `read_timeout_ds` for the first byte and returns 0 when
+//! none arrives.
 //! Reading an unplugged device fails with `error.SerialDisconnected`.
 //!
 //! Tests cover regular-file bytes and pseudo-terminal baud/raw settings.
@@ -31,11 +31,11 @@ pub const Serial = struct {
         return .{ .io = io, .file = file, .tty = configureRaw(file.handle, speed) };
     }
 
-    /// Best-effort raw 8N1 configuration. Returns false without configuring when
-    /// the fd is not a terminal (e.g. a regular file in tests) or termios is
-    /// unavailable; the tcgetattr failure is logged at debug so a real
-    /// device that silently keeps cooked settings is diagnosable, while
-    /// regular-file test paths stay quiet in normal logs.
+    /// Raw 8N1 configuration, as far as it is possible. Returns false without
+    /// configuring when the fd is not a terminal (e.g. a regular file in tests)
+    /// or termios is unavailable. The tcgetattr failure is logged at debug level:
+    /// it explains a real device that keeps cooked settings, and tests on
+    /// regular files stay quiet in normal logs.
     fn configureRaw(handle: std.posix.fd_t, spd: std.posix.speed_t) bool {
         var t = std.posix.tcgetattr(handle) catch |err| {
             std.log.debug("serial termios not configured (not a tty?): {s}", .{@errorName(err)});
@@ -46,10 +46,10 @@ pub const Serial = struct {
         t.lflag = .{};
         t.cflag = .{ .CSIZE = .CS8, .CREAD = true, .CLOCAL = true };
         // Linux tcsetattr reads the baud bits in cflag, including with musl.
-        // Other POSIX targets store baud in ispeed/ospeed instead; the
-        // cflag width is target-defined (u32 Linux/BSD, u64 macOS), so work
-        // in the backing-int width rather than assuming 32 bits. Setting
-        // both keeps each platform on its documented channel.
+        // Other POSIX targets store baud in ispeed/ospeed instead. The cflag
+        // width depends on the target (u32 Linux/BSD, u64 macOS), so work in
+        // the backing-int width and do not assume 32 bits. Set both, so that
+        // each platform finds the rate in the field it documents.
         if (@bitSizeOf(@TypeOf(t.cflag)) == 64) {
             t.cflag = @bitCast(@as(u64, @bitCast(t.cflag)) | @as(u64, @intCast(@backingInt(spd))));
         } else {
@@ -124,7 +124,7 @@ pub const Serial = struct {
 };
 
 // ===========================================================================
-// Tests: byte path against a regular file (termios no-ops on non-tty).
+// Tests: bytes through a regular file (termios does nothing on a non-tty).
 // ===========================================================================
 
 const tmp_path = @import("../testutil/tmp_path.zig");

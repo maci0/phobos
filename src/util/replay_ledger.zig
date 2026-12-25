@@ -56,7 +56,7 @@ pub fn ReplayLedger(comptime capacity: usize) type {
         }
 
         fn dropped(err: anyerror) void {
-            std.log.warn("idempotency record dropped: {s}", .{@errorName(err)});
+            std.log.warn("idempotency key not stored, a retry is treated as a new request: {s}", .{@errorName(err)});
         }
     };
 }

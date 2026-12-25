@@ -95,7 +95,7 @@ pub const DbCtx = struct {
     /// `[database] enable_database_debug` (default false, as `server.config`
     /// reports). While false every `/debug/database/*` handler refuses, so
     /// the namespace guards public routes enforce cannot be skipped by
-    /// calling the debug twin — an authenticated principal (incl. the
+    /// calling the debug twin: an authenticated principal (incl. the
     /// shared API key / trusted-IP user) otherwise reaches `authorized_users`
     /// credential material the public API forbids. Set from config before
     /// serving; registration stays unconditional for API reflection.
@@ -623,9 +623,9 @@ fn putPruned(alloc: std.mem.Allocator, obj: *std.json.ObjectMap, outcome: PruneO
 /// `retain` names the just-written backup and `protect` names the backup a
 /// pending restore is about to read: neither is ever pruned, even when its
 /// mtime ties with (or the filesystem reports it older than) seeded files
-/// created moments earlier — mtime alone cannot guarantee that. Without
+/// created moments earlier. mtime alone cannot guarantee that. Without
 /// `protect`, pruning the pre-restore snapshot could delete the oldest
-/// backup — often the very one being restored.
+/// backup, often the very one being restored.
 /// `alloc` is the request arena; the outcome borrows from it.
 fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: []const u8, protect: ?[]const u8) PruneOutcome {
     const io = c.io orelse return .{};
@@ -1072,7 +1072,7 @@ test "handlePostItem: rejects a pathologically deep value (guards the serializer
     defer mem.deinit();
     var ctx = makeCtx(&mem);
 
-    // value = 400-deep nested array — past max_value_depth (100). Storing it would
+    // value = 400-deep nested array, past max_value_depth (100). Storing it would
     // let a later GET serialize it through Stringify's fixed 256-level stack → crash.
     const depth = 400;
     var vbuf: std.ArrayList(u8) = .empty;
@@ -1520,7 +1520,7 @@ test "handleBackup: retention keeps newest backups and hides staging files" {
     // staging name, so a power loss mid-publish cannot leak storage.
     // (`orphan.tmp` is not `fresh.tmp`, so it survives only while fresh;
     // a second backup with a different retain name makes it reclaimable
-    // once idle — here it is deleted because the prune ran and the file
+    // once idle. Here it is deleted because the prune ran and the file
     // was already present before the publish.)
     _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"fresh2\",\"_method\":\"POST\"}"), a);
     const orphan_stat = bdir_handle.statFile(testing.io, "orphan.tmp", .{ .follow_symlinks = false });
@@ -1654,7 +1654,7 @@ test "backup/restore/compact/delete: concurrent duplicate is refused, not interl
     // Simulate an in-flight operation (a retry/double-click racing the first
     // call): the operation mutex is held, so every duplicate must refuse
     // with Conflict instead of interleaving prune/delete/restore steps.
-    // Fresh ctx: a failed tryLock is a bug here, not a skip — returning
+    // Fresh ctx: a failed tryLock is a bug here, not a skip: returning
     // SkipZigTest would silently drop the Conflict coverage below.
     try testing.expect(ctx.maintenance_mutex.tryLock());
     defer ctx.maintenance_mutex.unlock(testing.io);

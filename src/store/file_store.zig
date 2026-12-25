@@ -5,7 +5,7 @@
 //! each complete namespace. Data is synced before replacement; failed writes
 //! leave the previous namespace in place and clean up the temporary file.
 //!
-//! Pure Zig, no C dependency: the lean alternative to the SQLite backend for
+//! Pure Zig with no C dependency: the alternative to the SQLite backend for
 //! deployments that don't need Moonraker `moonraker-sql.db` compatibility. The
 //! dotted-key path semantics are shared with the other backends via
 //! `datastore.zig` (`parseKey`/`getPath`/`insertPath`/`deletePath`).
@@ -59,7 +59,7 @@ pub const FileStore = struct {
         return arena.print("{s}.json", .{namespace});
     }
 
-    /// Read + parse a namespace's JSON object into `arena`. Empty when absent.
+    /// Read and parse a namespace's JSON object into `arena`. Empty when absent.
     fn load(self: *FileStore, arena: std.mem.Allocator, namespace: []const u8) Error!json.ObjectMap {
         const fname = try fileName(arena, namespace);
         const bytes = self.dir.readFileAlloc(self.io, fname, arena, .limited(max_file)) catch |e| switch (e) {
@@ -210,20 +210,19 @@ pub const FileStore = struct {
 
     pub const readWhole = getNamespace;
 
-    /// History page over the `history` namespace file. The file still loads
-    /// whole (one namespace file — no per-row store exists here), but callers
-    /// get page semantics instead of a full namespace copy on each list
-    /// request: keys are parsed once, sorted numerically, and only the
-    /// selected page's values are returned (they borrow the loaded object in
-    /// `arena`). Mirrors SqliteStore.getHistoryPage limits: start applies
-    /// only with a positive limit; keys are hex ids.
+    /// History page over the `history` namespace file. The whole file is still
+    /// loaded, because this backend has no per-row store, but a list request
+    /// does not get a copy of the whole namespace: keys are parsed once, sorted
+    /// numerically, and only the selected page's values are returned (they
+    /// borrow the loaded object in `arena`). Mirrors SqliteStore.getHistoryPage
+    /// limits: start applies only with a positive limit; keys are hex ids.
     pub fn getHistoryPage(self: *FileStore, arena: std.mem.Allocator, page: ds.HistoryPage) Error!?[]ds.HistoryJob {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const obj = try self.load(arena, "history");
         const Entry = struct { key: []const u8, id: u64, val: json.Value };
         var entries: std.ArrayList(Entry) = .empty;
-        // Pre-size to count (no realloc churn on a full history file).
+        // Reserve for every key, so that a full history file does not reallocate.
         try entries.ensureTotalCapacityPrecise(arena, obj.count());
         var it = obj.iterator();
         while (it.next()) |kv| {
@@ -253,8 +252,8 @@ pub const FileStore = struct {
 
     /// Largest hex job id in the `history` file. The one-file-per-namespace
     /// backend still parses the file (there is no per-row store), but the
-    /// sort and page copy of getHistoryPage are skipped; callers needing only
-    /// the maximum get the same O(file) floor as any load, without O(n log n).
+    /// sort and page copy of getHistoryPage are skipped. A caller that needs
+    /// only the maximum pays O(file), as for any load, without O(n log n).
     pub fn getHistoryMaxJobId(self: *FileStore, arena: std.mem.Allocator) Error!?u64 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -413,12 +412,12 @@ test "FileStore: insert / get / update / delete round-trip + persistence" {
         try testing.expectEqual(@as(i64, 3), got.integer);
         try fs.insertItem(a, "moonraker", "file_manager.metadata_version", .{ .integer = 4 });
         try testing.expectEqual(@as(i64, 4), (try fs.getItem(a, "moonraker", "file_manager.metadata_version")).?.integer);
-        // a string record + a whole-namespace read
+        // A string record and a read of the whole namespace.
         try fs.insertItem(a, "moonraker", "instance_id", .{ .string = "abc123" });
         const ns = try fs.getNamespace(a, "moonraker");
         try testing.expectEqualStrings("abc123", ns.object.get("instance_id").?.string);
-        // Live namespace files are secret-bearing (same contents as a
-        // backup), so they publish owner-only regardless of umask.
+        // Live namespace files hold secrets (same contents as a backup), so only
+        // the owner may read them, whatever the umask.
         const st = try fs.dir.statFile(io, "moonraker.json", .{});
         try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
     }
@@ -605,7 +604,7 @@ test "FileStore restore: round-trips, replaces, drops, rejects duplicates" {
     try fs.insertItem(a, "keep", "k", .{ .integer = 1 });
     try fs.insertItem(a, "got", "k", .{ .integer = 2 });
     try fs.backupDatabase(a, dest_z);
-    // Live store drifts: archived namespace replaced, live-only one dies on restore.
+    // After the backup, change the archived namespace and add one. The restore must undo both.
     try fs.insertItem(a, "keep", "k", .{ .integer = 9 });
     try fs.insertItem(a, "extra", "k", .{ .integer = 3 });
     const info = try fs.restoreDatabase(a, dest_z);

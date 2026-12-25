@@ -1,17 +1,17 @@
-//! JobState component — tracks Klippy print_stats and fires state-change
-//! events into History and JobQueue.
+//! JobState component: tracks Klippy's print_stats and reports state changes
+//! to History and JobQueue.
 //!
 //! Equivalent to `vendor/moonraker/moonraker/components/job_state.py`.
 //!
 //! This component receives `print_stats` data from Klippy status updates,
-//! detects state transitions (standby→printing→paused→resumed→complete/error/
-//! cancelled), and notifies History (for live job tracking) and JobQueue
-//! (for auto-advance) directly.
+//! detects state changes (from standby through printing, paused and resumed to
+//! complete, error or cancelled), and notifies History (for live job tracking)
+//! and JobQueue (for auto-advance) directly.
 
 const std = @import("std");
 const jv = @import("../json/value.zig");
 
-// --- JobEvent — mirrors Moonraker common.JobEvent ---
+// --- JobEvent, as Moonraker's common.JobEvent ---
 
 pub const JobEvent = enum(u3) {
     standby = 1,
@@ -53,8 +53,8 @@ pub const JobStateCtx = struct {
     /// Threaded io for `mutex`; null in single-threaded tests (no locking).
     io: ?std.Io = null,
 
-    /// Cross-component sinks — set by App after init. Type-erased so this
-    /// low-level tracker does not import `history`/`job_queue` (they import
+    /// Cross-component sinks, set by App after init. They are type-erased so
+    /// that this module does not import `history` or `job_queue` (they import
     /// `JobEvent` from here; a typed pointer back would be a cycle).
     /// Each sink receives `(ctx, event, prev_ps, new_ps)` under Core.
     history_sink: ?SinkFn = null,
@@ -81,7 +81,7 @@ pub const JobStateCtx = struct {
     }
 
     /// Type-erased adapter for components (e.g. update_manager) that hold an
-    /// opaque printing-check callback rather than importing this module.
+    /// opaque printing-check callback and do not import this module.
     pub fn isActiveErased(ctx: *anyopaque) bool {
         const self: *const JobStateCtx = @ptrCast(@alignCast(ctx));
         return self.isActive();
@@ -192,18 +192,16 @@ pub const JobStateCtx = struct {
         self.last_event = event;
         self.unlock();
 
-        // Notify History for live job tracking.
         if (self.history_sink) |sink| if (self.history_ctx) |ctx| sink(ctx, event, prev_ps, new_ps);
 
-        // Notify JobQueue for auto-advance.
         if (self.job_queue_sink) |sink| if (self.job_queue_ctx) |ctx| sink(ctx, event, prev_ps, new_ps);
     }
 
-    /// Borrowed snapshot of the current stats. Only valid until the NEXT
-    /// updateStats (which recycles the inactive arena) — callers that need
-    /// the values beyond that must dup under Core.
-    /// Mutations (statusUpdate/handleDisconnect) run under Core, so a Core
-    /// holder is safe; off-Core callers must not borrow (see analysis).
+    /// Borrowed snapshot of the current stats, valid only until the next
+    /// updateStats, which recycles the inactive arena. Callers that need the
+    /// values longer must dup them under Core. Mutations (statusUpdate and
+    /// handleDisconnect) run under Core, so a Core holder is safe; off-Core
+    /// callers must not borrow (see analysis).
     pub fn getLastStats(self: *JobStateCtx) std.json.ObjectMap {
         return self.last_print_stats;
     }
@@ -382,7 +380,6 @@ test "statusUpdate idle to printing emits started" {
         js.statusUpdate(.{ .object = initial });
     }
 
-    // Build print_stats as std.json.Value
     var ps_map: std.json.ObjectMap = .empty;
     defer ps_map.deinit(std.heap.smp_allocator);
     try ps_map.put(std.heap.smp_allocator, "state", .{ .string = "printing" });

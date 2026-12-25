@@ -2,11 +2,13 @@
 //!
 //! Runs as an owned task with a `std.Io.Threaded` backend, creates a
 //! Unix-domain socket, accepts a single connection, and speaks the
-//! \x03-delimited JSON-RPC 2.0 protocol that the real Klippy uses.  The
+//! \x03-delimited JSON-RPC 2.0 protocol that the real Klippy uses. The
 //! simulator answers the bridge handshake (`info` polls, `objects/subscribe`,
 //! `objects/list` without `pause_resume`, `objects/query`,
 //! `list_endpoints`, `gcode/subscribe_output`), then answers gcode, print and
-//! query requests and its own endpoint `sim/echo` with fixed results. It never pushes unsolicited status.
+//! query requests and its own endpoint `sim/echo` with fixed results. It pushes
+//! status only for the object `sim_changing`, before and after it answers the
+//! subscription.
 //!
 //! Usage:
 //!   var sim = try KlippySim.init(alloc, ".zig-cache/tmp/<sub_path>/klippy.sock");
@@ -41,7 +43,7 @@ pub const KlippySim = struct {
 
     task: ?Io.Future(void) = null,
 
-    /// Atomic flags for synchronisation with the test thread.
+    /// Atomic flags for synchronization with the test thread.
     ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),

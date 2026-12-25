@@ -1,8 +1,8 @@
 //! Directory fsync helpers: make a rename/link/delete inside a directory
-//! survive power loss. `std.Io.Dir` has no sync verb, and Dir handles may
-//! be O_PATH which fsync rejects, so a plain open gives a syncable fd.
-//! Shared by both DataStore backends and file publishers: neither backend
-//! owns the primitive, so neither imports the other for it.
+//! survive power loss. `std.Io.Dir` has no sync operation, and a Dir handle
+//! may be O_PATH, which fsync rejects, so a plain open gives an fd that can be
+//! synced. Both DataStore backends and the file publishers share this file, so
+//! that neither backend imports the other for it.
 const std = @import("std");
 
 /// fsync a directory by path. Returns anyerror on failure; callers map

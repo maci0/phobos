@@ -43,9 +43,9 @@ pub const TransportType = enum {
 
 const testing = std.testing;
 
-// Declaration order is load-bearing (registry derives multi-verb method
+// Declaration order matters (registry derives multi-verb method
 // names in it), and fromHttp/prefix drive all HTTP routing: PUT/HEAD must
-// stay unrouted (null), not alias to GET/POST.
+// stay unrouted (null) and not alias to GET/POST.
 test "RequestType: prefix, fromHttp, and declaration order" {
     try testing.expectEqualStrings("get_", RequestType.GET.prefix());
     try testing.expectEqualStrings("post_", RequestType.POST.prefix());

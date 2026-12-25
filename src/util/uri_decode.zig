@@ -1,6 +1,6 @@
 //! Percent-decoding for URI components.
 //!
-//! Split out of the HTTP transport so file-path consumers do not import
+//! Separate from the HTTP transport so that file-path consumers do not import
 //! the transport (and its TestServer test graph) only to decode a path.
 const std = @import("std");
 

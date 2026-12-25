@@ -2,9 +2,8 @@
 //! precision, matching Python `round(x, ndigits)`: extra f128 precision
 //! retains binary64's decimal tie direction before rounding, exact ties go
 //! to the even last digit, and a zero result keeps the input's sign.
-//! `history` (sensor precision, negative allowed) and `paneldue`
-//! (non-negative decimals) both need this; one implementation so the two
-//! copies cannot drift.
+//! Shared by `history` (sensor precision, negative allowed) and `paneldue`
+//! (non-negative decimals).
 
 const std = @import("std");
 

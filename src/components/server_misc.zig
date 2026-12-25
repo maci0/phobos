@@ -1,10 +1,10 @@
 //! Miscellaneous server endpoints from Moonraker's core server:
 //!
-//!   POST /server/restart          → server.restart
-//!   POST /server/logs/rollover    → server.logs.rollover
+//!   POST /server/restart          (server.restart)
+//!   POST /server/logs/rollover    (server.logs.rollover)
 //!
 //! server.restart (server.py _handle_server_restart):
-//!   Response: "ok" (a bare string, matching the Python `-> str` return type).
+//!   Response: "ok" (a bare string, as the Python handler returns a `str`).
 //!   The restart follows 100 ms later, as in Moonraker. Unlike Moonraker,
 //!   phobos refuses it during a print and while an update runs.
 //!
@@ -51,10 +51,9 @@ pub const ServerMiscCtx = struct {
 
 // --- Handlers ---
 
-/// POST /server/restart → "ok"
-/// Moonraker returns the bare string "ok" (not an object), matching Python
-/// `async def _handle_server_restart(...) -> str: return "ok"`.
-/// A second request before the restart starts no other one.
+/// POST /server/restart. Moonraker returns the bare string "ok" (not an
+/// object): `async def _handle_server_restart(...) -> str: return "ok"`.
+/// A second request before the restart does not start another one.
 pub fn handleRestart(ctx: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
     const c: *ServerMiscCtx = @ptrCast(@alignCast(ctx));
     if (c.printing_check) |isPrinting| if (isPrinting(c.printing_ctx.?)) return error.PrinterBusy;
@@ -70,7 +69,7 @@ const moonraker_rollover_error = "File Logging Disabled";
 /// (`KlippyConnection.rollover_log`); phobos never detects one.
 const klipper_rollover_error = "Unable to detect Klipper Service, cannot perform manual rollover";
 
-/// POST /server/logs/rollover → {"rolled_over": [], "failed": {...}}
+/// POST /server/logs/rollover answers {"rolled_over": [], "failed": {...}}.
 /// Every requested application fails with Moonraker's text for its missing
 /// log or service. Another string `application` is error.UnknownApplication
 /// ("Unknown application <app>"); null or a number, which Moonraker
@@ -99,14 +98,14 @@ pub fn handleLogsRollover(_: *anyopaque, params: std.json.Value, alloc: std.mem.
 pub fn registerServerMisc(reg: *Registry, ctx: *ServerMiscCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
 
-    // POST /server/restart: single verb → "server.restart"
+    // A single verb, so the method name is "server.restart".
     try reg.registerEndpoint(
         .{ .path = "/server/restart", .methods = &.{.POST} },
         c,
         handleRestart,
     );
 
-    // POST /server/logs/rollover: single verb → "server.logs.rollover"
+    // A single verb, so the method name is "server.logs.rollover".
     try reg.registerEndpoint(
         .{ .path = "/server/logs/rollover", .methods = &.{.POST} },
         c,
@@ -164,7 +163,7 @@ test "handleRestart: refused during a print, during an update and without a daem
     try testing.expect(ctx.restart_task == null);
 }
 
-test "handleLogsRollover: no param → both apps in failed, none rolled_over" {
+test "handleLogsRollover: no param puts both apps in failed, none in rolled_over" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -179,7 +178,7 @@ test "handleLogsRollover: no param → both apps in failed, none rolled_over" {
     try testing.expectEqualStrings("Unable to detect Klipper Service, cannot perform manual rollover", failed.get("klipper").?.string);
 }
 
-test "handleLogsRollover: application=moonraker → only moonraker in failed" {
+test "handleLogsRollover: application=moonraker puts only moonraker in failed" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -194,7 +193,7 @@ test "handleLogsRollover: application=moonraker → only moonraker in failed" {
     try testing.expectEqual(@as(usize, 0), result.object.get("rolled_over").?.array.items.len);
 }
 
-test "handleLogsRollover: application=klipper → only klipper in failed" {
+test "handleLogsRollover: application=klipper puts only klipper in failed" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -228,7 +227,7 @@ test "handleLogsRollover: response has both rolled_over and failed keys" {
     var ctx: ServerMiscCtx = .{ .io = testing.io };
 
     const result = try handleLogsRollover(@ptrCast(&ctx), .null, a);
-    // Values, not just keys: swapped/missing error text must fail here.
+    // Check the values too: swapped or missing error text must fail here.
     try testing.expectEqual(@as(usize, 0), result.object.get("rolled_over").?.array.items.len);
     const failed = result.object.get("failed").?.object;
     try testing.expectEqualStrings(moonraker_rollover_error, failed.get("moonraker").?.string);

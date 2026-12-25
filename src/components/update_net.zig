@@ -396,8 +396,8 @@ fn copyPersistent(io: Io, alloc: Allocator, source: Dir, target: Dir, path: []co
             defer child.close(io);
             const output = try target.createDirPathOpen(io, path, .{});
             defer output.close(io);
-            // Byte order, not readdir order: which files landed before
-            // a budget/error stop must replay identically (DST).
+            // Byte order, not readdir order: a stop on the budget or an error
+            // must leave the same files behind in every replay.
             var names: std.ArrayList([]const u8) = .empty;
             defer {
                 for (names.items) |n| alloc.free(n);
@@ -437,12 +437,12 @@ fn temporary(io: Io, parent: Dir, name_buffer: []u8) ![]const u8 {
     return error.PathAlreadyExists;
 }
 
-/// The old directory is retained for rollback. A failed publish restores it, and
-/// `Target.open` repairs an interrupted one.
 /// Install `release` over the target. A normal update returns false when the
 /// installed version already matches. `recover` (Forge-X `ZipDeploy.recover`)
 /// installs over a missing or invalid release and over the same version; an
 /// install that is a git checkout is still refused.
+/// The old directory is retained for rollback. A failed publish restores it, and
+/// `Target.open` repairs an interrupted one.
 pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: Release, recover: bool) !bool {
     if (target.read(alloc, io, src)) |old| {
         if (!recover and std.mem.eql(u8, std.mem.trimStart(u8, old.version, "v"), std.mem.trimStart(u8, release.version, "v"))) return false;
@@ -903,7 +903,7 @@ test "recover reinstalls over an invalid install but refuses a git checkout" {
     const target = try Target.open(alloc, io, try temp.dir.realPathFileAlloc(io, "client", alloc), null);
     defer target.close(io);
     const release: Release = .{ .version = "2.0", .url = "http://127.0.0.1:1/unused", .size = (try archive.stat(io)).size };
-    // No release_info.json: an update refuses, recovery proceeds.
+    // Without release_info.json an update refuses and recovery proceeds.
     try testing.expectError(error.InvalidRelease, install(alloc, io, target, fixture_source, release, false));
     var server = try FixtureHttp.init(io);
     defer server.server.deinit(io);
@@ -1410,14 +1410,13 @@ test "fuzz malformed ZIP archives fail inside a private directory" {
                     error.FileNotFound => return error.TestUnexpectedResult,
                     else => {},
                 };
-                // Pair assertion across the extraction boundary: every
-                // regular file that landed in `out` must be a plain file
-                // strictly inside it whose contents match the bytes the
-                // archive claimed. On error `extract` may leave earlier
-                // entries behind (callers install into a private staging
-                // dir, never the live tree), so only the no-escape /
-                // no-link / content-true properties are pinned, for both
-                // the success and the error path.
+                // Check what extraction left behind: every regular file in
+                // `out` must be a plain file strictly inside it whose contents
+                // match the bytes the archive claimed. On error `extract` may
+                // leave earlier entries behind (callers install into a private
+                // staging dir, never the live tree). So after success and after
+                // an error, this checks only that nothing escapes, nothing is a
+                // link and the contents are true.
                 var stack: std.ArrayList(Io.Dir) = .empty;
                 defer {
                     for (stack.items) |d| d.close(testing.io);

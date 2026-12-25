@@ -1,10 +1,10 @@
-//! server.notifiers.* API component — Moonraker-compatible notifier list.
+//! server.notifiers.* API component: Moonraker-compatible notifier list.
 //!
 //! Matches the endpoints registered in
 //! `vendor/moonraker/moonraker/components/notifier.py` (Notifier):
 //!
-//!   GET  /server/notifiers/list   → server.notifiers.list
-//!   POST /debug/notifiers/test    → debug.notifiers.test (debug only)
+//!   GET  /server/notifiers/list   (server.notifiers.list)
+//!   POST /debug/notifiers/test    (debug.notifiers.test, debug only)
 //!
 //! `[notifier <name>]` sections fill the list. Sending needs apprise, which
 //! phobos does not link: the test endpoint and Klipper `notify` remote method
@@ -99,7 +99,7 @@ fn optString(s: ?[]const u8) std.json.Value {
 
 // --- Handlers ---
 
-/// GET /server/notifiers/list → {"notifiers": [...]}
+/// GET /server/notifiers/list answers {"notifiers": [...]}.
 pub fn handleNotifierList(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *NotifierCtx = @ptrCast(@alignCast(ctx_ptr));
     var arr: std.json.Array = .init(alloc);
@@ -154,7 +154,7 @@ pub fn registerNotifier(reg: *Registry, ctx: *NotifierCtx) !void {
     );
 
     // POST /debug/notifiers/test is a debug endpoint in Moonraker
-    // (register_debug_endpoint → includes WEBSOCKET transport in prod).
+    // (register_debug_endpoint includes the WEBSOCKET transport in prod).
     try reg.registerEndpoint(
         .{ .path = "/debug/notifiers/test", .methods = &.{.POST} },
         c,
@@ -227,7 +227,7 @@ test "handleNotifierList: returns empty notifiers array" {
     try testing.expectEqual(@as(usize, 0), notifiers.array.items.len);
 }
 
-test "handleNotifierTest: missing name → InvalidParams" {
+test "handleNotifierTest: a missing name gives InvalidParams" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -250,7 +250,7 @@ test "handleNotifierTest: configured notifier cannot send without apprise" {
     try testing.expectError(error.NotFound, handleNotifierTest(@ptrCast(&ctx), missing, a));
 }
 
-test "handleNotifierTest: known name but no notifiers → NotFound" {
+test "handleNotifierTest: a known name without notifiers gives NotFound" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -316,8 +316,9 @@ test "notifier remote action resolves configured names and reports unavailable t
         const request = try std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .method = "notify", .params = .{ .name = name, .message = "done" }, .id = 1 }, .{});
         const response = try dispatcher.handle(request, a);
         const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, response, .{});
-        // Configured name → AppriseNotAvailable maps to 400 (jsonrpc.zig
-        // "Apprise not available"); missing name → NotFound -32601.
+        // A configured name gives AppriseNotAvailable, which maps to 400
+        // (jsonrpc.zig "Apprise not available"). A missing name gives NotFound,
+        // which is -32601.
         const code = parsed.object.get("error").?.object.get("code").?.integer;
         try testing.expectEqual(@as(i64, if (std.mem.eql(u8, name, "missing")) -32601 else 400), code);
         if (!std.mem.eql(u8, name, "missing"))

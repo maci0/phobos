@@ -1,4 +1,4 @@
-//! server.history.* API component — Moonraker-compatible print job history.
+//! server.history.* API component: Moonraker-compatible print job history.
 //!
 //! Matches the endpoints registered in
 //! `vendor/moonraker/moonraker/components/history.py`:
@@ -983,7 +983,7 @@ pub fn handleTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator
 /// POST /server/history/reset_totals
 pub fn handleResetTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
-    // Refuse to reset while a job is running — otherwise the in-flight job's
+    // Refuse to reset while a job is running. Otherwise the in-flight job's
     // accounting is folded into a half-cleared total (Moonraker raises
     // a plain ServerError).
     if (c.current_job != null) return error_text.failWith(error.PrinterBusy, .bad_request, "Job in progress, cannot reset totals", .{});
@@ -2168,7 +2168,7 @@ test "onJobStateChanged started when previous in-progress: cancels previous, sta
     ctx.onJobStateChanged(JobEvent.started, .empty, ps1);
     const first_id = ctx.current_job.?.id;
 
-    // Start second job — should cancel first.
+    // Start second job. It should cancel the first.
     var ps2: std.json.ObjectMap = .empty;
     try ps2.put(a, "filename", .{ .string = "second.gcode" });
     ctx.onJobStateChanged(JobEvent.started, ps1, ps2);

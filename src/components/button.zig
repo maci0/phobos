@@ -12,8 +12,8 @@ const sleep = @import("../util/sleep.zig");
 const json = @import("../json/value.zig");
 const Value = std.json.Value;
 const max_user_data_bytes = 64 * 1024;
-/// Cap on configured buttons. Each live button pins a GPIO input handle and
-/// two tasks in `start`, so the map must not grow unbounded from a fat config.
+/// Limit on configured buttons. Each live button holds a GPIO input handle and
+/// two tasks in `start`, so a large config must not grow the map without bound.
 pub const max_buttons: usize = 64;
 /// Debounced events of one button that are running or waiting. A template that
 /// can stop the printer gets one more slot, so waiting events never refuse it.
@@ -132,7 +132,7 @@ pub const Button = struct {
     }
 
     /// Core held, released while waiting: return once every earlier event of
-    /// this button has finished. The slot kept for stops is not for waiting.
+    /// this button has finished. An event in the slot kept for stops may not wait.
     fn awaitTurn(self: *Button, id: u64) !void {
         if (self.event_count > max_events and self.events[max_events].id == id) return error.TooManyEvents;
         while (self.events[0].id != id) {
@@ -414,7 +414,7 @@ fn runTemplates(button: *Button) void {
         defer if (ctx.core) |core| core.unlock(io);
         button.settle(@max(clock.monotonicSeconds(io), deadline orelse 0));
         while (button.takeEvent()) |pending| button.renders.concurrent(io, renderEvent, .{ button, pending }) catch {
-            // Without a free task the worker renders, and may block.
+            // Without a free task this worker renders the template and may block.
             if (ctx.core) |core| core.unlock(io);
             defer if (ctx.core) |core| core.lock(io);
             renderEvent(button, pending);

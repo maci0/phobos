@@ -1,8 +1,8 @@
 //! Endpoint registry.
 //!
 //! Mirrors Moonraker's `APIDefinition` (vendor/moonraker/moonraker/common.py):
-//! a single `registerEndpoint` call wires BOTH an HTTP route (path + verb) and
-//! the derived JSON-RPC method name(s) into the shared `Dispatcher`, so the one
+//! a single `registerEndpoint` call registers both an HTTP route (path + verb)
+//! and the derived JSON-RPC method name(s) in the shared `Dispatcher`, so the one
 //! handler is reachable over every transport.
 //!
 //! JSON-RPC name derivation (`APIDefinition.create`):
@@ -19,7 +19,7 @@ pub const RequestType = @import("enums.zig").RequestType;
 pub const TransportType = @import("enums.zig").TransportType;
 
 /// The handler signature is the Dispatcher's erased handler: it is invoked the
-/// same way for HTTP and JSON-RPC, the transport only differs in framing.
+/// same way for HTTP and JSON-RPC, and the transports differ only in framing.
 pub const HandlerFn = jsonrpc.HandlerFn;
 
 /// Definition of one endpoint. `methods` is the set of HTTP verbs the path
@@ -33,16 +33,17 @@ pub const ApiDef = struct {
     wrap_result: bool = true,
     auth_required: bool = true,
     /// Klipper-proxied endpoint (Moonraker `is_remote=True`). Such endpoints
-    /// accept GET|POST on the HTTP route but map to a SINGLE dotted JSON-RPC
+    /// accept GET|POST on the HTTP route but map to a single dotted JSON-RPC
     /// method with no `get_`/`post_` verb prefix (common.py APIDefinition.create).
     is_remote: bool = false,
     /// Force verb-prefixed JSON-RPC names even for a single-verb registration.
     /// Use when one HTTP path is split across separate registrations per verb
     /// (different handlers) but Moonraker treats it as multi-verb, e.g.
-    /// `/server/files/directory` → `server.files.get_directory`/`post_`/`delete_`.
+    /// `/server/files/directory`, which gives `server.files.get_directory`, and
+    /// the same with `post_` and `delete_`.
     multi_verb: bool = false,
     /// Read-only handler that touches no Core-protected state: both transports run
-    /// it WITHOUT the Core lock so concurrent reads execute in parallel. Only set
+    /// it without the Core lock so concurrent reads execute in parallel. Only set
     /// for handlers proven not to mutate shared state or emit notifications.
     off_core: bool = false,
     /// The next request of the same WebSocket connection starts after this
@@ -94,10 +95,9 @@ pub fn deriveMethodName(
     return name;
 }
 
-/// Derive the dotted JSON-RPC method name at COMPTIME into a static string that
-/// lives in `.rodata`, so registration allocates no names.
-/// The Dispatcher requires stable-lifetime keys; a comptime literal trivially
-/// satisfies that.
+/// Derive the dotted JSON-RPC method name at compile time into a static string
+/// that lives in `.rodata`, so registration allocates no names. The Dispatcher
+/// requires keys that stay valid, and a comptime literal does.
 fn deriveNameConst(comptime path: []const u8, comptime verb: RequestType, comptime multi: bool) []const u8 {
     const arr = comptime blk: {
         var buf: [max_method_name]u8 = undefined;
@@ -113,8 +113,8 @@ pub const Registry = struct {
     alloc: std.mem.Allocator,
     dispatcher: *jsonrpc.Dispatcher,
     routes: std.ArrayList(Route) = .empty,
-    /// path → route index per verb, so `lookup` is O(1) instead of
-    /// a linear scan of every route on each HTTP request. Values are indices into
+    /// Route index per verb for each path, so that `lookup` is O(1) and does
+    /// not scan every route on each HTTP request. Values are indices into
     /// `routes.items` (stable across ArrayList reallocation, unlike pointers).
     /// Keys are the comptime-literal `def.path` strings: stable, no dup needed.
     path_index: std.StringHashMapUnmanaged(VerbSlots) = .empty,

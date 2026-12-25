@@ -9,16 +9,17 @@
 //!
 //! `Template.init` parses the statement structure and checks the syntax of
 //! every expression (a malformed template fails there, like Moonraker's
-//! `config.gettemplate`); `Template.render` is the MQTT-sensor path: it
-//! provides `payload` + a `set_result(name, value)` callable that records
+//! `config.gettemplate`). `Template.render` serves the MQTT sensors: it
+//! provides `payload` and a `set_result(name, value)` callable that records
 //! numeric measurements, and discards the text. Expressions are parsed again
 //! and evaluated on each render.
 //!
-//! This is NOT full Jinja (no inheritance/macros/imports/sandbox); it implements
-//! the language subset Moonraker realistically uses. Tuple and attribute
-//! targets, block `set`, changing a list in place, and the filters that lay out
-//! text (`indent`, `wordwrap`, `batch`, `groupby`) are among what is missing. Render state is arena-scoped per render; a template keeps only
-//! its source and statement tree.
+//! This is not full Jinja: inheritance, macros, imports and the sandbox are
+//! missing. It implements the language subset Moonraker realistically uses.
+//! Tuple and attribute targets, block `set`, changing a list in place, and the
+//! filters that lay out text (`indent`, `wordwrap`, `batch`, `groupby`) are among
+//! what is missing. Render state lives in an arena per render; a template keeps
+//! only its source and statement tree.
 
 const std = @import("std");
 const confighelper = @import("../config/confighelper.zig");
@@ -89,9 +90,10 @@ pub const Template = struct {
         return alloc.dupe(u8, unicode_case.trim(writer.buffered()));
     }
 
-    /// Execute with `payload` + `set_result`, recording measurements into
-    /// `out` (name → .integer/.float). Only results enter `arena`; temporary
-    /// evaluation uses at most `max_render_bytes` and `max_render_steps`.
+    /// Execute with `payload` and `set_result`, recording measurements into
+    /// `out` as `.integer` or `.float` under their names. Only results enter
+    /// `arena`; temporary evaluation uses at most `max_render_bytes` and
+    /// `max_render_steps`.
     pub fn render(self: *const Template, arena: std.mem.Allocator, payload: []const u8, out: *std.json.ObjectMap) RenderError!void {
         var storage: [max_render_bytes]u8 = undefined;
         var bounded = std.heap.FixedBufferAllocator.init(&storage);
@@ -123,7 +125,7 @@ const Node = union(enum) {
 const Branch = struct { cond: []const u8, body: []Node };
 
 // ===========================================================================
-// Tokenizer + parser → AST
+// Tokenizer and parser, which build the AST
 // ===========================================================================
 
 const Token = union(enum) {
@@ -632,15 +634,15 @@ const Parser = struct {
 
     /// Jinja inline conditional: `A if cond else B`, or `A if cond`
     /// (undefined when cond is false). The true branch must not be
-    /// evaluated until the condition is known, so: skip-parse A in
-    /// skip mode to find `if`, evaluate cond, then rewind and parse
-    /// only the chosen branch for real. The unchosen branch is still
-    /// syntax-checked in skip mode. A skipped expression is parsed once:
-    /// probing it again would double the work at every nesting level.
+    /// evaluated until the condition is known. So parse A in skip mode to
+    /// find `if`, evaluate cond, then rewind and parse only the chosen
+    /// branch for real. The unchosen branch is still syntax-checked in
+    /// skip mode. A skipped expression is parsed once: probing it again
+    /// would double the work at every nesting level.
     fn parseConditional(self: *Parser) RenderError!Value {
         const start = self.pos;
         const outer_skip = self.skip;
-        // Probe pass: was there an `if` after the true-branch expression?
+        // Probe: does an `if` follow the true-branch expression?
         self.skip += 1;
         const probed = self.parseOr() catch |err| {
             self.skip = outer_skip;
@@ -655,8 +657,8 @@ const Parser = struct {
             return self.parseOr();
         }
         if (outer_skip > 0) {
-            // Already skipping: whole conditional is skipped; parse
-            // cond and else-branch in skip mode and discard.
+            // The whole conditional is skipped: parse cond and the else
+            // branch in skip mode and discard them.
             _ = self.parseOr() catch |err| return err;
             if (self.match("else")) _ = try self.parseExpr();
             return .null;
@@ -665,13 +667,13 @@ const Parser = struct {
         if (truthy(cond)) {
             self.pos = start;
             const v = try self.parseOr();
-            // consume `if cond` (cond re-parsed in skip mode)
+            // Consume `if cond`; cond is parsed again in skip mode.
             if (!self.match("if")) return error.ParseError;
             try self.skipOperand(parseOr);
             if (self.match("else")) try self.skipOperand(parseExpr);
             return v;
         }
-        // cond false: discard true branch (already skip-parsed), take else.
+        // cond is false: the true branch was already parsed in skip mode, so take the else.
         if (self.match("else")) return self.parseExpr();
         return missing_value;
     }
@@ -917,9 +919,9 @@ const Parser = struct {
         if (std.mem.eql(u8, name, "none") or std.mem.eql(u8, name, "None")) return .null;
         if (std.mem.eql(u8, name, "true") or std.mem.eql(u8, name, "True")) return .{ .bool = true };
         if (std.mem.eql(u8, name, "false") or std.mem.eql(u8, name, "False")) return .{ .bool = false };
-        // Jinja: an undefined name is the special "undefined" value: it renders
-        // empty, `is defined` is false, and `|default(x)` rescues it. Only
-        // *operations* on it (member/index/arithmetic) error.
+        // In Jinja an undefined name has the special "undefined" value: it
+        // renders empty, `is defined` is false, and `|default(x)` replaces it.
+        // Only an operation on it (member, index, arithmetic) is an error.
         return if (self.ctx.scope.find(name)) |value| value.* else missing_value;
     }
 
@@ -1529,8 +1531,8 @@ fn applyFilter(arena: std.mem.Allocator, filter: Filter, input: Value, args: Fil
                 }
                 return .{ .float = rounded };
             } else if (std.mem.eql(u8, method, "ceil") or std.mem.eql(u8, method, "floor")) {
-                // nd is an int() already; scale by 10^nd (bounded: roundHalfEven
-                // domain) and saturate non-finite results to an error.
+                // nd is an int() already. Scale by 10^nd, within the domain of
+                // roundHalfEven; a result that is not finite is an error.
                 if (nd > 308 or nd < -308) return error.EvalError;
                 const scale = std.math.pow(f64, 10, @floatFromInt(nd));
                 const scaled = f * scale;
@@ -1731,8 +1733,8 @@ fn applyFilter(arena: std.mem.Allocator, filter: Filter, input: Value, args: Fil
         },
         .list => {
             // Jinja list(): arrays pass through, objects list their keys,
-            // strings list their code points, undefined lists empty; none and
-            // other scalars error (not iterable).
+            // strings list their code points, undefined gives an empty list;
+            // none and other scalars are errors (not iterable).
             return switch (v) {
                 .array => v,
                 .object => applyFilter(arena, .keys, v, args),
@@ -2123,12 +2125,12 @@ fn arith(arena: std.mem.Allocator, op: u8, left: Value, right: Value) RenderErro
         const a = l.integer;
         const b = r.integer;
         return switch (op) {
-            // Checked, not wrapping: `maxInt + 1` must fail loudly rather
-            // than silently flip sign and drive a sensor threshold wrong.
+            // Checked, not wrapping: `maxInt + 1` must fail. A silent sign
+            // change would put a sensor on the wrong side of a threshold.
             '+' => if (@addWithOverflow(a, b)[1] != 0) error.EvalError else .{ .integer = a + b },
             '-' => if (@subWithOverflow(a, b)[1] != 0) error.EvalError else .{ .integer = a - b },
             '*' => if (@mulWithOverflow(a, b)[1] != 0) error.EvalError else .{ .integer = a * b },
-            // b==0 → error; a==minInt and b==-1 would overflow @divFloor/@mod.
+            // b == 0 is an error; a == minInt with b == -1 would overflow @divFloor/@mod.
             'F' => if (b == 0 or (a == std.math.minInt(i64) and b == -1)) error.EvalError else .{ .integer = @divFloor(a, b) },
             '%' => if (b == 0 or (a == std.math.minInt(i64) and b == -1)) error.EvalError else .{ .integer = @mod(a, b) },
             else => error.EvalError,
@@ -2964,7 +2966,7 @@ test "sensor template: chained comparisons match Jinja" {
     try testing.expectEqualStrings("True", try renderTextForTest(a, "{ 1 < 2 > 0 }", &.{}));
     // Short-circuit: a false first link must not evaluate the rest.
     try testing.expectEqualStrings("False", try renderTextForTest(a, "{ 3 < 2 < missing.attr }", &.{}));
-    // Single comparisons unchanged.
+    // A single comparison is not a chain.
     try testing.expectEqualStrings("True", try renderTextForTest(a, "{ 1 < 2 }", &.{}));
     try testing.expectEqualStrings("True", try renderTextForTest(a, "{ 1 == 1 }", &.{}));
 }
@@ -3185,13 +3187,13 @@ test "filters: upper, lower, title, length, first and last handle non-ASCII" {
     try testing.expectEqualStrings("\u{e9}", try renderTextForTest(a, "{ s|first }", &.{.{ "s", .{ .string = "\u{e9}lan" } }}));
     try testing.expectEqualStrings("\u{e9}", try renderTextForTest(a, "{ s|last }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
     try testing.expectEqualStrings("\u{1f600}", try renderTextForTest(a, "{ s|last }", &.{.{ "s", .{ .string = "a\u{1f600}" } }}));
-    // Python `str.strip()` / `float()` treat U+00A0 as whitespace; an
-    // ASCII-only trim kept it attached and numeric conversion then failed.
+    // Python `str.strip()` / `float()` treat U+00A0 as whitespace. An
+    // ASCII-only trim would keep it, and the numeric conversion would then fail.
     try testing.expectEqualStrings("x", try renderTextForTest(a, "{ s|trim }", &.{.{ "s", .{ .string = "\u{a0}x\u{a0}" } }}));
     try testing.expectEqualStrings("5.0", try renderTextForTest(a, "{ s|float }", &.{.{ "s", .{ .string = "\u{a0}5\u{a0}" } }}));
     try testing.expectEqualStrings("5", try renderTextForTest(a, "{ s|int }", &.{.{ "s", .{ .string = "\u{2003}5\u{3000}" } }}));
-    // Python int()/float() accept Unicode decimal digits; ASCII-only
-    // parsing returned the 0 default for e.g. an Arabic-Indic payload.
+    // Python int()/float() accept Unicode decimal digits. ASCII-only
+    // parsing would return the 0 default, e.g. for an Arabic-Indic payload.
     try testing.expectEqualStrings("123", try renderTextForTest(a, "{ s|int }", &.{.{ "s", .{ .string = "\u{661}\u{662}\u{663}" } }}));
     try testing.expectEqualStrings("1.5", try renderTextForTest(a, "{ s|float }", &.{.{ "s", .{ .string = "\u{ff11}.5" } }}));
     // `std.fmt` accepts some of these; Python refuses them and Jinja falls back.
@@ -3238,10 +3240,10 @@ test "template whitespace: newlines and Unicode spaces separate tokens like Jinj
         .{ "x", .{ .integer = 41 } },
         .{ "s", .{ .string = "caf\u{e9}" } },
     };
-    // Jinja/Python `\s` in expressions covers newlines/tabs and Unicode
-    // spaces; an ASCII-space-only skip left real multiline templates and
-    // NBSP-padded expressions unparseable. (Statement/output edges already
-    // trim `\r\n`; interior token gaps are the parser's job.)
+    // Jinja/Python `\s` in expressions covers newlines, tabs and Unicode
+    // spaces. If the parser skipped only ASCII spaces, multiline templates and
+    // NBSP-padded expressions would not parse. (Statement and output edges are
+    // trimmed of `\r\n` elsewhere; the parser skips the gaps between tokens.)
     try testing.expectEqualStrings("42", try renderTextForTest(a, "{ x +\n1 }", &x));
     try testing.expectEqualStrings("41", try renderTextForTest(a, "{\nx\n}", &x));
     try testing.expectEqualStrings("41", try renderTextForTest(a, "{x\u{a0}+\u{2003}0}", &x));
@@ -3296,9 +3298,9 @@ test "malformed templates error, never crash" {
     for ([_][]const u8{ "{% set a, b = x %}", "{% set x.y = 1 %}", "{% set = 1 %}", "{% set 1a = 1 %}", "{% for (k, v) in x %}{% endfor %}", "{% for k, in x %}{% endfor %}" }) |target|
         try testing.expectError(error.ParseError, Template.init(a, target));
     try testing.expectError(error.EvalError, renderTextForTest(a, "{ none|list }", &.{}));
-    // Operating on undefined errors (member access on the undefined value)...
+    // An operation on undefined, such as member access, is an error.
     try testing.expectError(error.EvalError, renderToMap(a, "{ undefined_var.attr }", "{}"));
-    // ...but a bare undefined name renders empty (Jinja undefined), not an error.
+    // A bare undefined name renders empty, as in Jinja.
     try testing.expectEqualStrings("", try renderTextForTest(a, "{ undefined_var }", &.{}));
 }
 
@@ -3307,13 +3309,12 @@ test "i64.min edge cases don't overflow (abs, range, // -1, % -1)" {
     defer arena.deinit();
     const a = arena.allocator();
     const min = std.math.minInt(i64);
-    // abs(i64.min) promotes to float instead of overflowing. Exact value,
-    // not just non-empty: a wrapped i64 abs would print the negative min
-    // (still non-empty) and pass `s.len > 0`; the float promotion must
-    // print exactly 2^63.
+    // abs(i64.min) becomes a float instead of overflowing. Compare the exact
+    // value: a wrapped i64 abs would print the negative min, which a check for
+    // non-empty text accepts. The float must print exactly 2^63.
     const s = try renderTextForTest(a, "{ x|abs }", &.{.{ "x", .{ .integer = min } }});
     try testing.expectEqualStrings("9.223372036854776e+18", s);
-    // range with i64.min lower bound is rejected by the bound check, not a crash.
+    // The bound check rejects a range that starts at i64.min, without a crash.
     try testing.expectError(error.EvalError, renderToMap(a, "{ set_result(\"r\", range(-9223372036854775807 - 1, 1)|length) }", "{}"));
     // Integer overflow must error, not wrap to the opposite sign.
     try testing.expectError(error.EvalError, renderToMap(a, "{ set_result(\"r\", 9223372036854775807 + 1) }", "{}"));
@@ -3322,7 +3323,7 @@ test "i64.min edge cases don't overflow (abs, range, // -1, % -1)" {
     // minInt // -1 and minInt % -1 error rather than overflow.
     try testing.expectError(error.EvalError, renderTextForTest(a, "{ x // -1 }", &.{.{ "x", .{ .integer = min } }}));
     try testing.expectError(error.EvalError, renderTextForTest(a, "{ x % -1 }", &.{.{ "x", .{ .integer = min } }}));
-    // Negating i64.min overflows: now an EvalError, not a wrap.
+    // Negating i64.min would overflow, so it is an EvalError.
     try testing.expectError(error.EvalError, renderTextForTest(a, "{ -x }", &.{.{ "x", .{ .integer = min } }}));
 }
 

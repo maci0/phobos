@@ -113,7 +113,7 @@ pub const JobQueueCtx = struct {
     delay_thread: ?std.Io.Future(void) = null,
     /// Atomic flag that cancels any running transition_delay timer.
     delay_cancel: std.Io.Event = .unset,
-    /// Monotonic suffix for job ids — guarantees uniqueness even when two jobs
+    /// Monotonic suffix for job ids. It guarantees uniqueness even when two jobs
     /// are enqueued within the same clock nanosecond (a tight `post_job` loop).
     job_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Client idempotency keys already applied by `handlePostJob` (FIFO, bounded).
@@ -463,11 +463,11 @@ pub const JobQueueCtx = struct {
         self.save_mutex.lockUncancelable(self.clock_io);
         defer self.save_mutex.unlock(self.clock_io);
         const queue = buildResponse(self, arena) catch |err| {
-            std.log.warn("failed to persist job queue: {} — queued jobs may be lost on restart", .{err});
+            std.log.warn("failed to persist job queue: {}. Queued jobs may be lost on restart", .{err});
             return;
         };
         self.store.insertItem(arena, ns_queue, queue_key, queue) catch |err|
-            std.log.warn("failed to persist job queue: {} — queued jobs may be lost on restart", .{err});
+            std.log.warn("failed to persist job queue: {}. Queued jobs may be lost on restart", .{err});
     }
 
     /// Load persisted jobs from store. The persisted `queue_state` is ignored:
@@ -525,7 +525,7 @@ pub const JobQueueCtx = struct {
 
 /// Dispatch worker body. After a completed print it sleeps out the transition
 /// delay, waking early when the cancel event is set (pause/abort/deinit).
-/// NOTE: never null `delay_thread` from here — only the joiner
+/// NOTE: never null `delay_thread` from here. Only the joiner
 /// (cancelDelayTimer/deinit) clears it after the join, else a concurrent
 /// joiner could read null, skip the join, and leak/UAF the running thread.
 fn transitionDelayCallback(self: *JobQueueCtx, reason: DispatchReason) void {
@@ -645,10 +645,10 @@ pub fn handleStatus(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator
     return buildResponse(c, alloc);
 }
 
-/// POST /server/job_queue/job — enqueue filenames
+/// POST /server/job_queue/job: enqueue filenames
 pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *JobQueueCtx = @ptrCast(@alignCast(ctx));
-    // `filenames` is required (Moonraker's get_list raises when absent) — without
+    // `filenames` is required (Moonraker's get_list raises when absent). Without
     // this an empty POST silently enqueues nothing and returns 200.
     const files = try webreq.requiredList(alloc, params, "filenames");
     const reset = ((try webreq.optional(bool, params, "reset")) orelse false);
@@ -757,7 +757,7 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     return buildResponse(c, alloc);
 }
 
-/// DELETE /server/job_queue/job — remove job(s) by job_ids or all=true
+/// DELETE /server/job_queue/job: remove job(s) by job_ids or all=true
 pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *JobQueueCtx = @ptrCast(@alignCast(ctx));
     const all = ((try webreq.optional(bool, params, "all")) orelse false);
@@ -794,7 +794,7 @@ pub fn handleJobDispatch(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
     return if (std.mem.eql(u8, verb, "POST")) handlePostJob(ctx, params, alloc) else handleDeleteJob(ctx, params, alloc);
 }
 
-/// POST /server/job_queue/pause — pauses the queue only; a running print
+/// POST /server/job_queue/pause: pauses the queue only; a running print
 /// continues (job_queue.py pause_queue).
 pub fn handlePause(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *JobQueueCtx = @ptrCast(@alignCast(ctx));
@@ -840,7 +840,7 @@ pub fn handleStart(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator)
     return response;
 }
 
-/// POST /server/job_queue/jump — move job_id to front of queue
+/// POST /server/job_queue/jump: move job_id to front of queue
 pub fn handleJump(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *JobQueueCtx = @ptrCast(@alignCast(ctx));
     const job_id = try webreq.required([]const u8, params, "job_id");
@@ -978,7 +978,7 @@ const NullConns = @import("../server/connections.zig").Connections;
 fn mkCtx(alloc: std.mem.Allocator, mem: *MemStore) !JobQueueCtx {
     var core = NullCore.init();
     _ = &core;
-    // Use a stable bus pointer via arena — unit tests don't need real emission
+    // Use a stable bus pointer via arena: unit tests don't need real emission
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -1605,7 +1605,7 @@ test "queue saves cannot persist older snapshots after newer changes" {
     defer fixture.release_first.set(io);
     try testing.expect(sleep.untilStopped(io, .fromSeconds(1), &fixture.second_started));
     // The second save blocks on save_mutex behind the first, so it cannot
-    // commit until release_first — no timed wait is needed. (Discarding a
+    // commit until release_first, so no timed wait is needed. (Discarding a
     // 100 ms wait here only made the test slower and, on a loaded host,
     // could silently skip the interleaving it exists to probe.)
     fixture.release_first.set(io);
@@ -2005,7 +2005,7 @@ test "transition_delay: handlePause cancels running delay timer" {
     ctx.onJobStateChanged(JobEvent.complete, .empty, .empty);
     try testing.expectEqualStrings("loading", ctx.queue_state);
 
-    // Pause immediately — cancel the timer.
+    // Pause immediately: cancel the timer.
     const result = try handlePause(@ptrCast(&ctx), .null, a);
     try testing.expectEqualStrings("paused", result.object.get("queue_state").?.string);
     try testing.expect(!cap.called);
@@ -2493,7 +2493,7 @@ test "handleStart: does not dispatch when not wired" {
         .time_added = 300.0,
     });
 
-    // No dispatch wired — handleStart should still work, just not dispatch.
+    // No dispatch wired: handleStart should still work, just not dispatch.
     const result = try handleStart(@ptrCast(&ctx), .null, a);
     try testing.expectEqualStrings("paused", result.object.get("queue_state").?.string);
     try testing.expect(ctx.delay_thread == null);

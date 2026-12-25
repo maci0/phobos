@@ -65,7 +65,7 @@ pub const DeadlineWriter = struct {
     }
 
     /// Shut down both directions, which releases a blocked reader or writer,
-    /// also when the task is being cancelled.
+    /// also when the task is being canceled.
     pub fn shutdown(self: *DeadlineWriter) void {
         const protection = self.io.swapCancelProtection(.blocked);
         defer _ = self.io.swapCancelProtection(protection);

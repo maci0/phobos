@@ -1,8 +1,8 @@
 //! Minimal hand-declared bindings for the vendored SQLite amalgamation
 //! (vendor/sqlite/sqlite3.c, 3.54.1). Only the symbols the DataStore backend
 //! needs are declared here, keeping cross-compilation simple without `@cImport`.
-//! Built with SQLITE_OMIT_AUTOINIT, so
-//! `sqlite3_initialize` must be called once before use.
+//! Built with SQLITE_OMIT_AUTOINIT, so `sqlite3_initialize` must be called once
+//! before use.
 
 pub const sqlite3 = opaque {};
 pub const sqlite3_stmt = opaque {};

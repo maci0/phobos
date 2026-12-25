@@ -126,9 +126,9 @@ test "fuzz iso8601: any buffer at least 20 bytes never crashes" {
 }
 
 test "fake Io clock replays byte-for-byte (DST)" {
-    // A simulator drives every clock through the caller's `Io`; pinning
-    // `vtable.now` must make wall/monotonic reads and iso8601 identical
-    // across runs. Guards against a future direct wall-clock read here.
+    // A simulator drives every clock through the caller's `Io`. With a fixed
+    // `vtable.now`, wall/monotonic reads and iso8601 must be identical
+    // across runs. A direct wall-clock read here would fail this test.
     const Fake = struct {
         fn now(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {
             return .{ .nanoseconds = 1_700_000_000 * std.time.ns_per_s };
