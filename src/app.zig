@@ -785,19 +785,9 @@ pub const App = struct {
         // Cross-wire: JobState → History + JobQueue for state-change events.
         // Type-erased sinks keep job_state free of history/job_queue imports.
         job_state_ctx.history_ctx = history_ctx;
-        job_state_ctx.history_sink = struct {
-            fn sink(ctx: *anyopaque, event: JobStateCtx.Event, prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) void {
-                const h: *HistoryCtx = @ptrCast(@alignCast(ctx));
-                h.onJobStateChanged(event, prev_ps, new_ps);
-            }
-        }.sink;
+        job_state_ctx.history_sink = jobStateSink(HistoryCtx);
         job_state_ctx.job_queue_ctx = job_queue_ctx;
-        job_state_ctx.job_queue_sink = struct {
-            fn sink(ctx: *anyopaque, event: JobStateCtx.Event, prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) void {
-                const jq: *JobQueueCtx = @ptrCast(@alignCast(ctx));
-                jq.onJobStateChanged(event, prev_ps, new_ps);
-            }
-        }.sink;
+        job_state_ctx.job_queue_sink = jobStateSink(JobQueueCtx);
         db_ctx.printing_check = JobStateCtx.isActiveErased;
         db_ctx.printing_ctx = job_state_ctx;
 
@@ -1161,18 +1151,15 @@ pub const App = struct {
             if (n <= 0) return cfg.refuse("server", "max_websocket_connections", error.InvalidValue);
             self.max_websocket_connections = std.math.cast(usize, n) orelse return cfg.refuse("server", "max_websocket_connections", error.InvalidValue);
         }
-        if (try optional(cfg.getInt("server", "http_header_timeout"))) |n| {
-            // Seconds, bounded: below 1 s would race real clients, above the
-            // old 3600 s Tornado default reopens the slow-loris pin. A
-            // present-but-out-of-range value fails startup like every other
-            // validated key; silently keeping the default inverts intent.
-            if (n < 1 or n > 3600) return cfg.refuse("server", "http_header_timeout", error.InvalidValue);
-            self.http_header_timeout = .fromSeconds(@intCast(n));
-        }
-        if (try optional(cfg.getInt("server", "http_body_timeout"))) |n| {
-            // Same bounds rationale as http_header_timeout.
-            if (n < 1 or n > 3600) return cfg.refuse("server", "http_body_timeout", error.InvalidValue);
-            self.http_body_timeout = .fromSeconds(@intCast(n));
+        inline for (.{ "http_header_timeout", "http_body_timeout" }) |key| {
+            if (try optional(cfg.getInt("server", key))) |n| {
+                // Seconds, bounded: below 1 s would race real clients, above the
+                // old 3600 s Tornado default reopens the slow-loris pin. A
+                // present-but-out-of-range value fails startup like every other
+                // validated key; silently keeping the default inverts intent.
+                if (n < 1 or n > 3600) return cfg.refuse("server", key, error.InvalidValue);
+                @field(self, key) = .fromSeconds(@intCast(n));
+            }
         }
 
         if (cfg.get("server", "klippy_uds_address")) |uds| {
@@ -1278,15 +1265,15 @@ pub const App = struct {
         if (cfg.hasSection("data_store")) {
             // 0 is Moonraker's "keep default" sentinel (conformance configs
             // use it); a negative present value is a startup error.
-            if (try optional(cfg.getInt("data_store", "gcode_store_size"))) |n| {
-                if (n < 0) return cfg.refuse("data_store", "gcode_store_size", error.InvalidValue);
-                if (n > 0) self.data_store_ctx.setGcodeStoreSize(std.math.cast(usize, n) orelse return cfg.refuse("data_store", "gcode_store_size", error.InvalidValue)) catch |err|
-                    return cfg.refuse("data_store", "gcode_store_size", if (err == error.InvalidCapacity) error.InvalidValue else err);
-            }
-            if (try optional(cfg.getInt("data_store", "temperature_store_size"))) |n| {
-                if (n < 0) return cfg.refuse("data_store", "temperature_store_size", error.InvalidValue);
-                if (n > 0) self.data_store_ctx.setTemperatureStoreSize(std.math.cast(usize, n) orelse return cfg.refuse("data_store", "temperature_store_size", error.InvalidValue)) catch |err|
-                    return cfg.refuse("data_store", "temperature_store_size", if (err == error.InvalidCapacity) error.InvalidValue else err);
+            inline for (.{
+                .{ "gcode_store_size", DataStoreCtx.setGcodeStoreSize },
+                .{ "temperature_store_size", DataStoreCtx.setTemperatureStoreSize },
+            }) |entry| {
+                if (try optional(cfg.getInt("data_store", entry[0]))) |n| {
+                    if (n < 0) return cfg.refuse("data_store", entry[0], error.InvalidValue);
+                    if (n > 0) entry[1](self.data_store_ctx, std.math.cast(usize, n) orelse return cfg.refuse("data_store", entry[0], error.InvalidValue)) catch |err|
+                        return cfg.refuse("data_store", entry[0], if (err == error.InvalidCapacity) error.InvalidValue else err);
+                }
             }
         }
 
@@ -2275,7 +2262,7 @@ pub const SensorMqttBridge = struct {
         app.core.run(io, SensorCtx.ingestMqttMessage, .{ app.sensor_ctx, topic, payload, arena.allocator() });
     }
 
-    /// MQTT post-connect hook: subscribe every MQTT sensor's state topic.
+    /// MQTT post-connect hook: subscribe every MQTT sensor and power device state topic.
     pub fn onConnected(ctx: *anyopaque) void {
         const self: *SensorMqttBridge = @ptrCast(@alignCast(ctx));
         const app = self.app;
@@ -2283,15 +2270,10 @@ pub const SensorMqttBridge = struct {
         var arena = std.heap.ArenaAllocator.init(app.alloc);
         defer arena.deinit();
         const topics = app.core.run(io, copyTopics, .{ self, arena.allocator() }) catch |err| {
-            std.log.warn("sensor topics not subscribed: {}", .{err});
+            std.log.warn("mqtt topics not subscribed: {}", .{err});
             return;
         };
         for (topics) |t| app.mqtt_ctx.subscribeTopicLive(t.topic, t.qos);
-        const drivers = app.core.run(io, copyPowerTopics, .{ self, arena.allocator() }) catch |err| {
-            std.log.warn("power topics not subscribed: {}", .{err});
-            return;
-        };
-        for (drivers) |d| app.mqtt_ctx.subscribeTopicLive(d.topic, d.qos);
         publishMissedStatus(app, io, arena.allocator()) catch |err|
             std.log.warn("MQTT: Klipper's status not published on connect: {}", .{err});
     }
@@ -2309,17 +2291,6 @@ pub const SensorMqttBridge = struct {
 
     /// A `qos` of 0 selects `[mqtt] default_qos` (see `MqttCtx.subscribeTopicLive`).
     const Topic = struct { topic: []const u8, qos: u2 };
-    fn copyPowerTopics(self: *SensorMqttBridge, alloc: std.mem.Allocator) ![]Topic {
-        var topics: std.ArrayList(Topic) = .empty;
-        var it = self.app.power_ctx.devices.valueIterator();
-        while (it.next()) |dev| {
-            const d = dev.driver orelse continue;
-            if (d.kind != .mqtt) continue;
-            try topics.append(alloc, .{ .topic = try alloc.dupe(u8, d.opt("state_topic").?), .qos = try std.fmt.parseInt(u2, d.opt("qos") orelse "0", 10) });
-        }
-        return topics.toOwnedSlice(alloc);
-    }
-
     fn copyTopics(self: *SensorMqttBridge, alloc: std.mem.Allocator) ![]Topic {
         var topics: std.ArrayList(Topic) = .empty;
         var it = self.app.sensor_ctx.sensors.iterator();
@@ -2330,9 +2301,25 @@ pub const SensorMqttBridge = struct {
             const qos: i64 = if (self.app.cfg) |cfg| cfg.getInt(section, "qos") catch 0 else 0;
             try topics.append(alloc, .{ .topic = try alloc.dupe(u8, topic), .qos = std.math.cast(u2, qos) orelse 0 });
         }
+        var pit = self.app.power_ctx.devices.valueIterator();
+        while (pit.next()) |dev| {
+            const d = dev.driver orelse continue;
+            if (d.kind != .mqtt) continue;
+            try topics.append(alloc, .{ .topic = try alloc.dupe(u8, d.opt("state_topic").?), .qos = try std.fmt.parseInt(u2, d.opt("qos") orelse "0", 10) });
+        }
         return topics.toOwnedSlice(alloc);
     }
 };
+
+/// Type-erased JobState listener adapter for contexts implementing `onJobStateChanged`.
+fn jobStateSink(comptime T: type) *const fn (*anyopaque, JobStateCtx.Event, std.json.ObjectMap, std.json.ObjectMap) void {
+    return struct {
+        fn sink(ctx: *anyopaque, event: JobStateCtx.Event, prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) void {
+            const target: *T = @ptrCast(@alignCast(ctx));
+            target.onJobStateChanged(event, prev_ps, new_ps);
+        }
+    }.sink;
+}
 
 /// Dispatches a gcode request to Klippy on behalf of the job_queue component.
 /// This is the adapter that bridges job_queue's anyopaque dispatch to
@@ -3988,11 +3975,11 @@ test "MQTT subscriptions use the qos of their sensor and power sections" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const topics = try bridge.copyTopics(arena.allocator());
-    try std.testing.expectEqual(@as(usize, 3), topics.len);
-    for (topics) |t| try std.testing.expectEqual(@as(u2, if (std.mem.eql(u8, t.topic, "s/2")) 2 else 0), t.qos);
-    const power = try bridge.copyPowerTopics(arena.allocator());
-    try std.testing.expectEqual(@as(usize, 1), power.len);
-    try std.testing.expectEqual(1, power[0].qos);
+    try std.testing.expectEqual(@as(usize, 4), topics.len);
+    for (topics) |t| {
+        const expected: u2 = if (std.mem.eql(u8, t.topic, "s/2")) 2 else if (std.mem.eql(u8, t.topic, "p/1")) 1 else 0;
+        try std.testing.expectEqual(expected, t.qos);
+    }
 }
 
 test "file roots held by a request stay valid while Klippy adds and moves roots" {

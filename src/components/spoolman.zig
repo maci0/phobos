@@ -399,6 +399,17 @@ pub const SpoolmanCtx = struct {
 
     /// Reconnect supervisor: connect to ws://host/api/v1/spool, mark connected,
     /// read push frames (spool deletions), reconnect with backoff on drop.
+    fn jitterBackoffMs(io: std.Io, base_ms: u64) u64 {
+        const ns: u64 = @bitCast(@as(i64, @truncate(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds)));
+        var x = ns ^ (ns >> 30);
+        x *%= 0xbf58476d1ce4e5b9;
+        x ^= x >> 27;
+        x *%= 0x94d049bb133111eb;
+        x ^= x >> 31;
+        const delta = @max(base_ms / 5, 1);
+        return base_ms - delta + (x % (delta * 2 + 1));
+    }
+
     fn wsSupervisor(self: *SpoolmanCtx) void {
         var backoff_ms: u64 = 500;
         const backoff_ms_max: u64 = 30_000;
@@ -415,7 +426,7 @@ pub const SpoolmanCtx = struct {
                 // An unreachable server logs once, not on every retry.
                 if (last_error == null or last_error.? != err) std.log.warn("Spoolman websocket connect to {s}:{d} failed, will reconnect: {}", .{ host, self.ws_port, err });
                 last_error = err;
-                if (sleep.untilStopped(io, .fromMilliseconds(@intCast(backoff_ms)), &self.ws_stop)) break;
+                if (sleep.untilStopped(io, .fromMilliseconds(@intCast(jitterBackoffMs(io, backoff_ms))), &self.ws_stop)) break;
                 backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
                 continue;
             };
@@ -448,7 +459,7 @@ pub const SpoolmanCtx = struct {
             if (self.ws_stop.isSet()) break;
             // A server that accepts and drops at once must not be dialed in a tight loop.
             if (connected_at.untilNow(io).raw.toMilliseconds() >= backoff_ms_max) backoff_ms = 500;
-            if (sleep.untilStopped(io, .fromMilliseconds(@intCast(backoff_ms)), &self.ws_stop)) break;
+            if (sleep.untilStopped(io, .fromMilliseconds(@intCast(jitterBackoffMs(io, backoff_ms))), &self.ws_stop)) break;
             backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
         }
     }

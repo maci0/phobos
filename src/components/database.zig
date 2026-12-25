@@ -38,20 +38,21 @@ pub const default_forbidden_namespaces = [_][]const u8{ "database", "authorized_
 /// `protected_namespaces`.
 pub const default_protected_namespaces = [_][]const u8{"moonraker"};
 
-/// True when `namespace` is in `default_forbidden_namespaces`.
-pub fn isForbidden(namespace: []const u8) bool {
-    for (default_forbidden_namespaces) |ns| {
-        if (std.mem.eql(u8, ns, namespace)) return true;
+fn contains(list: []const []const u8, needle: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
     }
     return false;
 }
 
+/// True when `namespace` is in `default_forbidden_namespaces`.
+pub fn isForbidden(namespace: []const u8) bool {
+    return contains(&default_forbidden_namespaces, namespace);
+}
+
 /// True when `namespace` is in `default_protected_namespaces`.
 pub fn isProtected(namespace: []const u8) bool {
-    for (default_protected_namespaces) |ns| {
-        if (std.mem.eql(u8, ns, namespace)) return true;
-    }
-    return false;
+    return contains(&default_protected_namespaces, namespace);
 }
 
 // --- Context passed to every handler ---
@@ -260,45 +261,61 @@ fn namespaceKnown(c: *DbCtx, alloc: std.mem.Allocator, namespace: []const u8) !b
     return false;
 }
 
-fn postItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debug: bool) anyerror!std.json.Value {
+const WriteTarget = struct {
+    namespace: []const u8,
+    ns_z: [:0]const u8,
+    key: std.json.Value,
+    path: ds.Key,
+};
+
+fn prepareWriteItem(
+    c: *DbCtx,
+    params: std.json.Value,
+    alloc: std.mem.Allocator,
+    is_debug: bool,
+    segments: *[ds.max_key_segments][]const u8,
+) !WriteTarget {
     const namespace = try webreq.required([]const u8, params, "namespace");
     try requireNamespaceAccess(c, alloc, namespace, is_debug, true);
-
     const key = try webreq.required(std.json.Value, params, "key");
+    const path = try requestKey(key, segments);
+    return .{
+        .namespace = namespace,
+        .ns_z = try alloc.dupeSentinel(u8, namespace, 0),
+        .key = key,
+        .path = path,
+    };
+}
+
+fn postItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debug: bool) anyerror!std.json.Value {
     var segments: [ds.max_key_segments][]const u8 = undefined;
-    const path = try requestKey(key, &segments);
+    const target = try prepareWriteItem(c, params, alloc, is_debug, &segments);
     const value = try webreq.required(std.json.Value, params, "value");
     // Reject pathologically-nested values: storing one would let a later GET
     // serialize it through std.json.Stringify's fixed 256-level nesting stack,
     // which panics / corrupts memory past its limit. Real data is shallow.
     if (jv.exceedsDepth(value, jv.max_value_depth)) return error.InvalidParams;
-    const ns_z = try alloc.dupeSentinel(u8, namespace, 0);
 
     // Moonraker stores no null record; null is a value only inside a record.
-    if (value != .null or (try ds.parseKey(path)).len > 1)
-        c.store.insertItem(alloc, ns_z, path, value) catch |err| {
+    if (value != .null or (try ds.parseKey(target.path)).len > 1)
+        c.store.insertItem(alloc, target.ns_z, target.path, value) catch |err| {
             if (err != ds.Error.NotAnObject) return requestError(err);
-            const parsed = try ds.parseKey(path);
+            const parsed = try ds.parseKey(target.path);
             const parents = parsed.slice();
-            return error_text.fail(err, "Item at key '{s}' in namespace '{s}' is not a dictionary object, cannot insert", .{ try std.mem.join(alloc, ".", parents[0 .. parents.len - 1]), namespace });
+            return error_text.fail(err, "Item at key '{s}' in namespace '{s}' is not a dictionary object, cannot insert", .{ try std.mem.join(alloc, ".", parents[0 .. parents.len - 1]), target.namespace });
         };
-    return buildItemResponse(alloc, namespace, key, value);
+    return buildItemResponse(alloc, target.namespace, target.key, value);
 }
 
 fn deleteItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debug: bool) anyerror!std.json.Value {
-    const namespace = try webreq.required([]const u8, params, "namespace");
-    try requireNamespaceAccess(c, alloc, namespace, is_debug, true);
-
-    const key = try webreq.required(std.json.Value, params, "key");
     var segments: [ds.max_key_segments][]const u8 = undefined;
-    const path = try requestKey(key, &segments);
-    const ns_z = try alloc.dupeSentinel(u8, namespace, 0);
+    const target = try prepareWriteItem(c, params, alloc, is_debug, &segments);
 
-    const removed = c.store.deleteItem(alloc, ns_z, path) catch |err| switch (err) {
-        ds.Error.KeyNotFound, ds.Error.NamespaceNotFound => return missingKey(error.NotFound, c, alloc, ns_z, path, key),
+    const removed = c.store.deleteItem(alloc, target.ns_z, target.path) catch |err| switch (err) {
+        ds.Error.KeyNotFound, ds.Error.NamespaceNotFound => return missingKey(error.NotFound, c, alloc, target.ns_z, target.path, target.key),
         else => return requestError(err),
     };
-    return buildItemResponse(alloc, namespace, key, removed);
+    return buildItemResponse(alloc, target.namespace, target.key, removed);
 }
 
 /// `err`, naming what is missing as Moonraker does: the record, the first

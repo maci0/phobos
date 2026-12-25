@@ -92,30 +92,7 @@ fn validateUsername(name: []const u8) error{InvalidParams}!void {
     var it = std.unicode.Utf8View.initUnchecked(name).iterator();
     while (it.nextCodepoint()) |c| {
         if (c >= 0x7f and c <= 0x9f) return error.InvalidParams;
-        if (switch (c) {
-            0x00AD, // soft hyphen (format)
-            0x0600...0x0605,
-            0x061C,
-            0x06DD,
-            0x070F,
-            0x0890...0x0891,
-            0x08E2,
-            0x180E,
-            0x200B...0x200F,
-            0x202A...0x202E,
-            0x2060...0x206F,
-            0xFEFF,
-            0xFFF9...0xFFFB,
-            0x110BD,
-            0x110CD,
-            0x13430...0x13438,
-            0x1BCA0...0x1BCA3,
-            0x1D173...0x1D182,
-            0xE0001,
-            0xE0020...0xE007F,
-            => true,
-            else => false,
-        }) return error.InvalidParams;
+        if (unicode_case.isFormatControl(c) or c == 0x061C or c == 0xFEFF) return error.InvalidParams;
     }
 }
 

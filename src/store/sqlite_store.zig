@@ -134,6 +134,8 @@ pub const SqliteStore = struct {
         if (try self.enableWal()) {
             self.execSql("PRAGMA synchronous=NORMAL;") catch |err|
                 std.log.warn("sqlite PRAGMA synchronous=NORMAL failed: {}", .{err});
+            self.execSql("PRAGMA journal_size_limit = 8388608;") catch |err|
+                std.log.warn("sqlite PRAGMA journal_size_limit failed: {}", .{err});
         } else {
             // Without WAL, synchronous=NORMAL can lose committed transactions
             // on power loss; FULL is the rollback-journal durability mode.
@@ -346,7 +348,7 @@ pub const SqliteStore = struct {
                 // Raw JSON (begins '[' or '{'), as Moonraker stores a list or dict.
                 // This runs on every write, so use phobos's StringifyValue (SIMD
                 // plain-ASCII fast path) instead of the raw std encoder.
-                var aw: std.Io.Writer.Allocating = .init(arena);
+                var aw: std.Io.Writer.Allocating = std.Io.Writer.Allocating.initCapacity(arena, 256) catch return error.OutOfMemory;
                 var jw: json.Stringify = .{ .writer = &aw.writer };
                 jw.write(jv.StringifyValue{ .value = value }) catch return error.OutOfMemory;
                 return aw.written();
@@ -848,14 +850,16 @@ pub const SqliteStore = struct {
         defer self.unlockRmw();
         const tmp_path = try arena.printSentinel("{s}.tmp", .{dest_path}, 0);
         const cwd = std.Io.Dir.cwd();
-        cwd.deleteFile(self.io, tmp_path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => std.log.warn("cannot remove the old temporary sqlite backup {s}: {s}", .{ tmp_path, @errorName(err) }),
-        };
-        errdefer cwd.deleteFile(self.io, tmp_path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => std.log.warn("cannot remove the temporary file {s} of a failed sqlite backup: {s}", .{ tmp_path, @errorName(err) }),
-        };
+        const removeTmp = struct {
+            fn run(io: std.Io, dir: std.Io.Dir, path: [:0]const u8, label: []const u8) void {
+                dir.deleteFile(io, path) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => std.log.warn("cannot remove the {s} {s}: {s}", .{ label, path, @errorName(err) }),
+                };
+            }
+        }.run;
+        removeTmp(self.io, cwd, tmp_path, "old temporary sqlite backup");
+        errdefer removeTmp(self.io, cwd, tmp_path, "temporary file of a failed sqlite backup");
         {
             const dest = try openDb(tmp_path);
             defer _ = c.sqlite3_close(dest);

@@ -127,13 +127,18 @@ pub const FileStore = struct {
 
     // --- DataStore API (shared dotted-key path helpers) -------------------
 
-    pub fn getItem(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!?json.Value {
+    /// Parse `key` and load `namespace` (caller holds `self.mutex`).
+    fn loadForKey(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!struct { pk: ds.ParsedKey, obj: json.ObjectMap } {
         const pk = try ds.parseKey(key);
-        const segs = pk.slice();
+        return .{ .pk = pk, .obj = try self.load(arena, namespace) };
+    }
+
+    pub fn getItem(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!?json.Value {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        var obj = try self.load(arena, namespace);
-        const record = obj.get(segs[0]) orelse return null;
+        const loaded = try self.loadForKey(arena, namespace, key);
+        const segs = loaded.pk.slice();
+        const record = loaded.obj.get(segs[0]) orelse return null;
         return ds.getPath(record, segs[1..]) catch |e| switch (e) {
             ds.Error.KeyNotFound => null,
             else => |other| other,
@@ -141,16 +146,15 @@ pub const FileStore = struct {
     }
 
     pub fn insertItem(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype, value: json.Value) Error!void {
-        const pk = try ds.parseKey(key);
-        const segs = pk.slice();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        var obj = try self.load(arena, namespace);
+        var loaded = try self.loadForKey(arena, namespace, key);
+        const segs = loaded.pk.slice();
         var record: json.Value = .null;
-        if (segs.len > 1) record = obj.get(segs[0]) orelse .{ .object = .empty };
+        if (segs.len > 1) record = loaded.obj.get(segs[0]) orelse .{ .object = .empty };
         const new_record = try ds.insertPath(arena, record, segs[1..], value);
-        try obj.put(arena, segs[0], new_record);
-        try self.save(arena, namespace, obj);
+        try loaded.obj.put(arena, segs[0], new_record);
+        try self.save(arena, namespace, loaded.obj);
     }
 
     pub fn insertItems(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8, records: json.ObjectMap) Error!void {
@@ -178,19 +182,18 @@ pub const FileStore = struct {
     }
 
     pub fn deleteItem(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
-        const pk = try ds.parseKey(key);
-        const segs = pk.slice();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        var obj = try self.load(arena, namespace);
-        const record = obj.get(segs[0]) orelse return Error.KeyNotFound;
+        var loaded = try self.loadForKey(arena, namespace, key);
+        const segs = loaded.pk.slice();
+        const record = loaded.obj.get(segs[0]) orelse return Error.KeyNotFound;
         const res = try ds.deletePath(record, segs[1..]);
         if (res.record) |new_record| {
-            try obj.put(arena, segs[0], new_record);
+            try loaded.obj.put(arena, segs[0], new_record);
         } else {
-            _ = obj.swapRemove(segs[0]);
+            _ = loaded.obj.swapRemove(segs[0]);
         }
-        try self.save(arena, namespace, obj);
+        try self.save(arena, namespace, loaded.obj);
         return res.removed;
     }
 

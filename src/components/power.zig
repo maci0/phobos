@@ -188,15 +188,8 @@ pub fn requestWithRetry(gpa: std.mem.Allocator, io: std.Io, method: std.http.Met
 }
 
 /// The keys of a string map in name order; the caller frees the slice only.
-/// Hash order would make side effects depend on insertion history instead
-/// of the seed (DST). Also serves WLED strips, buttons and TD-1 devices.
-pub fn sortedKeys(alloc: std.mem.Allocator, map: anytype) ![][]const u8 {
-    const names = try alloc.alloc([]const u8, map.count());
-    var it = map.keyIterator();
-    for (names) |*name| name.* = it.next().?.*;
-    sort_strings.sort(names);
-    return names;
-}
+/// Re-exported for WLED strips, buttons and TD-1 devices.
+pub const sortedKeys = sort_strings.sortedKeys;
 
 // --- Device types (matches power.py dev_types) ---
 
@@ -1596,17 +1589,17 @@ fn handleBatch(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
     return .{ .object = out };
 }
 
-pub fn handleStatus(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    return handleBatch(ctx_ptr, params, alloc, "status");
+fn batchHandler(comptime action: []const u8) fn (*anyopaque, std.json.Value, std.mem.Allocator) anyerror!std.json.Value {
+    return struct {
+        fn handle(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+            return handleBatch(ctx_ptr, params, alloc, action);
+        }
+    }.handle;
 }
 
-pub fn handleOn(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    return handleBatch(ctx_ptr, params, alloc, "on");
-}
-
-pub fn handleOff(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    return handleBatch(ctx_ptr, params, alloc, "off");
-}
+pub const handleStatus = batchHandler("status");
+pub const handleOn = batchHandler("on");
+pub const handleOff = batchHandler("off");
 
 // --- Registration ---
 

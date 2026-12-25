@@ -214,7 +214,7 @@ pub const Sensor = struct {
     /// The last measurements as an object, in name order.
     fn lastValues(self: *const Sensor, alloc: std.mem.Allocator) !std.json.Value {
         var obj: std.json.ObjectMap = .empty;
-        const names = try sortedKeys(alloc, self.last_measurements);
+        const names = try sort_strings.sortedKeys(alloc, self.last_measurements);
         defer alloc.free(names);
         for (names) |name| try obj.put(alloc, name, .{ .float = self.last_measurements.get(name).? });
         return .{ .object = obj };
@@ -249,7 +249,7 @@ pub const Sensor = struct {
 
     pub fn getSensorMeasurements(self: *const Sensor, alloc: std.mem.Allocator) !std.json.Value {
         var obj: std.json.ObjectMap = .empty;
-        const names = try sortedKeys(alloc, self.history);
+        const names = try sort_strings.sortedKeys(alloc, self.history);
         defer alloc.free(names);
         for (names) |pname| {
             const ring = self.history.getPtr(pname).?;
@@ -496,13 +496,16 @@ pub const SensorCtx = struct {
         var sensors = self.sensors.valueIterator();
         while (sensors.next()) |s| if (s.hasChanges()) try ids.append(a, s.id);
         if (ids.items.len == 0) return;
-        sort_strings.sort(ids.items);
-        var changed: std.json.ObjectMap = .empty;
-        for (ids.items) |id| try changed.put(a, id, try self.sensors.getPtr(id).?.lastValues(a));
-        // Moonraker sends the event's one argument as a one-element array.
-        var params: std.json.Array = .init(a);
-        try params.append(.{ .object = changed });
-        if (self.bus) |bus| if (self.io) |io| try bus.emitLocked(io, notify.names.sensor_update, .{ .array = params });
+        const skip_emit = if (self.bus) |bus| if (self.io) |io| bus.conns.count(io) == 0 else false else false;
+        if (!skip_emit) {
+            sort_strings.sort(ids.items);
+            var changed: std.json.ObjectMap = .empty;
+            for (ids.items) |id| try changed.put(a, id, try self.sensors.getPtr(id).?.lastValues(a));
+            // Moonraker sends the event's one argument as a one-element array.
+            var params: std.json.Array = .init(a);
+            try params.append(.{ .object = changed });
+            if (self.bus) |bus| if (self.io) |io| try bus.emitLocked(io, notify.names.sensor_update, .{ .array = params });
+        }
         // `self.gpa`: the snapshot outlives `a`, which is freed after the tick.
         for (ids.items) |id| try self.sensors.getPtr(id).?.snapshotValues(self.gpa);
     }
@@ -517,16 +520,6 @@ fn finiteNumber(value: std.json.Value) ?f64 {
     return if (std.math.isFinite(number)) number else null;
 }
 
-/// Keys of a string map in byte order, so that a response does not depend on
-/// the map's insertion history. The caller frees the slice, not the keys.
-fn sortedKeys(alloc: std.mem.Allocator, map: anytype) ![][]const u8 {
-    var keys: std.ArrayList([]const u8) = try .initCapacity(alloc, map.count());
-    var it = map.keyIterator();
-    while (it.next()) |key| keys.appendAssumeCapacity(key.*);
-    sort_strings.sort(keys.items);
-    return keys.items;
-}
-
 // --- Handlers ---
 
 /// GET /server/sensors/list → {"sensors": {<id>: {sensor_info}, ...}}
@@ -534,7 +527,7 @@ pub fn handleSensorList(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     const ctx: *SensorCtx = @ptrCast(@alignCast(ctx_ptr));
     const extended = (try webreq.optional(bool, params, "extended")) orelse false;
     var sensors_obj: std.json.ObjectMap = .empty;
-    const ids = try sortedKeys(alloc, ctx.sensors);
+    const ids = try sort_strings.sortedKeys(alloc, ctx.sensors);
     defer alloc.free(ids);
     for (ids) |id| try sensors_obj.put(alloc, id, try ctx.sensors.getPtr(id).?.getSensorInfoExtended(alloc, extended));
     var out: std.json.ObjectMap = .empty;
@@ -563,7 +556,7 @@ pub fn handleSensorMeasurements(ctx_ptr: *anyopaque, params: std.json.Value, all
         return .{ .object = out };
     }
     var out: std.json.ObjectMap = .empty;
-    const ids = try sortedKeys(alloc, ctx.sensors);
+    const ids = try sort_strings.sortedKeys(alloc, ctx.sensors);
     defer alloc.free(ids);
     for (ids) |id| try out.put(alloc, id, try ctx.sensors.getPtr(id).?.getSensorMeasurements(alloc));
     return .{ .object = out };

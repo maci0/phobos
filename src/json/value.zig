@@ -10,11 +10,18 @@ pub const StringifyValue = struct {
     pub fn jsonStringify(self: @This(), stream: *std.json.Stringify) std.Io.Writer.Error!void {
         switch (self.value) {
             .string => |text| {
-                if (!stream.options.escape_unicode and !stream.options.emit_strings_as_arrays and plainAscii(text)) {
-                    try stream.print("\"{s}\"", .{text});
-                } else if (!stream.options.escape_unicode and !stream.options.emit_strings_as_arrays and text.len >= string_buffer_size and std.unicode.utf8ValidateSlice(text)) {
-                    try writeLongString(stream, text);
-                } else try stream.write(text);
+                if (!stream.options.escape_unicode and !stream.options.emit_strings_as_arrays) {
+                    const kind = classifyAscii(text);
+                    if (kind == .plain) {
+                        try stream.print("\"{s}\"", .{text});
+                        return;
+                    }
+                    if (text.len >= string_buffer_size and (kind == .needs_escape or std.unicode.utf8ValidateSlice(text))) {
+                        try writeLongString(stream, text);
+                        return;
+                    }
+                }
+                try stream.write(text);
             },
             .array => |items| {
                 try stream.beginArray();
@@ -50,20 +57,24 @@ const string_escapes: [128]StringEscape = blk: {
     break :blk table;
 };
 
+fn findJsonSpecial(comptime width: usize, chunk: *const [width]u8) usize {
+    const Vector = @Vector(width, u8);
+    const bytes: Vector = chunk.*;
+    const special = (bytes < @as(Vector, @splat(0x20))) |
+        (bytes == @as(Vector, @splat('"'))) |
+        (bytes == @as(Vector, @splat('\\')));
+    const mask: @Int(.unsigned, width) = @bitCast(special);
+    return @ctz(mask);
+}
+
 fn writeLongString(stream: *std.json.Stringify, text: []const u8) std.Io.Writer.Error!void {
     const width = std.simd.suggestVectorLength(u8) orelse return writeBufferedString(stream, text);
     if (stream.writer.buffer.len < width + 6) return writeBufferedString(stream, text);
     try stream.beginWriteRaw();
     try stream.writer.writeByte('"');
-    const Vector = @Vector(width, u8);
     var offset: usize = 0;
     while (text.len - offset >= width) {
-        const bytes: Vector = text[offset..][0..width].*;
-        const special = (bytes < @as(Vector, @splat(0x20))) |
-            (bytes == @as(Vector, @splat('"'))) |
-            (bytes == @as(Vector, @splat('\\')));
-        const mask: @Int(.unsigned, width) = @bitCast(special);
-        const plain: usize = @ctz(mask);
+        const plain = findJsonSpecial(width, text[offset..][0..width]);
         const escape = if (plain < width) string_escapes[text[offset + plain]] else StringEscape{};
         const written = plain + escape.len;
         const output = try stream.writer.writableSliceGreedy(@max(width, written));
@@ -95,18 +106,12 @@ fn writeBufferedString(stream: *std.json.Stringify, text: []const u8) std.Io.Wri
     var used: usize = 0;
     var offset: usize = 0;
     if (std.simd.suggestVectorLength(u8)) |width| {
-        const Vector = @Vector(width, u8);
         while (text.len - offset >= width) {
             if (buffer.len - used < width + 6) {
                 try stream.writer.writeAll(buffer[0..used]);
                 used = 0;
             }
-            const bytes: Vector = text[offset..][0..width].*;
-            const special = (bytes < @as(Vector, @splat(0x20))) |
-                (bytes == @as(Vector, @splat('"'))) |
-                (bytes == @as(Vector, @splat('\\')));
-            const mask: @Int(.unsigned, width) = @bitCast(special);
-            const plain: usize = @ctz(mask);
+            const plain = findJsonSpecial(width, text[offset..][0..width]);
             @memcpy(buffer[used..][0..width], text[offset..][0..width]);
             used += plain;
             offset += plain;
@@ -137,23 +142,29 @@ fn writeBufferedString(stream: *std.json.Stringify, text: []const u8) std.Io.Wri
     stream.endWriteRaw();
 }
 
-fn plainAscii(text: []const u8) bool {
-    const width = std.simd.suggestVectorLength(u8) orelse return false;
-    if (text.len < width) return false;
+const AsciiKind = enum { plain, needs_escape, non_ascii };
+
+fn classifyAscii(text: []const u8) AsciiKind {
+    const width = std.simd.suggestVectorLength(u8) orelse return .non_ascii;
+    if (text.len < width) return .non_ascii;
     const Vector = @Vector(width, u8);
+    var has_escape = false;
     var offset: usize = 0;
     while (text.len - offset >= width) : (offset += width) {
         const bytes: Vector = text[offset..][0..width].*;
-        const special = (bytes < @as(Vector, @splat(0x20))) |
-            (bytes >= @as(Vector, @splat(0x80))) |
-            (bytes == @as(Vector, @splat('"'))) |
-            (bytes == @as(Vector, @splat('\\')));
-        if (@reduce(.Or, special)) return false;
+        if (@reduce(.Or, bytes >= @as(Vector, @splat(0x80)))) return .non_ascii;
+        if (!has_escape) {
+            const special = (bytes < @as(Vector, @splat(0x20))) |
+                (bytes == @as(Vector, @splat('"'))) |
+                (bytes == @as(Vector, @splat('\\')));
+            has_escape = @reduce(.Or, special);
+        }
     }
     for (text[offset..]) |byte| {
-        if (byte < 0x20 or byte >= 0x80 or byte == '"' or byte == '\\') return false;
+        if (byte >= 0x80) return .non_ascii;
+        if (byte < 0x20 or byte == '"' or byte == '\\') has_escape = true;
     }
-    return true;
+    return if (has_escape) .needs_escape else .plain;
 }
 
 test "StringifyValue matches std.json for every byte at vector boundaries and options" {

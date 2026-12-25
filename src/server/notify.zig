@@ -111,6 +111,7 @@ pub const NotifyBus = struct {
     /// from such a context would deadlock on the non-reentrant Core mutex, so
     /// handlers that mutate state under the lock must use this variant.
     pub fn emitLocked(self: *NotifyBus, io: Io, method: []const u8, params: std.json.Value) !void {
+        if (self.conns.count(io) == 0) return;
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const frame = try buildFrame(arena.allocator(), method, params);
@@ -120,6 +121,7 @@ pub const NotifyBus = struct {
     /// Send `notify_status_update` with the subscribed part of `objects` to each
     /// client except the connection with id `exclude`. Caller holds Core.
     pub fn emitStatusLocked(self: *NotifyBus, io: Io, objects: std.json.Value, eventtime: std.json.Value, exclude: ?u64) !void {
+        if (self.conns.count(io) == 0) return;
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         try self.conns.broadcast(io, arena.allocator(), .{ .status = .{ .objects = objects, .eventtime = eventtime } }, exclude);

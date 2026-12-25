@@ -213,36 +213,7 @@ fn hasNonAsciiDigit(t: []const u8) bool {
 // Python permits underscores only between decimal digits (Nd, not only
 // ASCII), so "١_٢" is valid while "_1", "1_", "1__2" and "1_.5" are not.
 fn validateSeparators(text: []const u8) Error!void {
-    var prev_digit = false;
-    var i: usize = 0;
-    while (i < text.len) {
-        const len = unicode_case.firstCodepointLen(text[i..]);
-        if (len == 0) {
-            // Invalid byte: not a digit, not a separator (parse rejects).
-            prev_digit = false;
-            i += 1;
-            continue;
-        }
-        const cp = std.unicode.utf8Decode(text[i..][0..len]) catch {
-            prev_digit = false;
-            i += 1;
-            continue;
-        };
-        if (cp == '_') {
-            if (!prev_digit) return error.InvalidParams;
-            // Next code point must be a decimal digit.
-            const next_at = i + len;
-            if (next_at >= text.len) return error.InvalidParams;
-            const nlen = unicode_case.firstCodepointLen(text[next_at..]);
-            if (nlen == 0) return error.InvalidParams;
-            const ncp = std.unicode.utf8Decode(text[next_at..][0..nlen]) catch return error.InvalidParams;
-            if (unicode_case.decimalDigit(ncp) == null) return error.InvalidParams;
-            prev_digit = false;
-        } else {
-            prev_digit = unicode_case.decimalDigit(cp) != null;
-        }
-        i += len;
-    }
+    if (!unicode_case.validNumberSeparators(text)) return error.InvalidParams;
 }
 
 // --- Tests ---

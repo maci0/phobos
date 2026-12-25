@@ -586,14 +586,17 @@ pub fn handleWebcamList(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Alloc
     return .{ .object = result };
 }
 
+fn wrapWebcam(alloc: std.mem.Allocator, cam_json: std.json.Value) !std.json.Value {
+    var result: std.json.ObjectMap = .empty;
+    try result.put(alloc, "webcam", cam_json);
+    return .{ .object = result };
+}
+
 /// GET /server/webcams/item → {"webcam": {...}}
 pub fn handleWebcamGet(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *WebcamCtx = @ptrCast(@alignCast(ctx));
     const cam = try requireCamera(c, params);
-    const cam_json = try cam.asJson(alloc);
-    var result: std.json.ObjectMap = .empty;
-    try result.put(alloc, "webcam", cam_json);
-    return .{ .object = result };
+    return wrapWebcam(alloc, try cam.asJson(alloc));
 }
 
 /// POST /server/webcams/item → {"webcam": {...}}
@@ -635,9 +638,7 @@ pub fn handleWebcamPost(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 
     const cam_json = try cam.asJson(alloc);
     c.emitWebcamsChanged(alloc);
-    var result: std.json.ObjectMap = .empty;
-    try result.put(alloc, "webcam", cam_json);
-    return .{ .object = result };
+    return wrapWebcam(alloc, cam_json);
 }
 
 /// DELETE /server/webcams/item → {"webcam": {...}}
@@ -666,9 +667,7 @@ pub fn handleWebcamDelete(ctx: *anyopaque, params: std.json.Value, alloc: std.me
 
     c.emitWebcamsChanged(alloc);
 
-    var result: std.json.ObjectMap = .empty;
-    try result.put(alloc, "webcam", cam_json);
-    return .{ .object = result };
+    return wrapWebcam(alloc, cam_json);
 }
 
 /// Moonraker probes snapshots with connect_timeout=1 s and request_timeout=1 s.

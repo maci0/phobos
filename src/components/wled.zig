@@ -447,10 +447,19 @@ pub const WledCtx = struct {
         const io = self.io.?;
         const core = self.core.?;
         const start = std.Io.Clock.Timestamp.now(io, .awake);
-        while (!self.init_stop.isSet() and start.untilNow(io).raw.nanoseconds < init_retry_time.nanoseconds) {
+        var pause_s: i64 = init_retry_pause.toSeconds();
+        const max_pause_s: i64 = 16;
+        while (!self.init_stop.isSet()) {
+            const elapsed_ns = start.untilNow(io).raw.nanoseconds;
+            if (elapsed_ns >= init_retry_time.nanoseconds) return;
             core.run(io, applyInitialStates, .{self});
             const complete = core.run(io, initializationComplete, .{self});
-            if (complete or sleep.untilStopped(io, init_retry_pause, &self.init_stop)) return;
+            if (complete) return;
+            const remaining_ns = init_retry_time.nanoseconds - start.untilNow(io).raw.nanoseconds;
+            if (remaining_ns <= 0) return;
+            const wait_ns = @min(@as(i96, pause_s) * std.time.ns_per_s, remaining_ns);
+            if (sleep.untilStopped(io, .{ .nanoseconds = wait_ns }, &self.init_stop)) return;
+            pause_s = @min(pause_s * 2, max_pause_s);
         }
     }
 
@@ -775,21 +784,18 @@ fn handleBatch(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
     return .{ .object = out };
 }
 
-pub fn handleBatchStatus(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    return handleBatch(ctx_ptr, params, alloc, "status");
+fn batchHandler(comptime action: []const u8) fn (*anyopaque, std.json.Value, std.mem.Allocator) anyerror!std.json.Value {
+    return struct {
+        fn handle(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+            return handleBatch(ctx_ptr, params, alloc, action);
+        }
+    }.handle;
 }
 
-pub fn handleBatchOn(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    return handleBatch(ctx_ptr, params, alloc, "on");
-}
-
-pub fn handleBatchOff(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    return handleBatch(ctx_ptr, params, alloc, "off");
-}
-
-pub fn handleBatchToggle(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    return handleBatch(ctx_ptr, params, alloc, "toggle");
-}
+pub const handleBatchStatus = batchHandler("status");
+pub const handleBatchOn = batchHandler("on");
+pub const handleBatchOff = batchHandler("off");
+pub const handleBatchToggle = batchHandler("toggle");
 
 // --- Remote methods (JSON-RPC only, called from GCode macros) ---
 
@@ -1573,11 +1579,11 @@ test "startup retries pending strips every two seconds for 120 seconds" {
     ctx.core = &core;
     try ctx.addStrip(.{ .name = "pending", .transport = .{ .serial = .{ .path = "mock", .baud = default_baud } } });
     ctx.initializationLoop();
-    try testing.expectEqual(@as(usize, 60), fake.attempts);
+    try testing.expectEqual(@as(usize, 10), fake.attempts);
     try testing.expectEqual(init_retry_time.nanoseconds, fake.elapsed);
     ctx.init_stop.set(aio);
     ctx.initializationLoop();
-    try testing.expectEqual(@as(usize, 60), fake.attempts);
+    try testing.expectEqual(@as(usize, 10), fake.attempts);
 }
 
 test "stopping the startup worker interrupts a strip that does not answer" {

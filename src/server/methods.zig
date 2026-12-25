@@ -14,7 +14,6 @@ const registry = @import("registry.zig");
 const config_mod = @import("../config/confighelper.zig");
 const config_backend = @import("../config/backend.zig");
 const Connections = @import("connections.zig").Connections;
-const jv = @import("../json/value.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 
 /// `(major, minor, patch)` returned both as the `api_version` array and the
@@ -462,24 +461,14 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
             std.log.warn("cannot read '{s}' as a boolean; server.config keeps it as text", .{s});
             return .{ .string = try alloc.dupe(u8, s) };
         } },
-        .integer => blk: {
-            if (!config_mod.validSeparators(s)) return .{ .string = try alloc.dupe(u8, s) };
-            var buf: [256]u8 = undefined;
-            const ascii = if (s.len <= buf.len) (unicode_case.asciiDigits(s, &buf) orelse s) else s;
-            break :blk .{ .integer = std.fmt.parseInt(i64, ascii, 10) catch |e| {
-                std.log.warn("cannot read '{s}' as an integer: {}; server.config keeps it as text", .{ s, e });
-                return .{ .string = try alloc.dupe(u8, s) };
-            } };
-        },
-        .float => blk: {
-            if (!config_mod.validSeparators(s) or config_mod.isHexFloat(s)) return .{ .string = try alloc.dupe(u8, s) };
-            var buf: [512]u8 = undefined;
-            const ascii = if (s.len <= buf.len) (unicode_case.asciiDigits(s, &buf) orelse s) else s;
-            break :blk .{ .float = std.fmt.parseFloat(f64, ascii) catch |e| {
-                std.log.warn("cannot read '{s}' as a number: {}; server.config keeps it as text", .{ s, e });
-                return .{ .string = try alloc.dupe(u8, s) };
-            } };
-        },
+        .integer => .{ .integer = config_mod.parseInt(s) catch |e| {
+            std.log.warn("cannot read '{s}' as an integer: {}; server.config keeps it as text", .{ s, e });
+            return .{ .string = try alloc.dupe(u8, s) };
+        } },
+        .float => .{ .float = config_mod.parseFloat(s) catch |e| {
+            std.log.warn("cannot read '{s}' as a number: {}; server.config keeps it as text", .{ s, e });
+            return .{ .string = try alloc.dupe(u8, s) };
+        } },
         // A `.null` default means "unset unless configured": Moonraker's
         // `get(key, None)` returns the configured string when present, so a
         // configured path/value must echo here instead of staying null.

@@ -84,10 +84,17 @@ const DispatchOptions = struct {
     refuse: bool = false,
     /// Set to the connection's `sub_gen` when a subscribe request actually ran.
     sub_gen: ?*?u64 = null,
+    /// Caller already checked `jv.exceedsDepth(root, jv.max_value_depth)`.
+    depth_checked: bool = false,
+    /// Set when `depth_checked` is true and the root exceeded `jv.max_value_depth`.
+    too_deep: bool = false,
+    /// Pre-snapshotted caller (used when recursing into batch items).
+    caller: ?jsonrpc.Caller = null,
 };
 
 fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, alloc: std.mem.Allocator, options: DispatchOptions) error{OutOfMemory}![]u8 {
-    const caller = blk: {
+    const own_caller = options.caller == null;
+    const caller = options.caller orelse blk: {
         srv.conns.mutex.lockUncancelable(srv.io);
         defer srv.conns.mutex.unlock(srv.io);
         var snapshot = callerOf(conn);
@@ -95,9 +102,10 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
         if (snapshot.user) |user| snapshot.user = try alloc.dupe(u8, user);
         break :blk snapshot;
     };
-    defer if (caller.user) |user| alloc.free(user);
+    defer if (own_caller) if (caller.user) |user| alloc.free(user);
     // The dispatcher refuses over-deep input before any id is echoed.
-    if (jv.exceedsDepth(root, jv.max_value_depth)) return srv.dispatcher.handleParsedRoot(caller, root, alloc);
+    const too_deep = if (options.depth_checked) options.too_deep else jv.exceedsDepth(root, jv.max_value_depth);
+    if (too_deep) return jsonrpc.Dispatcher.rejectTooDeep(alloc, caller);
     if (root == .array) {
         if (root.array.items.len == 0) return srv.dispatcher.handleParsedRoot(caller, root, alloc);
         var out: Io.Writer.Allocating = .init(alloc);
@@ -106,7 +114,7 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
             const response = if (options.stop != null and options.stop.?.index == i)
                 try alloc.dupe(u8, options.stop.?.reply)
             else if (item == .object)
-                try dispatchParsedRoot(srv, conn, item, alloc, .{ .refuse = options.refuse, .sub_gen = options.sub_gen })
+                try dispatchParsedRoot(srv, conn, item, alloc, .{ .refuse = options.refuse, .sub_gen = options.sub_gen, .depth_checked = true, .caller = caller })
             else
                 try jv.errorResponse(alloc, .null, -32600, "Invalid Request");
             defer alloc.free(response);
@@ -117,7 +125,7 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
         if (out.written().len != 0) out.writer.writeByte(']') catch return error.OutOfMemory;
         return out.toOwnedSlice();
     }
-    if (root != .object) return srv.dispatcher.handleParsedRoot(caller, root, alloc);
+    if (root != .object) return srv.dispatcher.handleParsedRootChecked(caller, root, alloc);
     const obj = root.object;
     if (options.refuse) {
         const id = obj.get("id") orelse .null;
@@ -126,13 +134,13 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     const jrpc = obj.get("jsonrpc") orelse .null;
     const method_v = obj.get("method") orelse .null;
     if (jrpc != .string or !std.mem.eql(u8, jrpc.string, "2.0") or method_v != .string) {
-        return srv.dispatcher.handleParsedRoot(caller, root, alloc);
+        return srv.dispatcher.handleParsedRootChecked(caller, root, alloc);
     }
     const method = method_v.string;
     const bound = std.mem.eql(u8, method, websocket_id_method) or std.mem.eql(u8, method, identify_method) or
         (srv.klippy != null and std.mem.eql(u8, method, subscribe_method)) or
         (srv.auth != null and std.mem.eql(u8, method, login_method));
-    if (!bound) return srv.dispatcher.handleParsedRoot(caller, root, alloc);
+    if (!bound) return srv.dispatcher.handleParsedRootChecked(caller, root, alloc);
 
     const id = obj.get("id") orelse .null;
     const sent = obj.get("params") orelse std.json.Value{ .object = .empty };
@@ -166,9 +174,9 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
 fn subscribes(root: std.json.Value) bool {
     switch (root) {
         .array => |items| for (items.items) |item| {
-            if (item == .object and subscribes(item)) return true;
+            if (jsonrpc.hasMethod(item, subscribe_method)) return true;
         },
-        .object => |object| if (object.get("method")) |method| return method == .string and std.mem.eql(u8, method.string, subscribe_method),
+        .object => return jsonrpc.hasMethod(root, subscribe_method),
         else => {},
     }
     return false;
@@ -460,6 +468,8 @@ const Message = struct {
     stop: ?StopReply = null,
     /// Counts against `Requests.reserved_stop_bytes` while it waits.
     reserved: bool = false,
+    /// Cached result of `jv.exceedsDepth(root, jv.max_value_depth)`.
+    too_deep: bool = false,
 
     fn parse(alloc: std.mem.Allocator, data: []const u8) !*Message {
         var arena = std.heap.ArenaAllocator.init(alloc);
@@ -526,7 +536,8 @@ const Requests = struct {
 
     /// Run or queue `message`, which this takes over. Reader task only.
     fn start(self: *Requests, message: *Message) void {
-        if (!jv.exceedsDepth(message.root, jv.max_value_depth) and !self.conn.need_auth.load(.acquire)) {
+        message.too_deep = jv.exceedsDepth(message.root, jv.max_value_depth);
+        if (!message.too_deep and !self.conn.need_auth.load(.acquire)) {
             if (jsonrpc.isStop(message.root)) return self.startStop(message);
             if (message.root == .array) if (jsonrpc.stopIndex(message.root.array.items)) |index| {
                 // The rest of the batch keeps its place in the queue.
@@ -544,7 +555,13 @@ const Requests = struct {
     fn answer(self: *Requests, message: *Message, refuse: bool, delivery: Outbox.Delivery) void {
         defer message.destroy();
         var sub_gen: ?u64 = null;
-        respond(self.srv, self.conn, dispatchParsedRoot(self.srv, self.conn, message.root, message.arena.allocator(), .{ .stop = message.stop, .refuse = refuse, .sub_gen = &sub_gen }), delivery);
+        respond(self.srv, self.conn, dispatchParsedRoot(self.srv, self.conn, message.root, message.arena.allocator(), .{
+            .stop = message.stop,
+            .refuse = refuse,
+            .sub_gen = &sub_gen,
+            .depth_checked = true,
+            .too_deep = message.too_deep,
+        }), delivery);
         if (!refuse) if (sub_gen) |gen| self.srv.conns.releaseUpdatesFor(self.srv.io, self.conn, gen);
     }
 
@@ -579,7 +596,7 @@ const Requests = struct {
         var send_only = turn.sendOnly();
         turn.current = &send_only;
         defer turn.current = null;
-        return dispatchParsedRoot(self.srv, self.conn, request, alloc, .{});
+        return dispatchParsedRoot(self.srv, self.conn, request, alloc, .{ .depth_checked = true });
     }
 
     /// True when no message is queued and no task holds the turn. Only the
@@ -754,9 +771,10 @@ fn anyItem(root: std.json.Value, comptime match: fn (std.json.Value) bool) bool 
 }
 
 fn changesIdentity(request: std.json.Value) bool {
+    if (jsonrpc.hasMethod(request, identify_method)) return true;
     if (request != .object) return false;
     const method = request.object.get("method") orelse return false;
-    return method == .string and (std.mem.eql(u8, method.string, identify_method) or std.mem.startsWith(u8, method.string, "access."));
+    return method == .string and std.mem.startsWith(u8, method.string, "access.");
 }
 
 /// True for a request that only reads memory, so the reader task answers it.

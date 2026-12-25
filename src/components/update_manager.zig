@@ -1525,17 +1525,20 @@ fn updatePackages(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void 
     if (src.requirements.len > 0) try pipInstallRequirements(ctx, alloc, src.requirements);
 }
 
-/// POST /machine/update/moonraker → "ok".
-pub fn handleUpdateMoonraker(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
-    return runUpdate(ctx, alloc, "moonraker");
+fn updateHandler(comptime name: ?[]const u8) fn (*anyopaque, std.json.Value, std.mem.Allocator) anyerror!std.json.Value {
+    return struct {
+        fn handle(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+            const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
+            return if (name) |n| runUpdate(ctx, alloc, n) else runFullUpdate(ctx, alloc);
+        }
+    }.handle;
 }
 
+/// POST /machine/update/moonraker → "ok".
+pub const handleUpdateMoonraker = updateHandler("moonraker");
+
 /// POST /machine/update/klipper → "ok".
-pub fn handleUpdateKlipper(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
-    return runUpdate(ctx, alloc, "klipper");
-}
+pub const handleUpdateKlipper = updateHandler("klipper");
 
 /// Moonraker `AptCliProvider`: `apt-get update` then `apt-get upgrade --yes`,
 /// both under `sudo DEBIAN_FRONTEND=noninteractive`.
@@ -1593,10 +1596,7 @@ pub fn pipInstallRequirements(ctx: *UpdateCtx, alloc: std.mem.Allocator, require
 }
 
 /// POST /machine/update/system → "ok" after apt-get update and upgrade.
-pub fn handleUpdateSystem(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
-    return runUpdate(ctx, alloc, "system");
-}
+pub const handleUpdateSystem = updateHandler("system");
 
 /// POST /machine/update/client?name=<name> and /machine/update/upgrade → "ok".
 /// Without a `name` param both are a full update (`_handle_update_request`).
@@ -1633,10 +1633,7 @@ fn runFullUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator) anyerror!std.json.Va
 }
 
 /// POST /machine/update/full → "ok". See `runFullUpdate`.
-pub fn handleFull(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
-    return runFullUpdate(ctx, alloc);
-}
+pub const handleFull = updateHandler(null);
 
 // --- POST /machine/update/recover → machine.update.recover ---
 

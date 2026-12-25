@@ -151,7 +151,7 @@ const max_status_digests = 4096;
 const max_sub_object_name_len = connections.max_subscription_name_len;
 /// Delay between `info` polls while Klippy reports `startup`.
 const startup_poll_delay: std.Io.Duration = .fromMilliseconds(250);
-const reconnect_delay: std.Io.Duration = .fromSeconds(1);
+const reconnect_max_delay_s: i64 = 10;
 const write_timeout: std.Io.Duration = .fromSeconds(5);
 /// Requests phobos makes for itself, and subscriptions as in Moonraker.
 const internal_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
@@ -602,9 +602,11 @@ pub const KlippyCtx = struct {
         // A printer that is off leaves the socket absent for hours: log a
         // connect error once, not on every retry.
         var logged: ?anyerror = null;
+        var delay_s: i64 = 1;
         while (!self.stopping.isSet()) {
             if (self.openStream(io)) |_| {
                 logged = null;
+                delay_s = 1;
                 if (self.handshake(io)) |_| {
                     // Any error here means the connection ended.
                     self.readerLoop(io) catch |err|
@@ -619,7 +621,8 @@ pub const KlippyCtx = struct {
                 if (logged == null or logged.? != err) std.log.warn("klippy connect to {s} failed ({s}); retrying", .{ self.uds_path, @errorName(err) });
                 logged = err;
             }
-            if (sleep.untilStopped(io, reconnect_delay, &self.stopping)) break;
+            if (sleep.untilStopped(io, .fromSeconds(delay_s), &self.stopping)) break;
+            if (logged != null) delay_s = @min(delay_s * 2, reconnect_max_delay_s);
         }
     }
 
@@ -906,13 +909,7 @@ pub const KlippyCtx = struct {
         }
         if (self.on_status) |callback| if (self.event_ctx) |ctx|
             callback(ctx, io, status, result.object.get("eventtime") orelse .{ .float = 0 });
-        const ts = self.temp_store orelse return;
-        var it = status.object.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* != .object) continue;
-            const od = entry.value_ptr.object;
-            ts.cacheReadings(io, entry.key_ptr.*, od);
-        }
+        if (self.temp_store) |ts| ts.cacheStatusReadings(io, status.object);
     }
 
     // --- Read loop and dispatch ---
@@ -937,15 +934,19 @@ pub const KlippyCtx = struct {
         const subscriber = blk: {
             self.pending_mutex.lockUncancelable(io);
             defer self.pending_mutex.unlock(io);
-            break :blk (self.pending.get(id_num) orelse return).subscriber;
+            const waiter = self.pending.get(id_num) orelse return;
+            if (waiter.subscriber) |from| break :blk from;
+            if (waiter.response != null or waiter.failed) return;
+            waiter.response = parsed;
+            retained = true;
+            waiter.sem.post(io);
+            return;
         };
         // Before the response is handed over and before the next push. Core is
         // never taken under `pending_mutex`.
-        if (subscriber) |from| {
-            self.prepareStatus(frame.object.get("result"));
-            self.bus.core.run(io, publishSubscribeResult, .{ self, io, frame.object.get("result") orelse .null, from }) catch |err|
-                std.log.warn("klippy subscription status not published: {s}", .{@errorName(err)});
-        }
+        self.prepareStatus(frame.object.get("result"));
+        self.bus.core.run(io, publishSubscribeResult, .{ self, io, frame.object.get("result") orelse .null, subscriber }) catch |err|
+            std.log.warn("klippy subscription status not published: {s}", .{@errorName(err)});
         self.pending_mutex.lockUncancelable(io);
         defer self.pending_mutex.unlock(io);
         const waiter = self.pending.get(id_num) orelse return;
@@ -1082,11 +1083,8 @@ pub const KlippyCtx = struct {
 
         if (self.on_status) |callback| if (self.event_ctx) |ctx| callback(ctx, io, status_dict, eventtime);
 
-        var it = status_dict.object.iterator();
         // Any object with a numeric `temperature` is a heater, sensor or fan.
-        if (self.temp_store) |ts| while (it.next()) |entry| {
-            if (entry.value_ptr.* == .object) ts.cacheReadings(io, entry.key_ptr.*, entry.value_ptr.object);
-        };
+        if (self.temp_store) |ts| ts.cacheStatusReadings(io, status_dict.object);
 
         self.bus.emitStatusLocked(io, status_dict, eventtime, exclude) catch |err|
             std.log.warn("status_update notification failed: {s}", .{@errorName(err)});
@@ -1233,19 +1231,19 @@ pub const KlippyCtx = struct {
                     return error.Canceled;
                 },
             };
-        }
-        if (waiter.response) |response| {
-            const result = response.value.object.get("result");
-            if (result == null or response.value.object.contains("error")) {
-                const message = klippyErrorMessage(response.value);
-                return if (try jsonrpc.setErrorReply(alloc, options.client, .bad_request, message)) error.UpstreamRequestFailed else error.KlippyRequestFailed;
+            if (waiter.response) |response| {
+                const result = response.value.object.get("result");
+                if (result == null or response.value.object.contains("error")) {
+                    const message = klippyErrorMessage(response.value);
+                    return if (try jsonrpc.setErrorReply(alloc, options.client, .bad_request, message)) error.UpstreamRequestFailed else error.KlippyRequestFailed;
+                }
+                if (options.subscriber) |from| if (result.? == .object) if (result.?.object.getPtr("status")) |status| {
+                    status.* = try connections.filterStatus(response.arena.allocator(), from.objects, status.*, true);
+                };
+                return if (isFalsy(result.?)) .{ .string = "ok" } else jv.deepCopy(alloc, result.?);
             }
-            if (options.subscriber) |from| if (result.? == .object) if (result.?.object.getPtr("status")) |status| {
-                status.* = try connections.filterStatus(response.arena.allocator(), from.objects, status.*, true);
-            };
-            return if (isFalsy(result.?)) .{ .string = "ok" } else jv.deepCopy(alloc, result.?);
+            return if (waiter.failed) error.KlippyConnectionLost else error.OutOfMemory;
         }
-        return if (waiter.failed) error.KlippyConnectionLost else error.OutOfMemory;
     }
 
     /// Slow-only latency note for one Klippy round-trip: a request that

@@ -651,7 +651,7 @@ pub const HistoryCtx = struct {
         try obj.put(a, "auxiliary_data", .{ .array = try self.buildAuxData(a) });
         try obj.put(a, "user", .{ .string = self.job_user orelse no_user });
         try self.store.insertItem(a, ns_history, id, .{ .object = obj });
-        return prepJob(self, a, .{ .object = obj }, id);
+        return prepJobInPlace(self, a, .{ .object = obj }, id, null);
     }
 
     /// The file's metadata as stored with the job. Also remembers the job in
@@ -887,19 +887,40 @@ fn loadAllJobs(c: *HistoryCtx, alloc: std.mem.Allocator) ![]JobEntry {
     return jobs;
 }
 
-/// Prep a stored job object for the API response (history.py
-/// `_prep_requested_job`): drop instance_id, add job_id and whether the gcode
-/// file the job printed still exists.
-fn prepJob(c: *const HistoryCtx, alloc: std.mem.Allocator, job_val: std.json.Value, job_id: []const u8) !std.json.Value {
-    var obj: std.json.ObjectMap = if (job_val == .object) try job_val.object.clone(alloc) else .empty;
+/// Prep a caller-owned stored job object in place for the API response
+/// (history.py `_prep_requested_job`): drop instance_id, add job_id and whether
+/// the gcode file the job printed still exists. When `modified_cache` is
+/// non-null, file mtime lookups are memoized across repeated filenames.
+fn prepJobInPlace(
+    c: *const HistoryCtx,
+    alloc: std.mem.Allocator,
+    job_val: std.json.Value,
+    job_id: []const u8,
+    modified_cache: ?*std.StringHashMapUnmanaged(?f64),
+) !std.json.Value {
+    var obj: std.json.ObjectMap = if (job_val == .object) job_val.object else .empty;
     _ = obj.orderedRemove("instance_id");
     const filename = statFilename(obj);
     const metadata: std.json.Value = obj.get("metadata") orelse .null;
     const printed: ?f64 = if (metadata == .object) statNumber(metadata.object, "modified") else null;
-    const modified: ?f64 = if (c.files) |files| files.modified(files.ctx, filename) else null;
+    const modified: ?f64 = if (c.files) |files| blk: {
+        if (modified_cache) |cache| {
+            const gop = try cache.getOrPut(alloc, filename);
+            if (!gop.found_existing) gop.value_ptr.* = files.modified(files.ctx, filename);
+            break :blk gop.value_ptr.*;
+        }
+        break :blk files.modified(files.ctx, filename);
+    } else null;
     try obj.put(alloc, "job_id", .{ .string = job_id });
     try obj.put(alloc, "exists", .{ .bool = if (modified) |now| std.math.approxEqRel(f64, now, printed orelse now, 1e-9) else false });
     return .{ .object = obj };
+}
+
+/// Prep a stored job object for the API response (history.py
+/// `_prep_requested_job`), leaving `job_val` unmodified.
+fn prepJob(c: *const HistoryCtx, alloc: std.mem.Allocator, job_val: std.json.Value, job_id: []const u8) !std.json.Value {
+    const cloned: std.json.Value = if (job_val == .object) .{ .object = try job_val.object.clone(alloc) } else .null;
+    return prepJobInPlace(c, alloc, cloned, job_id, null);
 }
 
 // --- Handlers ---
@@ -931,16 +952,20 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     if (!std.math.isFinite(since) or !std.math.isFinite(before))
         return error_text.fail(error.InvalidParams, "The 'since' and 'before' arguments must be finite", .{});
     const order_str_raw = ((try webreq.optional([]const u8, params, "order"))) orelse "desc";
-    // Normalize: uppercase. Match Moonraker's Python `str.upper()` (full
-    // Unicode mapping, no byte truncation): `std.ascii.upperString` on an
-    // 8-byte prefix rejected e.g. "a\u{17f}c" (ſ uppercases to S), and a
-    // fixed-size cut could in principle accept a truncated token.
-    const order = try unicode_case.upper(alloc, order_str_raw);
-    defer alloc.free(order);
-    if (!std.mem.eql(u8, order, "ASC") and !std.mem.eql(u8, order, "DESC")) {
+    // Normalize: uppercase. Fast-path ASCII "asc"/"desc" without allocating;
+    // fall back to full Unicode case mapping (matching Python `str.upper()`)
+    // so e.g. "a\u{17f}c" (ſ uppercases to S) still matches.
+    const ascending = if (std.ascii.eqlIgnoreCase(order_str_raw, "ASC"))
+        true
+    else if (std.ascii.eqlIgnoreCase(order_str_raw, "DESC"))
+        false
+    else blk: {
+        const order = try unicode_case.upper(alloc, order_str_raw);
+        defer alloc.free(order);
+        if (std.mem.eql(u8, order, "ASC")) break :blk true;
+        if (std.mem.eql(u8, order, "DESC")) break :blk false;
         return error_text.fail(error.InvalidParams, "Invalid `order` value: {s}", .{order});
-    }
-    const ascending = std.mem.eql(u8, order, "ASC");
+    };
 
     // Moonraker applies `start` only with a positive `limit`.
     const limited = limit > 0;
@@ -953,6 +978,8 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     var page: ds.HistoryPage = .{ .limit = if (chunked) 64 else limit, .start = if (chunked) 0 else start, .ascending = ascending };
     var skip = if (chunked) first else 0;
     var jobs: std.json.Array = .init(alloc);
+    var modified_cache: std.StringHashMapUnmanaged(?f64) = .empty;
+    defer modified_cache.deinit(alloc);
     walk: while (true) {
         const stored = try c.store.getHistoryPage(alloc, page);
         const found = stored orelse all: {
@@ -969,7 +996,7 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
                 skip -= 1;
                 continue;
             }
-            try jobs.append(try prepJob(c, alloc, job.val, job.key));
+            try jobs.append(try prepJobInPlace(c, alloc, job.val, job.key, &modified_cache));
             if (jobs.items.len >= wanted) break :walk;
         }
         if (stored == null or !chunked or found.len < page.limit) break;
@@ -1038,7 +1065,7 @@ pub fn handleGetJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allo
     const job_id = try uidKey(params, alloc);
 
     const val = (try c.store.getItem(alloc, ns_history, job_id)) orelse return unknownJob(params);
-    const prepped = try prepJob(c, alloc, val, job_id);
+    const prepped = try prepJobInPlace(c, alloc, val, job_id, null);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "job", prepped);
     return .{ .object = obj };

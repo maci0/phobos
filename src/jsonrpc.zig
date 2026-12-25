@@ -567,16 +567,39 @@ pub fn takesIdentity(method: []const u8) bool {
 /// Overtakes every other request of its connection or batch.
 pub const stop_method = "printer.emergency_stop";
 
-pub fn isStop(request: std.json.Value) bool {
+/// True when `request` is a JSON object whose `method` field equals `name`.
+pub fn hasMethod(request: std.json.Value, name: []const u8) bool {
     if (request != .object) return false;
     const method = request.object.get("method") orelse return false;
-    return method == .string and std.mem.eql(u8, method.string, stop_method);
+    return method == .string and std.mem.eql(u8, method.string, name);
+}
+
+pub fn isStop(request: std.json.Value) bool {
+    return hasMethod(request, stop_method);
 }
 
 /// Index of the first emergency stop in a batch.
 pub fn stopIndex(batch: []const std.json.Value) ?usize {
     for (batch, 0..) |item, i| if (isStop(item)) return i;
     return null;
+}
+
+/// Set `_method` and any applicable transport/identity keys on `obj`.
+/// Callers must strip client-supplied transport keys before calling this.
+pub fn injectTransportKeys(
+    alloc: std.mem.Allocator,
+    obj: *std.json.ObjectMap,
+    verb: RequestType,
+    caller: Caller,
+    identity: bool,
+) error{OutOfMemory}!void {
+    try obj.put(alloc, method_key, .{ .string = @tagName(verb) });
+    if (caller.transport == .WEBSOCKET) if (caller.connection_id) |id| try obj.put(alloc, connection_key, .{ .integer = @intCast(id) });
+    if (identity) {
+        if (caller.user) |u| try obj.put(alloc, current_user_key, .{ .string = u });
+        if (caller.remote_ip) |ip| try obj.put(alloc, current_ip_key, .{ .string = ip });
+    }
+    if (caller.idempotency_key) |k| try obj.put(alloc, idempotency_key_key, .{ .string = k });
 }
 
 /// Build handler params from the request's object: drop client-supplied
@@ -597,13 +620,7 @@ pub fn requestParams(
             if (!isTransportKey(e.key_ptr.*)) obj.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
         }
     }
-    try obj.put(alloc, method_key, .{ .string = @tagName(verb) });
-    if (caller.transport == .WEBSOCKET) if (caller.connection_id) |id| try obj.put(alloc, connection_key, .{ .integer = @intCast(id) });
-    if (identity) {
-        if (caller.user) |u| try obj.put(alloc, current_user_key, .{ .string = u });
-        if (caller.remote_ip) |ip| try obj.put(alloc, current_ip_key, .{ .string = ip });
-    }
-    if (caller.idempotency_key) |k| try obj.put(alloc, idempotency_key_key, .{ .string = k });
+    try injectTransportKeys(alloc, &obj, verb, caller, identity);
     return .{ .object = obj };
 }
 
@@ -676,6 +693,11 @@ pub const Dispatcher = struct {
         return self.handleParsedRoot(.{}, parsed.value, alloc);
     }
 
+    /// Log and reject a request that exceeded `jv.max_value_depth`.
+    pub fn rejectTooDeep(alloc: std.mem.Allocator, caller: Caller) error{OutOfMemory}![]u8 {
+        return invalidRequest(alloc, caller, .null, "nested too deeply");
+    }
+
     /// Process an already-parsed request for `caller`. `root`'s backing memory
     /// must outlive this call. Returns owned bytes in `alloc`; empty when
     /// there is nothing to send.
@@ -683,8 +705,14 @@ pub const Dispatcher = struct {
         // std.json.Stringify recurses per nesting level; the id is echoed, so
         // an over-deep request is refused before anything is serialized.
         if (jv.exceedsDepth(root, jv.max_value_depth)) {
-            return invalidRequest(alloc, caller, .null, "nested too deeply");
+            return rejectTooDeep(alloc, caller);
         }
+        return self.handleParsedRootChecked(caller, root, alloc);
+    }
+
+    /// Like `handleParsedRoot`, for callers that already verified
+    /// `!jv.exceedsDepth(root, jv.max_value_depth)`.
+    pub fn handleParsedRootChecked(self: *Dispatcher, caller: Caller, root: std.json.Value, alloc: std.mem.Allocator) error{OutOfMemory}![]u8 {
         switch (root) {
             .object => |obj| return (try self.processObject(caller, obj, alloc)) orelse alloc.dupe(u8, &.{}),
             .array => |items| {

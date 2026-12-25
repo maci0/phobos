@@ -783,14 +783,18 @@ pub const PanelDue = struct {
     fn serialLoop(self: *PanelDue) void {
         const io = self.io.?;
         var logged: ?anyerror = null;
+        var backoff_s: i64 = reconnect_delay.toSeconds();
+        const max_backoff_s: i64 = 30;
         while (!self.stopping.load(.acquire)) {
             var serial = Serial.open(io, self.serial_path.?, self.baud) catch |err| {
                 if (logged == null or logged.? != err) std.log.warn("PanelDue serial open failed for {s}: {}", .{ self.serial_path.?, err });
                 logged = err;
-                io.sleep(reconnect_delay, .awake) catch return;
+                io.sleep(.fromSeconds(backoff_s), .awake) catch return;
+                backoff_s = @min(backoff_s * 2, max_backoff_s);
                 continue;
             };
             logged = null;
+            backoff_s = reconnect_delay.toSeconds();
             self.core.?.run(io, startSession, .{self});
             self.serialSession(&serial) catch |err| {
                 if (err == error.Canceled) {

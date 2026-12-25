@@ -526,28 +526,44 @@ pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: R
     return true;
 }
 
-fn publish(io: Io, target: Target, stage: Dir, has_backup: bool, cleanup: *bool) !void {
-    if (has_backup) try target.parent.renamePreserve(target.backup, stage, target.backup, io);
-    target.parent.renamePreserve(target.name, target.parent, target.backup, io) catch |err| {
-        if (has_backup) stage.renamePreserve(target.backup, target.parent, target.backup, io) catch {
+const RenameStep = struct {
+    src_dir: Dir,
+    src: []const u8,
+    dst_dir: Dir,
+    dst: []const u8,
+    active: bool = true,
+};
+
+fn swapEntries(io: Io, parent: Dir, stage: Dir, steps: [3]RenameStep, cleanup: *bool) !void {
+    if (steps[0].active) try steps[0].src_dir.renamePreserve(steps[0].src, steps[0].dst_dir, steps[0].dst, io);
+    steps[1].src_dir.renamePreserve(steps[1].src, steps[1].dst_dir, steps[1].dst, io) catch |err| {
+        if (steps[0].active) steps[0].dst_dir.renamePreserve(steps[0].dst, steps[0].src_dir, steps[0].src, io) catch {
             cleanup.* = false;
             return error.RestoreFailed;
         };
         return err;
     };
-    stage.renamePreserve("new", target.parent, target.name, io) catch |err| {
-        target.parent.renamePreserve(target.backup, target.parent, target.name, io) catch {
+    steps[2].src_dir.renamePreserve(steps[2].src, steps[2].dst_dir, steps[2].dst, io) catch |err| {
+        steps[1].dst_dir.renamePreserve(steps[1].dst, steps[1].src_dir, steps[1].src, io) catch {
             cleanup.* = false;
             return error.RestoreFailed;
         };
-        if (has_backup) stage.renamePreserve(target.backup, target.parent, target.backup, io) catch {
+        if (steps[0].active) steps[0].dst_dir.renamePreserve(steps[0].dst, steps[0].src_dir, steps[0].src, io) catch {
             cleanup.* = false;
             return error.RestoreFailed;
         };
         return err;
     };
-    syncDirectory(io, target.parent);
+    syncDirectory(io, parent);
     syncDirectory(io, stage);
+}
+
+fn publish(io: Io, target: Target, stage: Dir, has_backup: bool, cleanup: *bool) !void {
+    try swapEntries(io, target.parent, stage, .{
+        .{ .src_dir = target.parent, .src = target.backup, .dst_dir = stage, .dst = target.backup, .active = has_backup },
+        .{ .src_dir = target.parent, .src = target.name, .dst_dir = target.parent, .dst = target.backup },
+        .{ .src_dir = stage, .src = "new", .dst_dir = target.parent, .dst = target.name },
+    }, cleanup);
 }
 
 pub fn rollback(alloc: Allocator, io: Io, target: Target, src: Source) !void {
@@ -562,27 +578,11 @@ pub fn rollback(alloc: Allocator, io: Io, target: Target, src: Source) !void {
         std.log.warn("rollback staging cleanup failed for {s}: {s}", .{ stage_name, @errorName(err) });
     const stage = try target.parent.openDir(io, stage_name, .{});
     defer stage.close(io);
-    try target.parent.renamePreserve(target.name, stage, target.backup, io);
-    target.parent.renamePreserve(target.backup, target.parent, target.name, io) catch |err| {
-        stage.renamePreserve(target.backup, target.parent, target.name, io) catch {
-            cleanup = false;
-            return error.RestoreFailed;
-        };
-        return err;
-    };
-    stage.renamePreserve(target.backup, target.parent, target.backup, io) catch |err| {
-        target.parent.renamePreserve(target.name, target.parent, target.backup, io) catch {
-            cleanup = false;
-            return error.RestoreFailed;
-        };
-        stage.renamePreserve(target.backup, target.parent, target.name, io) catch {
-            cleanup = false;
-            return error.RestoreFailed;
-        };
-        return err;
-    };
-    syncDirectory(io, target.parent);
-    syncDirectory(io, stage);
+    try swapEntries(io, target.parent, stage, .{
+        .{ .src_dir = target.parent, .src = target.name, .dst_dir = stage, .dst = target.backup },
+        .{ .src_dir = target.parent, .src = target.backup, .dst_dir = target.parent, .dst = target.name },
+        .{ .src_dir = stage, .src = target.backup, .dst_dir = target.parent, .dst = target.backup },
+    }, &cleanup);
 }
 
 const testing = std.testing;

@@ -41,7 +41,7 @@ pub const SocketDeadline = struct {
 pub fn write(io: Io, o: Io.Operation.NetWrite, timeout: Io.Timeout) (Io.Cancelable || Io.Operation.NetWrite.Error)!usize {
     if (timeout == .none) return (try io.operate(.{ .net_write = o })).net_write;
     const limit = timeout.toDeadline(io);
-    var waited = false;
+    var backoff_ms: u32 = 0;
     while (true) {
         try io.checkCancel();
         if (limit.deadline.compare(.lte, .now(io, limit.deadline.clock))) return error.ConnectionTimedOut;
@@ -49,8 +49,12 @@ pub fn write(io: Io, o: Io.Operation.NetWrite, timeout: Io.Timeout) (Io.Cancelab
             error.WouldBlock => {
                 // Short of memory, the kernel can refuse a send to a socket
                 // that polls as writable.
-                if (waited) try io.sleep(.fromMilliseconds(1), .awake);
-                waited = true;
+                if (backoff_ms > 0) {
+                    try io.sleep(.fromMilliseconds(backoff_ms), .awake);
+                    backoff_ms = @min(backoff_ms * 2, 16);
+                } else {
+                    backoff_ms = 1;
+                }
                 // An empty write returns once the socket has room.
                 const ready = io.operateTimeout(.{ .net_write = .{ .socket_handle = o.socket_handle, .data = &.{""} } }, limit) catch |wait_err| switch (wait_err) {
                     error.Canceled => |e| return e,

@@ -9,6 +9,17 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
+/// The keys of a string map in name order; the caller frees the slice only.
+/// Hash order would make side effects depend on insertion history instead
+/// of the seed (DST).
+pub fn sortedKeys(alloc: std.mem.Allocator, map: anytype) ![][]const u8 {
+    const names = try alloc.alloc([]const u8, map.count());
+    var it = map.keyIterator();
+    for (names) |*name| name.* = it.next().?.*;
+    sort(names);
+    return names;
+}
+
 test "sort compares unsigned bytes, prefixes, and equal strings" {
     var a = [_]u8{'a'};
     var b = [_]u8{'a'};

@@ -208,9 +208,7 @@ const callHandler = jsonrpc.callHandlerTramp;
 /// Strip an optional query string and fragment from an HTTP target, returning
 /// just the path component used for route matching.
 pub fn pathOf(target: []const u8) []const u8 {
-    const q = std.mem.findScalar(u8, target, '?') orelse target.len;
-    const h = std.mem.findScalar(u8, target, '#') orelse target.len;
-    return target[0..@min(q, h)];
+    return target[0 .. std.mem.findAny(u8, target, "?#") orelse target.len];
 }
 
 /// Parse a target's query string ("...?a=1&b=two") into a JSON object with
@@ -252,8 +250,10 @@ fn addQueryArgs(alloc: std.mem.Allocator, args: *std.json.ObjectMap, target: []c
         const key = arg.key_ptr.*;
         for (excluded_args) |name| if (std.mem.eql(u8, key, name)) continue :next;
         const hint = if (typed) std.mem.findScalarLast(u8, key, ':') else null;
+        const name = key[0 .. hint orelse key.len];
+        if (jsonrpc.isTransportKey(name)) continue :next;
         const value = if (hint) |i| try convertArg(alloc, arg.value_ptr.string, key[i + 1 ..]) else arg.value_ptr.*;
-        try args.put(alloc, key[0 .. hint orelse key.len], value);
+        try args.put(alloc, name, value);
     }
 }
 
@@ -463,8 +463,9 @@ pub fn handleParsed(
 
     // A regex route such as `/api/files/moonraker/(?P<relative_path>.+)`
     // passes its captured tail as a param.
-    const pattern = if (srv.reg.lookup(verb, path) == null) srv.reg.lookupPattern(verb, path) else null;
-    const route = srv.reg.lookup(verb, path) orelse if (pattern) |m| m.route else return noRouteResponse(srv, path, alloc);
+    const exact = srv.reg.lookup(verb, path);
+    const pattern = if (exact == null) srv.reg.lookupPattern(verb, path) else null;
+    const route = exact orelse if (pattern) |m| m.route else return noRouteResponse(srv, path, alloc);
 
     // Websocket-only routes (server.websocket.id, server.connection.identify)
     // are still registered so the API surface lists them. HTTP must 404, the
@@ -626,8 +627,11 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
     var s_w = stream.writer(io, &wbuf);
 
     var http_server = std.http.Server.init(&s_r.interface, &s_w.interface);
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
 
     while (!srv.stopping.load(.acquire)) {
+        _ = arena.reset(.{ .retain_with_limit = 64 * 1024 });
         read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = if (reserved) srv.reserve_timeout else srv.http_header_timeout, .clock = .awake }) };
         var req = http_server.receiveHead() catch |err| {
             // A connection that ends between requests (peer close, or the
@@ -657,8 +661,6 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         read_deadline.timeout = .none; // upgraded sessions set their own bounds
         const started_ns = clock.monotonicNanos(io);
 
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-        defer arena.deinit();
         const alloc = arena.allocator();
 
         // Copy head fields before reading the body: the body reader
@@ -857,6 +859,16 @@ fn refuseHead(w: *std.Io.Writer, status: std.http.Status) void {
     w.flush() catch return;
 }
 
+/// RFC 9110 §5.6.2 `tchar` token characters.
+const tchar_lut: [256]bool = blk: {
+    var table: [256]bool = @splat(false);
+    for ("!#$%&'*+-.^_`|~") |c| table[c] = true;
+    for ('0'..'9' + 1) |c| table[c] = true;
+    for ('A'..'Z' + 1) |c| table[c] = true;
+    for ('a'..'z' + 1) |c| table[c] = true;
+    break :blk table;
+};
+
 /// False for a head that a proxy in front could frame differently from
 /// std.http (request smuggling, RFC 9112 §6 and §11.2): both body-length
 /// headers, a transfer coding other than plain `chunked`, a Content-Length
@@ -875,7 +887,7 @@ fn headUnambiguous(head: []const u8) bool {
         if (name.len == 0) return false;
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.mem.findAny(u8, value, "\r\n\x00") != null) return false;
-        for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) == null) return false;
+        for (name) |c| if (!tchar_lut[c]) return false;
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             has_length = true;
             for (value) |c| if (!std.ascii.isDigit(c)) return false;
@@ -1224,6 +1236,16 @@ fn stripDefaultPort(netloc: []const u8, default_port: []const u8) []const u8 {
     return netloc;
 }
 
+/// Split an Origin URL's authority after the optional `scheme://` prefix.
+/// `netloc` keeps any userinfo; `hostport` strips it; `plain` is true when
+/// nothing follows the authority and no userinfo was present.
+fn originAuthority(origin: []const u8) struct { netloc: []const u8, hostport: []const u8, plain: bool } {
+    const after_scheme = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
+    const netloc = after_scheme[0 .. std.mem.findAny(u8, after_scheme, "/?#") orelse after_scheme.len];
+    const hostport = if (std.mem.findScalar(u8, netloc, '@')) |at| netloc[at + 1 ..] else netloc;
+    return .{ .netloc = netloc, .hostport = hostport, .plain = hostport.len == after_scheme.len };
+}
+
 /// Tornado `WebSocketHandler.check_origin` with Moonraker's CORS fallback: no
 /// origin, or one whose host[:port] equals the Host header, is allowed;
 /// otherwise CORS patterns or trusted Origin IPs must allow it.
@@ -1234,8 +1256,7 @@ fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[
         if (std.ascii.eqlIgnoreCase(o[0..i], "http")) ":80" else if (std.ascii.eqlIgnoreCase(o[0..i], "https")) ":443" else ""
     else
         "";
-    const rest = if (scheme_sep) |i| o[i + 3 ..] else o;
-    const netloc = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
+    const netloc = originAuthority(o).netloc;
     if (host) |h| if (std.ascii.eqlIgnoreCase(stripDefaultPort(netloc, default_port), stripDefaultPort(h, default_port))) return true;
     return corsOriginAllowed(cors_domains, o, auth, allow_wildcard);
 }
@@ -1487,10 +1508,7 @@ fn sendError(req: *std.http.Server.Request, alloc: std.mem.Allocator, headers: [
 /// Host of `origin` without scheme, user info and port; an IPv6 literal keeps
 /// its brackets and port.
 fn originHost(origin: []const u8) []const u8 {
-    var rest = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
-    const authority_end = std.mem.findAny(u8, rest, "/?#") orelse rest.len;
-    rest = rest[0..authority_end];
-    if (std.mem.findScalar(u8, rest, '@')) |at| rest = rest[at + 1 ..];
+    const rest = originAuthority(origin).hostport;
     if (std.mem.findScalar(u8, rest, ']') != null) return rest;
     return rest[0 .. std.mem.findScalar(u8, rest, ':') orelse rest.len];
 }
@@ -1550,12 +1568,11 @@ fn corsOriginAllowed(cors_domains: []const []const u8, origin: []const u8, auth:
     if (origin.len == 0) return false;
     const host = originHost(origin);
     // Authority with port (for host:port patterns) alongside stripped host.
-    const after_scheme = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
-    var authority = after_scheme[0 .. std.mem.findAny(u8, after_scheme, "/?#") orelse after_scheme.len];
-    if (std.mem.findScalar(u8, authority, '@')) |at| authority = authority[at + 1 ..];
     // Browsers send scheme://authority only; anything longer could smuggle a
     // permitted name past a wildcard.
-    const plain = authority.len == after_scheme.len;
+    const auth_parts = originAuthority(origin);
+    const authority = auth_parts.hostport;
+    const plain = auth_parts.plain;
     for (cors_domains) |d| {
         if (!allow_wildcard and corsPatternNamesNoHost(d)) continue;
         for ([_][]const u8{ "*", origin, host, authority }) |exact| if (std.mem.eql(u8, d, exact)) return true;
@@ -1846,6 +1863,14 @@ fn streamUntilSeparator(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8
     }
 }
 
+fn streamPart(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8, max: usize, alloc: std.mem.Allocator) !?Response {
+    streamUntilSeparator(r, out, sep, max) catch |err| {
+        const status, const message = uploadStreamFailure(err);
+        return try errorResponse(alloc, status, message);
+    };
+    return null;
+}
+
 /// Stream a multipart/form-data upload straight from the socket to disk, so a
 /// large gcode upload runs in constant memory instead of buffering the whole body
 /// in the request arena. Form fields may precede or follow the staged file.
@@ -1974,19 +1999,13 @@ fn handleUploadStreaming(
             staged = upload_parent.?.dir.createFileAtomic(io, upload_parent.?.name, .{ .replace = true }) catch return errorResponse(alloc, .internal_server_error, "Write error");
             var wbuf2: [32 * 1024]u8 = undefined;
             var fw = staged.?.file.writer(io, &wbuf2);
-            streamUntilSeparator(r, &fw.interface, part_sep, max_upload_bytes) catch |err| {
-                const status, const message = uploadStreamFailure(err);
-                return errorResponse(alloc, status, message);
-            };
+            if (try streamPart(r, &fw.interface, part_sep, max_upload_bytes, alloc)) |resp| return resp;
             fw.interface.flush() catch return errorResponse(alloc, .internal_server_error, "Write error");
             staged.?.file.sync(io) catch return errorResponse(alloc, .internal_server_error, "Write error");
         } else if (extractDispositionField(alloc, cd, "name")) |n| {
             // Small field value. Print/select fields may follow the file part.
             var vb: std.Io.Writer.Allocating = .init(alloc);
-            streamUntilSeparator(r, &vb.writer, part_sep, max_field_bytes) catch |err| {
-                const status, const message = uploadStreamFailure(err);
-                return errorResponse(alloc, status, message);
-            };
+            if (try streamPart(r, &vb.writer, part_sep, max_field_bytes, alloc)) |resp| return resp;
             if (std.mem.eql(u8, n, "root")) {
                 const trimmed = std.mem.trim(u8, vb.written(), " \t\r\n");
                 if (trimmed.len != 0) root_field = try std.ascii.allocLowerString(alloc, trimmed);
@@ -2009,10 +2028,7 @@ fn handleUploadStreaming(
             }
         } else {
             // Unknown field: discard, but still bound it so it can't run forever.
-            streamUntilSeparator(r, null, part_sep, max_field_bytes) catch |err| {
-                const status, const message = uploadStreamFailure(err);
-                return errorResponse(alloc, status, message);
-            };
+            if (try streamPart(r, null, part_sep, max_field_bytes, alloc)) |resp| return resp;
         }
 
         // After the separator: "--" terminates the body; otherwise "\r\n" then the next part.

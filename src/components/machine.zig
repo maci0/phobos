@@ -245,6 +245,7 @@ pub const MachineCtx = struct {
     /// (`system_info_max_age_s`). Cache replacement and copies hold Core; provider
     /// I/O releases it.
     system_info_cache: ?std.json.Value = null,
+    system_info_cached: std.atomic.Value(bool) = .init(false),
     system_info_arena: ?std.heap.ArenaAllocator = null,
     system_info_time: f64 = 0,
     /// Service state: name → { active_state, sub_state }, in discovery order.
@@ -400,10 +401,8 @@ pub const MachineCtx = struct {
 
     /// Forge-X updater preflight. This action is never exposed as a public verb.
     pub fn verifyService(self: *MachineCtx, alloc: std.mem.Allocator, name: []const u8) !void {
-        if (self.core) |core| core.lock(self.clock_io);
-        defer if (self.core) |core| core.unlock(self.clock_io);
-        self.lockServices();
-        defer self.service_mutex.unlock(self.clock_io);
+        self.lockCoreAndServices();
+        defer self.unlockCoreAndServices();
         if (!self.serviceAllowed(name) or !self.listedService(name)) return error.ServiceNotAllowed;
         if (providerKind(self.provider_name) != .simple or self.script_path.len == 0) return error.ServiceUnavailable;
         const path = try std.Io.Dir.path.join(alloc, &.{ self.script_path, name });
@@ -414,10 +413,8 @@ pub const MachineCtx = struct {
     /// Read-only power binding validation, called outside Core.
     pub fn validateBoundService(self: *MachineCtx, alloc: std.mem.Allocator, name: []const u8) !void {
         if (!self.serviceAllowed(name) or std.mem.eql(u8, name, self.unit_name)) return error.ServiceNotAllowed;
-        if (self.core) |core| core.lock(self.clock_io);
-        defer if (self.core) |core| core.unlock(self.clock_io);
-        self.lockServices();
-        defer self.service_mutex.unlock(self.clock_io);
+        self.lockCoreAndServices();
+        defer self.unlockCoreAndServices();
         const provider = providerKind(self.provider_name);
         if (provider == .simple or provider == .none) return error.ServiceNotInstalled;
         try discoverServices(self, alloc);
@@ -426,10 +423,8 @@ pub const MachineCtx = struct {
 
     /// Refresh external service changes, emitting one notification per changed service.
     pub fn pollServices(self: *MachineCtx, alloc: std.mem.Allocator) !void {
-        if (self.core) |core| core.lock(self.clock_io);
-        defer if (self.core) |core| core.unlock(self.clock_io);
-        self.lockServices();
-        defer self.service_mutex.unlock(self.clock_io);
+        self.lockCoreAndServices();
+        defer self.unlockCoreAndServices();
         try discoverServices(self, alloc);
         try refreshServiceStates(self, alloc, true);
     }
@@ -437,6 +432,16 @@ pub const MachineCtx = struct {
     /// Enable only in the daemon; tests poll synchronously with an injected runner.
     pub fn startServicePolling(self: *MachineCtx) void {
         self.service_poll_enabled.store(true, .release);
+    }
+
+    fn lockCoreAndServices(self: *MachineCtx) void {
+        self.service_mutex.lockUncancelable(self.clock_io);
+        if (self.core) |core| core.lock(self.clock_io);
+    }
+
+    fn unlockCoreAndServices(self: *MachineCtx) void {
+        if (self.core) |core| core.unlock(self.clock_io);
+        self.service_mutex.unlock(self.clock_io);
     }
 
     fn lockServices(self: *MachineCtx) void {
@@ -560,6 +565,7 @@ fn procStatTimerThread(self: *MachineCtx) void {
 fn pollServicesForClients(self: *MachineCtx, io: std.Io) void {
     const bus = self.bus orelse return;
     if (bus.conns.count(io) == 0) {
+        if (!self.system_info_cached.load(.acquire)) return;
         bus.core.lock(io);
         defer bus.core.unlock(io);
         return invalidateSystemInfo(self);
@@ -913,24 +919,30 @@ fn osReleaseValue(line: []const u8) ?struct { key: []const u8, value: []const u8
 }
 
 pub fn parseOsRelease(text: []const u8) DistroParse {
+    const Field = enum { pretty_name, id, version_id, version_codename, id_like, name };
+    const fields = std.StaticStringMap(Field).initComptime(.{
+        .{ "PRETTY_NAME", .pretty_name },
+        .{ "ID", .id },
+        .{ "VERSION_ID", .version_id },
+        .{ "VERSION_CODENAME", .version_codename },
+        .{ "ID_LIKE", .id_like },
+        .{ "NAME", .name },
+    });
     var out: DistroParse = .{};
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
         const kv = osReleaseValue(line) orelse continue;
-        if (std.mem.eql(u8, kv.key, "PRETTY_NAME")) {
-            out.name = kv.value;
-        } else if (std.mem.eql(u8, kv.key, "ID")) {
-            out.id = kv.value;
-        } else if (std.mem.eql(u8, kv.key, "VERSION_ID")) {
-            out.version = kv.value;
-        } else if (std.mem.eql(u8, kv.key, "VERSION_CODENAME")) {
-            out.version_codename = kv.value;
-        } else if (std.mem.eql(u8, kv.key, "ID_LIKE")) {
-            out.like = kv.value;
-        } else if (std.mem.eql(u8, kv.key, "NAME") and out.name.len == 0) {
-            out.name = kv.value;
+        switch (fields.get(kv.key) orelse continue) {
+            .pretty_name => out.name = kv.value,
+            .id => out.id = kv.value,
+            .version_id => out.version = kv.value,
+            .version_codename => out.version_codename = kv.value,
+            .id_like => out.like = kv.value,
+            .name => if (out.name.len == 0) {
+                out.name = kv.value;
+            },
         }
     }
     return out;
@@ -1386,6 +1398,7 @@ pub fn handleSystemInfo(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.A
             ctx.system_info_arena = arena;
             ctx.system_info_cache = built;
             ctx.system_info_time = now;
+            ctx.system_info_cached.store(true, .release);
         } else arena.deinit();
     }
     return jv.deepCopy(alloc, ctx.system_info_cache.?);
@@ -1399,6 +1412,7 @@ fn invalidateSystemInfo(ctx: *MachineCtx) void {
     if (ctx.system_info_arena) |*ar| ar.deinit();
     ctx.system_info_arena = null;
     ctx.system_info_cache = null;
+    ctx.system_info_cached.store(false, .release);
 }
 
 fn buildSystemInfoValue(ctx: *MachineCtx, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -3522,6 +3536,7 @@ test "service polling spawns nothing without clients and drops the cached system
     defer ctx.deinit();
     ctx.setRunCmdFn(Mock.run, &mock);
     ctx.system_info_cache = .null;
+    ctx.system_info_cached.store(true, .release);
     pollServicesForClients(&ctx, testing.io);
     try testing.expectEqual(@as(usize, 0), mock.calls);
     try testing.expect(ctx.system_info_cache == null);

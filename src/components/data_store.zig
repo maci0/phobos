@@ -295,6 +295,27 @@ pub const DataStoreCtx = struct {
         }
     }
 
+    /// Replace the newest readings for all sensors present in a status update
+    /// under a single lock acquisition and clock read. Omitted fields keep
+    /// theirs, and fields the sensor did not report at the handshake are ignored.
+    pub fn cacheStatusReadings(self: *DataStoreCtx, io: std.Io, status_obj: std.json.ObjectMap) void {
+        self.temp_mutex.lockUncancelable(io);
+        defer self.temp_mutex.unlock(io);
+        var sampled = false;
+        var it = status_obj.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* != .object) continue;
+            const sensor = self.sensors.getPtr(entry.key_ptr.*) orelse continue;
+            if (!sampled) {
+                self.addDueSamples(awakeNow(io));
+                sampled = true;
+            }
+            for (&sensor.series.values, std.enums.values(TempField)) |*slot, field| {
+                if (slot.*) |*series| series.last = reading(entry.value_ptr.object, field) orelse series.last;
+            }
+        }
+    }
+
     /// Let time add samples. Only the daemon calls this, before Klippy connects.
     pub fn startSampling(self: *DataStoreCtx, io: std.Io) void {
         self.temp_mutex.lockUncancelable(io);

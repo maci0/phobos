@@ -114,10 +114,30 @@ fn isFinalSigma(text: []const u8, at: usize) bool {
 }
 
 const Mode = enum { upper, lower, title, capitalize };
+const CaseMode = enum { upper, lower, title };
+
+fn mapCodepoint(text: []const u8, at: usize, cp: u21, raw: []const u8, mode: CaseMode, enc_buf: *[4]u8) []const u8 {
+    const expansions: []const Expansion, const simple: []const Range3 = switch (mode) {
+        .upper => .{ &upper_expansions, &upper_simple },
+        .title => .{ &title_expansions, &title_simple },
+        .lower => .{ &lower_expansions, &lower_simple },
+    };
+    if (findExpansion(expansions, cp)) |exp| return exp;
+    if (mode == .lower and cp == 0x03A3) {
+        const n = std.unicode.utf8Encode(if (isFinalSigma(text, at)) 0x03C2 else 0x03C3, enc_buf) catch unreachable;
+        return enc_buf[0..n];
+    }
+    if (mapSimple(simple, cp)) |mapped| {
+        const n = std.unicode.utf8Encode(mapped, enc_buf) catch unreachable;
+        return enc_buf[0..n];
+    }
+    return raw;
+}
 
 fn appendMapped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, text: []const u8, mode: Mode) std.mem.Allocator.Error!void {
     var i: usize = 0;
     var at_start = true;
+    var enc_buf: [4]u8 = undefined;
     while (i < text.len) {
         const decoded = decodeAt(text, i) orelse {
             try list.append(alloc, text[i]);
@@ -125,67 +145,19 @@ fn appendMapped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, text: []cons
             at_start = false;
             continue;
         };
+        const at = i;
         const cp = decoded.cp;
         i += decoded.len;
-        const raw = text[i - decoded.len .. i];
-        switch (mode) {
-            .upper => try appendUpper(list, alloc, cp, raw),
-            .lower => try appendLower(list, alloc, text, i - decoded.len, cp, raw),
-            .title => {
-                if (at_start) {
-                    try appendTitlecase(list, alloc, cp, raw);
-                } else {
-                    try appendLower(list, alloc, text, i - decoded.len, cp, raw);
-                }
-            },
-            .capitalize => {
-                if (i == decoded.len) {
-                    try appendTitlecase(list, alloc, cp, raw);
-                } else {
-                    try appendLower(list, alloc, text, i - decoded.len, cp, raw);
-                }
-            },
-        }
+        const raw = text[at..i];
+        const case_mode: CaseMode = switch (mode) {
+            .upper => .upper,
+            .lower => .lower,
+            .title => if (at_start) .title else .lower,
+            .capitalize => if (at == 0) .title else .lower,
+        };
+        try list.appendSlice(alloc, mapCodepoint(text, at, cp, raw, case_mode, &enc_buf));
         // Python `str.isalpha` (category L*) drives titlecase word starts.
         at_start = !inRanges(&alpha_ranges, cp);
-    }
-}
-
-fn appendEncoded(list: *std.ArrayList(u8), alloc: std.mem.Allocator, cp: u21) std.mem.Allocator.Error!void {
-    var buf: [4]u8 = undefined;
-    const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
-    try list.appendSlice(alloc, buf[0..n]);
-}
-
-fn appendUpper(list: *std.ArrayList(u8), alloc: std.mem.Allocator, cp: u21, raw: []const u8) std.mem.Allocator.Error!void {
-    if (findExpansion(&upper_expansions, cp)) |exp| {
-        try list.appendSlice(alloc, exp);
-    } else if (mapSimple(&upper_simple, cp)) |mapped| {
-        try appendEncoded(list, alloc, mapped);
-    } else {
-        try list.appendSlice(alloc, raw);
-    }
-}
-
-fn appendTitlecase(list: *std.ArrayList(u8), alloc: std.mem.Allocator, cp: u21, raw: []const u8) std.mem.Allocator.Error!void {
-    if (findExpansion(&title_expansions, cp)) |exp| {
-        try list.appendSlice(alloc, exp);
-    } else if (mapSimple(&title_simple, cp)) |mapped| {
-        try appendEncoded(list, alloc, mapped);
-    } else {
-        try list.appendSlice(alloc, raw);
-    }
-}
-
-fn appendLower(list: *std.ArrayList(u8), alloc: std.mem.Allocator, text: []const u8, at: usize, cp: u21, raw: []const u8) std.mem.Allocator.Error!void {
-    if (findExpansion(&lower_expansions, cp)) |exp| {
-        try list.appendSlice(alloc, exp);
-    } else if (cp == 0x03A3) {
-        try appendEncoded(list, alloc, if (isFinalSigma(text, at)) 0x03C2 else 0x03C3);
-    } else if (mapSimple(&lower_simple, cp)) |mapped| {
-        try appendEncoded(list, alloc, mapped);
-    } else {
-        try list.appendSlice(alloc, raw);
     }
 }
 
@@ -228,32 +200,14 @@ pub fn eqlFoldToken(text: []const u8, token: []const u8) bool {
     return eqlFoldMode(text, token, .lower) or eqlFoldMode(text, token, .upper);
 }
 
-fn eqlFoldMode(text: []const u8, token: []const u8, mode: Mode) bool {
+fn eqlFoldMode(text: []const u8, token: []const u8, mode: CaseMode) bool {
     var ti: usize = 0;
     var i: usize = 0;
+    var enc_buf: [4]u8 = undefined;
     while (i < text.len) {
         const decoded = decodeAt(text, i) orelse return false;
-        var mapped: []const u8 = text[i..][0..decoded.len];
-        var enc_buf: [4]u8 = undefined;
-        if (mode == .upper) {
-            if (findExpansion(&upper_expansions, decoded.cp)) |exp| {
-                mapped = exp;
-            } else if (mapSimple(&upper_simple, decoded.cp)) |cp| {
-                const n = std.unicode.utf8Encode(cp, &enc_buf) catch unreachable;
-                mapped = enc_buf[0..n];
-            }
-        } else {
-            if (findExpansion(&lower_expansions, decoded.cp)) |exp| {
-                mapped = exp;
-            } else if (decoded.cp == 0x03A3) {
-                const cp: u21 = if (isFinalSigma(text, i)) 0x03C2 else 0x03C3;
-                const n = std.unicode.utf8Encode(cp, &enc_buf) catch unreachable;
-                mapped = enc_buf[0..n];
-            } else if (mapSimple(&lower_simple, decoded.cp)) |cp| {
-                const n = std.unicode.utf8Encode(cp, &enc_buf) catch unreachable;
-                mapped = enc_buf[0..n];
-            }
-        }
+        const raw = text[i..][0..decoded.len];
+        const mapped = mapCodepoint(text, i, decoded.cp, raw, mode, &enc_buf);
         if (mapped.len > token.len - ti) return false;
         for (mapped, token[ti..][0..mapped.len]) |mb, tb| {
             const want: u8 = if (mode == .upper) std.ascii.toUpper(tb) else tb;
@@ -316,6 +270,67 @@ pub fn isBidiControl(cp: u21) bool {
         0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069, 0xFEFF => true,
         else => false,
     };
+}
+
+/// True for Unicode format control (Cf) code points shared across identity
+/// validation checks (announcements feeds and authorization usernames).
+pub fn isFormatControl(cp: u21) bool {
+    return switch (cp) {
+        0x00AD, // soft hyphen (format)
+        0x0600...0x0605,
+        0x06DD,
+        0x070F,
+        0x0890...0x0891,
+        0x08E2,
+        0x180E,
+        0x200B...0x200F,
+        0x202A...0x202E,
+        0x2060...0x206F,
+        0xFFF9...0xFFFB,
+        0x110BD,
+        0x110CD,
+        0x13430...0x13438,
+        0x1BCA0...0x1BCA3,
+        0x1D173...0x1D182,
+        0xE0001,
+        0xE0020...0xE007F,
+        => true,
+        else => false,
+    };
+}
+
+/// Python permits underscores only between decimal digits (int()/float(),
+/// Nd digits included); std.fmt.parseInt otherwise accepts runs like "1__0".
+pub fn validNumberSeparators(text: []const u8) bool {
+    var prev_digit = false;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = firstCodepointLen(text[i..]);
+        if (len == 0) {
+            prev_digit = false;
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(text[i..][0..len]) catch {
+            prev_digit = false;
+            i += 1;
+            continue;
+        };
+        if (cp == '_') {
+            if (!prev_digit) return false;
+            const next_at = i + len;
+            if (next_at >= text.len) return false;
+            const nlen = firstCodepointLen(text[next_at..]);
+            if (nlen == 0) return false;
+            const ncp = std.unicode.utf8Decode(text[next_at..][0..nlen]) catch return false;
+            if (decimalDigit(ncp) == null) return false;
+            prev_digit = false;
+        } else {
+            prev_digit = decimalDigit(cp) != null;
+        }
+        i += len;
+    }
+    return true;
 }
 
 /// Code point at `offset` as `(cp, byte_len)`, or null when the bytes

@@ -105,37 +105,7 @@ pub fn isHexFloat(text: []const u8) bool {
 
 /// Python permits underscores only between decimal digits (int()/float(),
 /// Nd digits included); std.fmt.parseInt otherwise accepts runs like "1__0".
-pub fn validSeparators(text: []const u8) bool {
-    var prev_digit = false;
-    var i: usize = 0;
-    while (i < text.len) {
-        const len = unicode_case.firstCodepointLen(text[i..]);
-        if (len == 0) {
-            prev_digit = false;
-            i += 1;
-            continue;
-        }
-        const cp = std.unicode.utf8Decode(text[i..][0..len]) catch {
-            prev_digit = false;
-            i += 1;
-            continue;
-        };
-        if (cp == '_') {
-            if (!prev_digit) return false;
-            const next_at = i + len;
-            if (next_at >= text.len) return false;
-            const nlen = unicode_case.firstCodepointLen(text[next_at..]);
-            if (nlen == 0) return false;
-            const ncp = std.unicode.utf8Decode(text[next_at..][0..nlen]) catch return false;
-            if (unicode_case.decimalDigit(ncp) == null) return false;
-            prev_digit = false;
-        } else {
-            prev_digit = unicode_case.decimalDigit(cp) != null;
-        }
-        i += len;
-    }
-    return true;
-}
+pub const validSeparators = unicode_case.validNumberSeparators;
 
 pub const ConfigParser = struct {
     alloc: std.mem.Allocator,
@@ -566,7 +536,7 @@ pub fn freeLines(alloc: std.mem.Allocator, lines: [][]const u8) void {
 
 // --- Private helpers ---
 
-fn parseInt(raw: []const u8) error{InvalidValue}!i64 {
+pub fn parseInt(raw: []const u8) error{InvalidValue}!i64 {
     const t = unicode_case.trim(raw);
     if (!validSeparators(t)) return error.InvalidValue;
     var buf: [256]u8 = undefined;
@@ -574,7 +544,7 @@ fn parseInt(raw: []const u8) error{InvalidValue}!i64 {
     return std.fmt.parseInt(i64, ascii, 10) catch error.InvalidValue;
 }
 
-fn parseFloat(raw: []const u8) error{InvalidValue}!f64 {
+pub fn parseFloat(raw: []const u8) error{InvalidValue}!f64 {
     const t = unicode_case.trim(raw);
     if (!validSeparators(t) or isHexFloat(t)) return error.InvalidValue;
     var buf: [512]u8 = undefined;

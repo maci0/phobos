@@ -157,6 +157,8 @@ pub const MqttCtx = struct {
     reader_stop: Io.Event = .unset,
     /// Set by the reader when it exits; ends the keepalive loop.
     reader_done: Io.Event = .unset,
+    /// Monotonic milliseconds (wrapping u32) of the last inbound/outbound packet.
+    last_activity_ms: std.atomic.Value(u32) = .init(0),
     /// Pending subscribe requests, guarded by `waiters_mutex`.
     waiters: std.DoublyLinkedList = .{},
     waiter_count: usize = 0,
@@ -343,6 +345,18 @@ pub const MqttCtx = struct {
 
     /// Reconnect supervisor (the connect_thread entry): connect, keep alive
     /// until the reader ends, free the client, back off, repeat until stopped.
+    fn jitterBackoffMs(io: Io, base_ms: i64) i64 {
+        const ns: u64 = @bitCast(@as(i64, @truncate(Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds)));
+        var x = ns ^ (ns >> 30);
+        x *%= 0xbf58476d1ce4e5b9;
+        x ^= x >> 27;
+        x *%= 0x94d049bb133111eb;
+        x ^= x >> 31;
+        const delta: i64 = @max(@divTrunc(base_ms, 5), 1);
+        const span: u64 = @intCast(delta * 2 + 1);
+        return base_ms - delta + @as(i64, @intCast(x % span));
+    }
+
     fn supervise(self: *MqttCtx) void {
         const io = self.io.?;
         const cfg = &self.config.?;
@@ -361,7 +375,7 @@ pub const MqttCtx = struct {
                 if (err == error.ConnectionRejected) if (self.server_info) |info| info.failRunning(io, .mqtt, "[mqtt] the broker refused the connection");
                 if (!self.reader_stop.isSet() and (last_error == null or last_error.? != err)) std.log.warn("mqtt connect to {s}:{d} failed ({s}); retrying", .{ cfg.address, cfg.port, @errorName(err) });
             }
-            if (sleep.untilStopped(io, .fromMilliseconds(backoff_ms), &self.reader_stop)) break;
+            if (sleep.untilStopped(io, .fromMilliseconds(jitterBackoffMs(io, backoff_ms)), &self.reader_stop)) break;
             backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
         }
     }
@@ -422,6 +436,15 @@ pub const MqttCtx = struct {
         self.client = client;
     }
 
+    fn monotonicMs32(io: Io) u32 {
+        const ms = Io.Clock.Timestamp.now(io, .awake).raw.toMilliseconds();
+        return @truncate(@as(u64, @bitCast(ms)));
+    }
+
+    fn notePacketActivity(self: *MqttCtx, io: Io) void {
+        self.last_activity_ms.store(monotonicMs32(io), .release);
+    }
+
     /// Ping every half keepalive until the reader exits or the task is canceled.
     fn keepAlive(self: *MqttCtx, io: Io, client: *MqttClient) void {
         const keepalive = client.limits.server_keepalive orelse self.keepalive_s;
@@ -429,18 +452,28 @@ pub const MqttCtx = struct {
             self.reader_done.wait(io) catch {};
             return;
         }
-        const interval: Io.Duration = .fromMilliseconds(@as(i64, keepalive) * (std.time.ms_per_s / 2));
+        const interval_ms: u32 = @as(u32, keepalive) * (std.time.ms_per_s / 2);
+        self.notePacketActivity(io);
+        var wait_ms: u32 = interval_ms;
         var missed: u2 = 0;
-        while (!sleep.untilStopped(io, interval, &self.reader_done)) {
+        while (!sleep.untilStopped(io, .fromMilliseconds(wait_ms), &self.reader_done)) {
             if (client.ping_pending.load(.acquire)) {
                 missed += 1;
                 if (missed == 2) return;
+                wait_ms = interval_ms;
             } else {
+                const elapsed = monotonicMs32(io) -% self.last_activity_ms.load(.acquire);
+                if (elapsed < interval_ms) {
+                    wait_ms = interval_ms - elapsed;
+                    continue;
+                }
                 missed = 0;
                 client.ping() catch |err| {
                     if (!self.reader_stop.isSet()) std.log.warn("mqtt keepalive ping failed: {s}", .{@errorName(err)});
                     return;
                 };
+                self.notePacketActivity(io);
+                wait_ms = interval_ms;
             }
         }
     }
@@ -461,15 +494,19 @@ pub const MqttCtx = struct {
     }
 
     fn runReader(self: *MqttCtx, client: *MqttClient) void {
-        defer self.reader_done.set(self.io.?);
-        while (true) _ = client.readOne() catch |err| {
-            // A dead reader ends keepalive and the supervisor reconnects;
-            // log unexpected exits so a broker/protocol failure is diagnosable
-            // (supervisor already logs connect failures). Shutdown via
-            // reader_stop is expected and stays quiet.
-            if (!self.reader_stop.isSet()) std.log.warn("mqtt reader exited: {s}", .{@errorName(err)});
-            return;
-        };
+        const io = self.io.?;
+        defer self.reader_done.set(io);
+        while (true) {
+            _ = client.readOne() catch |err| {
+                // A dead reader ends keepalive and the supervisor reconnects;
+                // log unexpected exits so a broker/protocol failure is diagnosable
+                // (supervisor already logs connect failures). Shutdown via
+                // reader_stop is expected and stays quiet.
+                if (!self.reader_stop.isSet()) std.log.warn("mqtt reader exited: {s}", .{@errorName(err)});
+                return;
+            };
+            self.notePacketActivity(io);
+        }
     }
 
     /// MqttClient.on_publish (reader thread).
@@ -570,6 +607,7 @@ pub const MqttCtx = struct {
             error.StringTooLong, error.ValueTooLarge => error.InvalidParams,
             else => error.ServiceUnavailable,
         };
+        self.notePacketActivity(io);
     }
 
     fn publishAwait(self: *MqttCtx, topic: []const u8, bytes: []const u8, qos: u2, retain: bool, timeout: ?Io.Duration) !void {
@@ -584,6 +622,7 @@ pub const MqttCtx = struct {
             error.InvalidTopic, error.InvalidUtf8, error.StringTooLong, error.ValueTooLarge => error.InvalidParams,
             else => error.ServiceUnavailable,
         };
+        self.notePacketActivity(io);
     }
 
     /// Register a persistent sensor filter and subscribe when connected. Off Core.
@@ -663,6 +702,7 @@ pub const MqttCtx = struct {
                 if (sleep.untilStopped(io, .fromMilliseconds(1), &self.reader_stop)) return error.Canceled;
                 continue;
             };
+            self.notePacketActivity(io);
             return;
         }
     }
@@ -979,15 +1019,19 @@ fn settlePublish(ctx: *MqttCtx, io: Io, fingerprint: [32]u8, outcome: PublishKey
 
 // --- Handlers ---
 
+fn topicResult(alloc: std.mem.Allocator, topic: []const u8) !std.json.Value {
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(alloc, "topic", .{ .string = topic });
+    return .{ .object = obj };
+}
+
 /// POST /server/mqtt/publish → {"topic": <topic>}. Runs off the Core lock.
 /// QoS 1 and 2 wait for PUBACK/PUBCOMP within the optional timeout.
 pub fn handlePublish(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *MqttCtx = @ptrCast(@alignCast(ctx_ptr));
     const topic = try webreq.required([]const u8, params, "topic");
     try publishParams(ctx, topic, params);
-    var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "topic", .{ .string = topic });
-    return .{ .object = obj };
+    return topicResult(alloc, topic);
 }
 
 /// POST /server/mqtt/subscribe → {"topic": <topic>, "payload": <any>}. Runs
@@ -1036,9 +1080,7 @@ pub fn handlePublishPrefixed(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
     else
         raw_topic;
     try publishParams(ctx, topic, params);
-    var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "topic", .{ .string = topic });
-    return .{ .object = obj };
+    return topicResult(alloc, topic);
 }
 
 // --- Registration ---

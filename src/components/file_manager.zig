@@ -1392,23 +1392,44 @@ fn listRoot(ctx: *const FileCtx, io: std.Io, alloc: std.mem.Allocator, root: Roo
     // like `sorted`. `std.ascii.orderIgnoreCase` would rank e.g. 'É'
     // after 'Z' instead of with 'e'.
     {
-        const Decorated = struct { key: []u8, value: std.json.Value };
+        const Decorated = struct { key: []const u8, owned: ?[]u8, value: std.json.Value };
         const decorated = try alloc.alloc(Decorated, arr.items.len);
         defer alloc.free(decorated);
         var built: usize = 0;
-        defer for (decorated[0..built]) |entry| alloc.free(entry.key);
+        defer for (decorated[0..built]) |entry| {
+            if (entry.owned) |buf| alloc.free(buf);
+        };
         for (arr.items, 0..) |item, idx| {
-            decorated[idx] = .{ .key = try unicode_case.lower(alloc, item.object.get("path").?.string), .value = item };
+            const path = item.object.get("path").?.string;
+            if (isAsciiOnly(path)) {
+                decorated[idx] = .{ .key = path, .owned = null, .value = item };
+            } else {
+                const lower = try unicode_case.lower(alloc, path);
+                decorated[idx] = .{ .key = lower, .owned = lower, .value = item };
+            }
             built = idx + 1;
         }
         std.mem.sort(Decorated, decorated, {}, struct {
             fn lessThan(_: void, a: Decorated, b: Decorated) bool {
-                return std.mem.order(u8, a.key, b.key) == .lt;
+                if (a.owned == null and b.owned == null) return std.ascii.orderIgnoreCase(a.key, b.key) == .lt;
+                if (a.owned != null and b.owned != null) return std.mem.order(u8, a.key, b.key) == .lt;
+                const n = @min(a.key.len, b.key.len);
+                for (0..n) |i| {
+                    const ca = if (a.owned == null) std.ascii.toLower(a.key[i]) else a.key[i];
+                    const cb = if (b.owned == null) std.ascii.toLower(b.key[i]) else b.key[i];
+                    if (ca != cb) return ca < cb;
+                }
+                return a.key.len < b.key.len;
             }
         }.lessThan);
         for (decorated, 0..) |entry, idx| arr.items[idx] = entry.value;
     }
     return .{ .array = arr };
+}
+
+fn isAsciiOnly(s: []const u8) bool {
+    for (s) |byte| if (byte >= 0x80) return false;
+    return true;
 }
 
 /// Stat a listed entry. In-root links are followed; a link that escapes the
@@ -1523,16 +1544,8 @@ fn readDirectory(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: 
     // Readdir order is filesystem-dependent; sort by name (as get_file_list
     // sorts by path, loadBackups by name) so a seeded replay of the same
     // tree serializes byte-for-byte (DST).
-    std.mem.sort(std.json.Value, dirs.items, {}, struct {
-        fn lessThan(_: void, a: std.json.Value, b: std.json.Value) bool {
-            return std.mem.lessThan(u8, a.object.get("dirname").?.string, b.object.get("dirname").?.string);
-        }
-    }.lessThan);
-    std.mem.sort(std.json.Value, files.items, {}, struct {
-        fn lessThan(_: void, a: std.json.Value, b: std.json.Value) bool {
-            return std.mem.lessThan(u8, a.object.get("filename").?.string, b.object.get("filename").?.string);
-        }
-    }.lessThan);
+    try sortByField(alloc, dirs.items, "dirname");
+    try sortByField(alloc, files.items, "filename");
 
     var out: std.json.ObjectMap = .empty;
     try out.put(alloc, "dirs", .{ .array = dirs });
@@ -1545,6 +1558,22 @@ fn readDirectory(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: 
     try out.put(alloc, "root_info", .{ .object = root_info });
 
     return .{ .object = out };
+}
+
+fn sortByField(alloc: std.mem.Allocator, items: []std.json.Value, field: []const u8) !void {
+    if (items.len < 2) return;
+    const Decorated = struct { name: []const u8, value: std.json.Value };
+    const decorated = try alloc.alloc(Decorated, items.len);
+    defer alloc.free(decorated);
+    for (items, decorated) |item, *slot| {
+        slot.* = .{ .name = item.object.get(field).?.string, .value = item };
+    }
+    std.mem.sort(Decorated, decorated, {}, struct {
+        fn lessThan(_: void, a: Decorated, b: Decorated) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lessThan);
+    for (decorated, items) |entry, *slot| slot.* = entry.value;
 }
 
 /// `{ "total", "used", "free" }` matching shutil.disk_usage._asdict().

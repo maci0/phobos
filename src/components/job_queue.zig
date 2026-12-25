@@ -207,11 +207,7 @@ pub const JobQueueCtx = struct {
         // already inside dispatchNextJob reads self.klippy/dispatchFn; nulling
         // those before the join would crash it with use-of-null. The cancel flag
         // breaks any in-progress transition-delay sleep so the join is prompt.
-        self.delay_cancel.set(self.clock_io);
-        if (self.delay_thread) |*th| {
-            _ = th.cancel(self.clock_io);
-            self.delay_thread = null;
-        }
+        self.cancelDelayTimer();
         self.klippy = null;
         self.dispatchFn = null;
         self.io = null;

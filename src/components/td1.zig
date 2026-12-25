@@ -448,9 +448,20 @@ pub const Td1Ctx = struct {
     fn pollLoop(self: *Td1Ctx) void {
         const io = self.io orelse return;
         const core = self.core orelse return;
+        var interval_s: i64 = scan_interval.toSeconds();
+        const base_s: i64 = scan_interval.toSeconds();
+        const max_s: i64 = 15;
         while (!self.poll_stop.isSet()) {
             self.scanOnce(io, core);
-            if (sleep.untilStopped(io, scan_interval, &self.poll_stop)) return;
+            core.lock(io);
+            const attached = self.conns.count() > 0;
+            core.unlock(io);
+            if (attached) {
+                interval_s = base_s;
+            } else {
+                interval_s = @min(interval_s + base_s, max_s);
+            }
+            if (sleep.untilStopped(io, .fromSeconds(interval_s), &self.poll_stop)) return;
         }
     }
 
