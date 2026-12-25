@@ -4700,12 +4700,15 @@ test "Klipper macros control the job queue and may ask for a shutdown" {
     defer tmp.cleanup();
     var app = try testApp(alloc, io, &tmp);
     defer app.deinit(io);
+    app.bindFeather();
     app.remote_calls = .init(&app.remote_call_buf);
     app.klippy_ctx.io = io;
     for ([_]struct { []const u8, bool }{ .{ "pause_job_queue", true }, .{ "start_job_queue", false } }) |case| {
         try std.testing.expect(contains(app.klippy_ctx.remote_methods, case[0]));
         try app.klippy_ctx.dispatchRemoteMethod(io, case[0], .null);
-        runRemoteCall(&app, try app.remote_calls.getOne(io));
+        var queued: [1][]u8 = undefined;
+        try std.testing.expectEqual(1, try app.remote_calls.get(io, &queued, 0));
+        runRemoteCall(&app, queued[0]);
         try std.testing.expectEqual(case[1], app.job_queue_ctx.pause_requested);
     }
     for ([_][2][]const u8{ .{ "shutdown_machine", "machine.shutdown" }, .{ "reboot_machine", "machine.reboot" } }) |case| {
