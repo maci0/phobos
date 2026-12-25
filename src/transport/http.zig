@@ -1214,6 +1214,30 @@ fn httpDate(buf: *[29]u8, seconds: i64) []const u8 {
     }) catch unreachable;
 }
 
+/// The `Content-Type` of a download with the file `extension`. Browsers refuse a
+/// style sheet or an SVG image with another type, as in the themes of the web
+/// interfaces. HTML and scripts stay plain bytes: they could be uploads.
+fn downloadType(extension: []const u8) []const u8 {
+    const types: std.StaticStringMapWithEql([]const u8, std.ascii.eqlIgnoreCase) = .initComptime(.{
+        .{ ".cfg", "text/plain" },
+        .{ ".css", "text/css" },
+        .{ ".gcode", "text/plain" },
+        .{ ".gif", "image/gif" },
+        .{ ".ico", "image/vnd.microsoft.icon" },
+        .{ ".jpeg", "image/jpeg" },
+        .{ ".jpg", "image/jpeg" },
+        .{ ".json", "application/json" },
+        .{ ".log", "text/plain" },
+        .{ ".mp4", "video/mp4" },
+        .{ ".png", "image/png" },
+        .{ ".svg", "image/svg+xml" },
+        .{ ".txt", "text/plain" },
+        .{ ".webp", "image/webp" },
+        .{ ".zip", "application/zip" },
+    });
+    return types.get(extension) orelse "application/octet-stream";
+}
+
 /// `Content-Disposition` naming the download `name`: an ASCII fallback plus the
 /// exact UTF-8 name (RFC 6266).
 fn attachmentHeader(alloc: std.mem.Allocator, name: []const u8) ![]const u8 {
@@ -1280,7 +1304,7 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
     var list: std.ArrayList(std.http.Header) = try .initCapacity(alloc, headers.len + 5);
     list.appendSliceAssumeCapacity(headers);
     const extension = std.Io.Dir.path.extension(file_request.rel);
-    const mime: []const u8 = if (std.ascii.eqlIgnoreCase(extension, ".png")) "image/png" else if (std.ascii.eqlIgnoreCase(extension, ".jpg") or std.ascii.eqlIgnoreCase(extension, ".jpeg")) "image/jpeg" else if (std.ascii.eqlIgnoreCase(extension, ".zip")) "application/zip" else "application/octet-stream";
+    const mime = downloadType(extension);
     for (list.items) |*header| {
         if (std.ascii.eqlIgnoreCase(header.name, "content-type")) header.value = mime;
     }
@@ -1290,7 +1314,7 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
     // Downloads are inert bytes, never a document in this origin: sandbox
     // the response so a served .svg/.html (custom macros, uploads) cannot
     // run script under the API origin even if a client sniffs past the
-    // octet-stream type and nosniff. JSON responses keep the shared set.
+    // type and nosniff. JSON responses keep the shared set.
     list.appendAssumeCapacity(.{ .name = "Content-Security-Policy", .value = "default-src 'none'; sandbox" });
     if (range == .satisfiable) {
         list.appendAssumeCapacity(.{ .name = "Content-Range", .value = try alloc.print("bytes {d}-{d}/{d}", .{ range.satisfiable.start, range.satisfiable.end, st.size }) });
@@ -2902,6 +2926,27 @@ test "fuzz httpDate always fills its buffer" {
     }.run, .{});
 }
 
+test "downloadType names the types of theme files and never one that runs" {
+    for ([_][2][]const u8{
+        .{ ".css", "text/css" },
+        .{ ".SVG", "image/svg+xml" },
+        .{ ".gcode", "text/plain" },
+        .{ ".html", "application/octet-stream" },
+        .{ ".js", "application/octet-stream" },
+        .{ "", "application/octet-stream" },
+    }) |case| try std.testing.expectEqualStrings(case[1], downloadType(case[0]));
+}
+
+test "fuzz downloadType: any extension has a type without markup or script" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var bytes: [8]u8 = undefined;
+            const mime = downloadType(bytes[0..smith.slice(&bytes)]);
+            try std.testing.expect(mime.len != 0 and std.mem.find(u8, mime, "html") == null and std.mem.find(u8, mime, "script") == null);
+        }
+    }.run, .{});
+}
+
 test "attachmentHeader escapes quotes, controls and non-ASCII names" {
     const a = std.testing.allocator;
     const value = try attachmentHeader(a, "a \"\xc3\xa9\r\n.gcode");
@@ -2957,7 +3002,7 @@ test "downloads answer HEAD, conditional and resumed requests" {
         const head_end = std.mem.find(u8, reply, "\r\n\r\n").?;
         try std.testing.expectEqualStrings(case.body, reply[head_end + 4 ..]);
         var length_buf: [32]u8 = undefined;
-        for ([_][]const u8{ try std.mem.print(&length_buf, "content-length: {d}\r\n", .{case.length}), "Content-Disposition: attachment; filename=\"d.gcode\"", "Last-Modified: " }) |line|
+        for ([_][]const u8{ try std.mem.print(&length_buf, "content-length: {d}\r\n", .{case.length}), "content-type: text/plain\r\n", "Content-Disposition: attachment; filename=\"d.gcode\"", "Last-Modified: " }) |line|
             try std.testing.expect(std.mem.find(u8, reply, line) != null);
     }
 }
