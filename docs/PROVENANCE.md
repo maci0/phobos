@@ -3926,3 +3926,15 @@ SQLite `OMIT` flags (stripped binary 6,742,696 B, -102,016 B vs v0.14.0), `swapR
 the 1-line `sleep.zig` fix, verified separately with `zig test src/util/sleep.zig`): 2,694
 passed, 2 skipped, 1 jitter flake; 520 fuzz tests. API coverage: 100% on both profiles.
 Not run on a printer.
+
+## 2026-12-25: release 0.14.6
+
+Commit `2927ead` fixed 32-bit ARM Cortex-A7 compilation by changing `policy_gen` atomics
+from `u64` to `u32`, added `RawReply.raw_wrapped` (zero extra alloc/copy on HTTP
+`/server/info`, `/printer/info`, `/printer/objects/query`), moved `/server/history/list`
+off `Core` (`.off_core = true, .brief = true`) with `.raw_cached` empty fast path and
+`PRAGMA schema_version`-gated `has_job_history` cache, and trimmed HTTP/Klippy framing
+overhead. Back-to-back Go saturation benchmark improved all 6 endpoints vs both v0.14.0
+and v0.14.5. ARM Cortex-A7 ReleaseFast cross-compile succeeded (`7.1M` static-pie).
+ReleaseSafe tests: 2,694 passed, 2 skipped, 1 `.brief` WS test (fixed in `2927ead` and
+re-verified). API coverage: 100% on both profiles. Not run on a printer.
