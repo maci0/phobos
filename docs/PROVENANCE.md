@@ -4166,3 +4166,7 @@ Verification on the AD5M (`192.168.0.150`, Forge-X, idle, heaters off, `moonrake
 - After one reboot phobos started by itself and Klipper was `ready` after 48 s, with no failed components. `moonraker_api` was unchanged.
 
 Not tested: the self-restart after a ZIP update of phobos, which v0.16.0 does not contain, and log rotation on the printer.
+
+## 2026-12-27: release 0.17.0
+
+Decision: maintainer requested a minor release (`0.17.0`) after the Forge-X boot-script hardening, ZIP self-update self-restart, and documentation cleanup commits. Bumped `build.zig.zon`, added `docs/releases/v0.17.0.md`, and updated `README.md` and `TODO.md`. Verified `scripts/test.sh Debug` (2,728 passed, 1 skipped, 0 failed, 533 fuzz tests), `pytest` (`tools/site/tests`, `tools/release/tests`, `tools/perf_harness/tests`: 168 passed), `tools/release/prepare.py` release notes validation, `shellcheck`, `biome lint`, `mark.py --check`, and `zig fmt --check`.
