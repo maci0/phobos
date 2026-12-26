@@ -4025,3 +4025,11 @@ answered afterwards: Klipper ready, no failed component, standby, targets zero. 
 
 The tag run of v0.15.0 had stopped at `apt-get` in one test job until it was cancelled and run again.
 `scripts/ci-apt.sh` now limits the download and tries it three times.
+
+## 2026-12-26: installation with one command
+
+Decision: maintainer, who asked for it. `site/install.sh` installs or updates phobos on Forge-X through SSH, and
+goes back to Moonraker with `--remove`. Its tests run it against a printer made of files. On the AD5M it updated
+v0.14.8 in 4 seconds, went back to Moonraker, and installed v0.14.8 over it: Klipper ready, no failed component,
+no warning. The boot script of the owner was kept in the update. The Forge-X setting `moonraker_api` was put back to
+`DISABLED` afterwards. The printer was not restarted.

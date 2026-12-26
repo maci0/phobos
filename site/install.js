@@ -284,9 +284,9 @@ useAddress();
 
 /** Which commands a Copy button is for: the heading above them and where they run. */
 function nameOf(figure) {
-  const part = figure.closest(".step, .login, .columns > div");
+  const part = figure.closest(".step, .quick, .login, .columns > div");
   const when = figure.closest("[data-when]")?.dataset.when;
-  const headings = [...part.querySelectorAll("h4")];
+  const headings = [...part.querySelectorAll("h4, .quick h3")];
   const heading = headings.find((other) => other.dataset.when === when) ?? headings[0];
   const title = heading?.lastChild.textContent.trim() ?? "Log in";
   const place = figure.querySelector("figcaption").textContent;

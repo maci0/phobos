@@ -133,6 +133,8 @@ select = [
 "tools/release/*.py" = ["S603"]
 "tools/release/tests/*.py" = ["S603", "S607"]
 "tools/site/mark.py" = ["S603"]
+# The tests of the installer run it with sh from the PATH.
+"tools/site/tests/test_install_script.py" = ["S311", "S603", "S607"]
 "scripts/*.py" = ["S603"]
 # These scripts poll a server until it is ready and ignore connection errors
 # until the deadline. A log line for each attempt would fill the log.

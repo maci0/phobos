@@ -95,7 +95,8 @@ From v0.10.0 or older, also:
 ## Printer installation
 
 phobos is added to a printer that already has one of these firmwares. Klipper and the web interface
-stay as they are. Choose the guide for your firmware and model:
+stay as they are. On Forge-X, [one command](#run-on-a-forge-x-printer) installs it. Choose the guide
+for your firmware and model:
 
 | Firmware and printer | Status | Guide |
 | --- | --- | --- |
@@ -142,6 +143,21 @@ gh attestation verify SHA256SUMS --repo maci0/phobos
 ```
 
 ### Run on a Forge-X printer
+
+One command on your computer installs the latest release, or updates an older phobos. Use the address
+of your printer:
+
+```sh
+ssh root@192.168.0.150 "chroot /data/.mod/.forge-x curl -fsSL https://maci0.github.io/phobos/install.sh | sh"
+```
+
+[The script](site/install.sh) stops if the printer prints or heats, checks the SHA-256 of the
+download, and saves the database and the old program in `/data/phobos-backup-<date>`. Then it starts
+phobos, now and at every boot. If phobos does not answer, the old server comes back. With
+`sh -s -- vX.Y.Z` in place of the last `sh` it installs that release, and with `sh -s -- --remove` it
+goes back to Moonraker.
+
+The rest of this section does the same by hand.
 
 phobos runs with `--compat forge-x` inside the Forge-X chroot, the Linux system that Forge-X keeps in
 `/data/.mod/.forge-x` on the printer. Forge-X's update scripts need Git and curl from that chroot for
@@ -213,8 +229,8 @@ executable with `-o json --version`.
 
 #### Start phobos at boot
 
-First turn on **Disable Moonraker** in the Forge-X settings. The setting takes effect at the next
-reboot.
+First turn on **Disable Moonraker** in the Forge-X settings. Newer versions call it **Moonraker API**:
+choose `USER_DEFINED`. The setting takes effect at the next reboot.
 
 When Forge-X starts, it runs the executable `S*` scripts in `/etc/init.d` of the chroot. In a shell
 on the printer, outside the chroot, save the script below as
@@ -261,7 +277,7 @@ a second, and up to five seconds more for each client that has stopped reading.
    phobos by hand, send SIGTERM to its process after checking the PID. Wait for it to exit.
 2. Put the saved executable and the launcher or boot script back.
 3. To return to Moonraker, move `S90phobos` out of `/etc/init.d` of the chroot and turn off
-   **Disable Moonraker**, which takes effect at the next reboot.
+   **Disable Moonraker**, or set **Moonraker API** to `MOONRAKER`. That takes effect at the next reboot.
 4. Start the previous server.
 
 The database only has to go back if it is damaged. Stop both servers and save the current database

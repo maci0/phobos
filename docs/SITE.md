@@ -6,6 +6,8 @@ Python's standard library.
 
 - `index.html` says what phobos is and shows its memory use.
 - `install.html` describes the installation.
+- `install.sh` installs phobos on Forge-X, updates it and goes back to Moonraker. The command in the guide
+  pipes it to `sh` on the printer, so a push to `main` changes what users run.
 - `api.html` lists every call, with search and filters. Without JavaScript it is a plain list.
 - `404.html` can be served at any depth, so it has a `<base>`.
 

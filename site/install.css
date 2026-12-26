@@ -313,6 +313,10 @@ samp {
   font-weight: 600;
 }
 
+.quick h3 {
+  margin-top: 2.5rem;
+}
+
 /* Commands */
 
 .run {
@@ -574,6 +578,12 @@ samp {
 
 .builds thead code {
   white-space: nowrap;
+}
+
+.quick .run pre code {
+  width: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* The way back */
