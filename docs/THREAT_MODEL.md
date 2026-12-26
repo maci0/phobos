@@ -541,6 +541,8 @@ What protects phobos:
   request, whatever its port (`sameHostName`), such as Fluidd on port 80 of the printer. Over HTTPS
   the browser also says in `Sec-Fetch-Site` where the page comes from, which no page can forge:
   `same-origin` always passes, and `same-site` (another port or subdomain) passes with the wildcard.
+  With the wildcard, so does a page whose name ends in `.lan`, `.local`, `.home`, `.home.arpa`,
+  `.internal` or `.localdomain` (`onHomeNetwork`), because the public DNS has no such names.
   A reverse proxy that changes `Host` therefore does not block the web interface. The wildcard opens
   WebSockets for every site (`allow_wildcard=true`). Requests without an `Origin`, which do not come from
   browsers, and methods that only read are not affected.
@@ -562,8 +564,9 @@ What remains:
   headers.
 - A website that points its own host name at the printer (DNS rebinding) has the host name of the
   request, so the check does not stop it. Before v0.14.8 it needed the port of phobos as well.
-- With `cors_domains: *` behind HTTPS, a page on another subdomain of the same domain can change
-  things.
+- With `cors_domains: *`, a page on another subdomain of the same domain (over HTTPS), or on another
+  device of the home network with one of these names, can change things. `.lan` and `.home` are not
+  formally reserved. If one ever becomes a public domain, remove it from `home_suffixes`.
 - The check needs an `Origin`. GET requests across origins are limited only by CORS and the token.
 - Tokens in URLs still reach the logs of proxies and browsers. `Referrer-Policy: no-referrer` covers
   only the `Referer` that a browser would send from a phobos answer.

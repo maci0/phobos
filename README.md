@@ -454,8 +454,12 @@ does not name the interface. One of these settings is enough:
     https://fluidd.example.com
   ```
 
-Versions after v0.15.0 need neither setting if the browser sees one name, or, with `cors_domains: *`,
-two subdomains of one domain. Two unrelated names, such as `fluidd.lan` and `moonraker.lan`, still do.
+Since v0.15.1 neither is needed in these cases:
+
+- The browser reaches the interface and phobos under one name, over HTTPS.
+- `cors_domains` is `*`, as on Forge-X, and both are subdomains of one domain, over HTTPS.
+- `cors_domains` is `*`, and the name of the interface ends in `.lan`, `.local`, `.home`, `.home.arpa`,
+  `.internal` or `.localdomain`.
 
 ## Architecture
 

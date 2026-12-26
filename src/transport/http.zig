@@ -1392,13 +1392,29 @@ const FetchSite = enum {
 /// True if a state-changing HTTP request may run. Besides the origins of
 /// `originAllowed`, a page of the same origin may always change things. With a
 /// wildcard in `cors_domains`, so may a page of the same site (another port or
-/// subdomain) or on the host name of the request.
+/// subdomain), on the host name of the request, or with a name of the home network.
 fn changeAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, site: FetchSite, auth: ?*const authz.AuthCtx) bool {
     return switch (site) {
         .same_origin => true,
         .same_site => originAllowed(cors_domains, origin, host, auth, true),
-        .other => originAllowed(cors_domains, origin, host, auth, false),
+        .other => originAllowed(cors_domains, origin, host, auth, if (origin) |o| onHomeNetwork(o) else false),
     };
+}
+
+/// Endings of names that only a home network resolves. No public website can
+/// have one: the public DNS has none of them. `.lan` and `.home` are not formally
+/// reserved. Endings of public domains, such as `fritz.box`, do not belong here.
+const home_suffixes = [_][]const u8{ ".lan", ".local", ".home", ".home.arpa", ".internal", ".localdomain" };
+
+/// True if a web page's `origin` has a name that ends in one of `home_suffixes`.
+fn onHomeNetwork(origin: []const u8) bool {
+    const parts = originAuthority(origin);
+    const name = withoutPort(parts.hostport);
+    if (!parts.plain) return false;
+    for (home_suffixes) |suffix| {
+        if (name.len > suffix.len and std.ascii.endsWithIgnoreCase(name, suffix)) return true;
+    }
+    return false;
 }
 
 /// True if a web page's `origin` and the Host header name one host, whatever the
@@ -4251,7 +4267,9 @@ test "behind an HTTPS reverse proxy (Caddy) the web interface can save, another 
         // The browser sees two unrelated sites, and Caddy sends the interface's name:
         // `header_up Host ui.lan`.
         .{ .host = "ui.lan", .origin = "https://ui.lan", .site = "cross-site", .plain = created, .star = created },
-        .{ .host = "api.lan", .origin = "https://ui.lan", .site = "cross-site", .plain = refused, .star = refused },
+        // The same without a setting in Caddy.
+        .{ .host = "api.lan", .origin = "https://ui.lan", .site = "cross-site", .plain = refused, .star = created },
+        .{ .host = "api.lan", .origin = "https://evil.example", .site = "cross-site", .plain = refused, .star = refused },
         .{ .host = "192.168.0.2:7125", .origin = "https://evil.example", .site = "cross-site", .plain = refused, .star = refused },
         .{ .host = "printer.example", .origin = "https://evil.example", .site = "cross-site", .plain = refused, .star = refused },
     };
@@ -4280,7 +4298,47 @@ test "behind an HTTPS reverse proxy (Caddy) the web interface can save, another 
     }
 }
 
-test "fuzz changeAllowed: never less than the origin check, and an unknown Sec-Fetch-Site adds nothing" {
+test "onHomeNetwork: only names that the public DNS cannot have" {
+    for ([_][]const u8{ "https://fluidd.lan", "http://Fluidd.LAN:8080", "https://a.b.home.arpa", "http://printer.local", "https://ui.internal", "http://ui.home", "http://ui.localdomain" }) |origin| {
+        errdefer std.log.warn("{s}", .{origin});
+        try std.testing.expect(onHomeNetwork(origin));
+    }
+    for ([_][]const u8{
+        "",                            "null",                        "https://",
+        "https://.lan",                "https://lan",                 "https://evil-lan",
+        "https://evilhome",            "https://fluidd.lan.evil.com", "https://evil.com/.lan",
+        "https://evil.com?x.lan",      "https://evil.com#x.lan",      "https://fluidd.lan@evil.com",
+        "https://evil.com@fluidd.lan", "https://evil.com:.lan",       "http://home.arpa.evil.com",
+        "http://arpa",                 "http://fritz.box",            "http://[::1].lan",
+    }) |origin| {
+        errdefer std.log.warn("{s}", .{origin});
+        try std.testing.expect(!onHomeNetwork(origin));
+    }
+    // Only a wildcard makes use of it.
+    try std.testing.expect(!changeAllowed(&.{}, "https://fluidd.lan", "moonraker.lan", .other, null));
+    try std.testing.expect(!changeAllowed(&.{"https://ui.example"}, "https://fluidd.lan", "moonraker.lan", .other, null));
+    try std.testing.expect(changeAllowed(&.{"*"}, "https://fluidd.lan", "moonraker.lan", .other, null));
+}
+
+test "fuzz onHomeNetwork: a public ending never passes, a home ending always does" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var raw: [24]u8 = undefined;
+            const text = raw[0..smith.valueRangeAtMostWithHash(u8, 0, raw.len, 0)];
+            smith.bytesWithHash(text, 1);
+            _ = onHomeNetwork(text);
+            var name: [8]u8 = undefined;
+            smith.bytesWithHash(&name, 2);
+            for (&name) |*c| c.* = 'a' + c.* % 26;
+            const suffix = home_suffixes[smith.valueRangeAtMostWithHash(u8, 0, home_suffixes.len - 1, 3)];
+            var origin: [64]u8 = undefined;
+            try std.testing.expect(onHomeNetwork(try std.mem.print(&origin, "https://{s}{s}:{d}", .{ &name, suffix, smith.valueRangeAtMostWithHash(u16, 0, 65535, 4) })));
+            try std.testing.expect(!onHomeNetwork(try std.mem.print(&origin, "https://{s}{s}.com", .{ &name, suffix })));
+        }
+    }.run, .{});
+}
+
+test "fuzz changeAllowed: never less than the origin check, and without Sec-Fetch-Site only home names add to it" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var o: [48]u8 = undefined;
@@ -4296,7 +4354,7 @@ test "fuzz changeAllowed: never less than the origin check, and an unknown Sec-F
             const base = originAllowed(&cors, origin, host, null, false);
             const site: FetchSite = .parse(value);
             if (base) try std.testing.expect(changeAllowed(&cors, origin, host, site, null));
-            if (site == .other) try std.testing.expectEqual(base, changeAllowed(&cors, origin, host, site, null));
+            if (site == .other) try std.testing.expectEqual(base or onHomeNetwork(origin), changeAllowed(&cors, origin, host, site, null));
             try std.testing.expect(changeAllowed(&.{}, origin, host, .same_origin, null));
         }
     }.run, .{});

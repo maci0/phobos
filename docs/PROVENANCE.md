@@ -4056,3 +4056,10 @@ setting and a phobos setting. Both let an upload and a deletion through on v0.15
 
 The test sends the headers that Caddy passed on, with and without `cors_domains: *`. The page at `/` no longer names a
 version to visitors without access. A test had failed because of it.
+
+## 2026-12-26: two home network names behind a proxy
+
+Decision: maintainer, who wants the check kept and this user's setup to work without a setting. Browsers call
+`fluidd.lan` and `moonraker.lan` unrelated websites, so `Sec-Fetch-Site` does not help there. With a wildcard in
+`cors_domains`, phobos now lets pages change things whose name ends in `.lan`, `.local`, `.home`, `.home.arpa`,
+`.internal` or `.localdomain`. No public website can have such a name. Without the wildcard nothing changes.
