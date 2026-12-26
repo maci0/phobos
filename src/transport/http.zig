@@ -801,7 +801,8 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         // "simple" request (e.g. text/plain POST, no preflight) carries the
         // victim's source IP, which trusted_clients may authenticate. When
         // an Origin is present on a state-changing method, it must pass the
-        // same check as WebSocket upgrades. No Origin (non-browser clients)
+        // same check as WebSocket upgrades, except that `*` admits only pages
+        // on the host of the request. No Origin (non-browser clients)
         // passes; safe methods and preflight are unaffected.
         switch (req.head.method) {
             .POST, .PUT, .DELETE, .PATCH => {
@@ -1355,7 +1356,9 @@ fn originAuthority(origin: []const u8) struct { netloc: []const u8, hostport: []
 
 /// Tornado `WebSocketHandler.check_origin` with Moonraker's CORS fallback: no
 /// origin, or one whose host[:port] equals the Host header, is allowed;
-/// otherwise CORS patterns or trusted Origin IPs must allow it.
+/// otherwise CORS patterns or trusted Origin IPs must allow it. A pattern that
+/// names no host counts if `allow_wildcard` is set or the page is on the host of
+/// the request, such as a web interface on port 80.
 fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
     const o = origin orelse return true;
     const scheme_sep = std.mem.find(u8, o, "://");
@@ -1365,7 +1368,21 @@ fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[
         "";
     const netloc = originAuthority(o).netloc;
     if (host) |h| if (std.ascii.eqlIgnoreCase(stripDefaultPort(netloc, default_port), stripDefaultPort(h, default_port))) return true;
-    return corsOriginAllowed(cors_domains, o, auth, allow_wildcard);
+    return corsOriginAllowed(cors_domains, o, auth, allow_wildcard or (host != null and sameHostName(o, host.?)));
+}
+
+/// True if a web page's `origin` and the Host header name one host, whatever the
+/// ports. Browsers send neither user info nor a path; such an origin never matches.
+fn sameHostName(origin: []const u8, host: []const u8) bool {
+    const parts = originAuthority(origin);
+    const name = withoutPort(parts.hostport);
+    return parts.plain and name.len != 0 and std.ascii.eqlIgnoreCase(name, withoutPort(host));
+}
+
+/// `authority` without its port. An IPv6 literal keeps its brackets.
+fn withoutPort(authority: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, authority, "[")) return authority[0 .. (std.mem.findScalar(u8, authority, ']') orelse return authority) + 1];
+    return authority[0 .. std.mem.findScalar(u8, authority, ':') orelse authority.len];
 }
 
 /// Parsed single `Range: bytes=` request: `.satisfiable(start, end_incl)`,
@@ -4107,6 +4124,80 @@ test "originAllowed matches the Host header or cors_domains" {
     try std.testing.expect(!originAllowed(&.{}, "http://evil.example", "printer.local:7125", null, true));
     try std.testing.expect(!originAllowed(&.{}, "http://printer.local", "printer.local:7125", null, true));
     try std.testing.expect(originAllowed(&cors, "https://ui.example.com", "printer.local", null, true));
+}
+
+test "originAllowed: a wildcard admits changes only from pages on the host of the request" {
+    const star = [_][]const u8{"*"};
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "http://printer.local", "printer.local:7125", true },
+        .{ "http://Printer", "printer:7125", true },
+        .{ "https://printer.local:8443", "printer.local", true },
+        .{ "http://[fd00::1]", "[fd00::1]:7125", true },
+        .{ "http://[fd00::2]", "[fd00::1]:7125", false },
+        .{ "http://evil.example", "printer.local:7125", false },
+        .{ "http://printer.local.evil.example", "printer.local:7125", false },
+        .{ "http://evil-printer.local", "printer.local:7125", false },
+        .{ "http://printer.local@evil.example", "printer.local:7125", false },
+        .{ "http://evil.example@printer.local", "printer.local:7125", false },
+        .{ "http://evil.example/printer.local", "printer.local:7125", false },
+        .{ "null", "printer.local:7125", false },
+        .{ "http://", ":7125", false },
+    }) |case| {
+        errdefer std.log.warn("origin '{s}' host '{s}'", .{ case[0], case[1] });
+        try std.testing.expectEqual(case[2], originAllowed(&star, case[0], case[1], null, false));
+        // Without cors_domains the port has to match as well.
+        try std.testing.expect(!originAllowed(&.{}, case[0], case[1], null, false));
+    }
+    try std.testing.expect(!originAllowed(&star, "http://printer.local", null, null, false));
+    // A list that names another host does not admit this one.
+    try std.testing.expect(!originAllowed(&.{"http://ui.example"}, "http://printer.local", "printer.local:7125", null, false));
+}
+
+test "with cors_domains '*' a page on the printer's host name can save, another website cannot" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    // Forge-X's defaults, with the web interface on port 80.
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.cfg", .data = "[authorization]\ntrusted_clients:\n 0.0.0.0/0\ncors_domains:\n *\n" });
+    const cfg_path = try tmp.dir.realPathFileAlloc(io, "m.cfg", alloc);
+    defer alloc.free(cfg_path);
+    const ts = try @import("../testutil/server.zig").TestServer.initWithConfig(alloc, cfg_path);
+    defer ts.stop();
+    const body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"user.cfg\"\r\n\r\nok\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\nmod_data\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\nconfig\r\n--b--\r\n";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "http://evil.example", "HTTP/1.1 403 Forbidden" },
+        .{ "http://printer.local", "HTTP/1.1 201 Created" },
+    }) |case| {
+        var req_buf: [1024]u8 = undefined;
+        const request = try std.mem.print(&req_buf, "POST /server/files/upload HTTP/1.1\r\nHost: printer.local:7125\r\nOrigin: {s}\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {d}\r\n\r\n{s}", .{ case[0], body.len, body });
+        var buf: [1024]u8 = undefined;
+        try std.testing.expectEqualStrings(case[1], try rawStatusLine(ts.io, ts.port(), request, &buf));
+        const saved = ts.app.file_ctx.fileExists("config", "mod_data/user.cfg");
+        try std.testing.expectEqual(std.mem.endsWith(u8, case[1], "Created"), saved);
+    }
+}
+
+test "fuzz sameHostName and withoutPort: ports never matter, a longer name never matches" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var raw: [24]u8 = undefined;
+            const text = raw[0..smith.valueRangeAtMostWithHash(u8, 0, raw.len, 0)];
+            smith.bytesWithHash(text, 1);
+            try std.testing.expect(std.mem.startsWith(u8, text, withoutPort(text)));
+            _ = sameHostName(text, text);
+            var name: [8]u8 = undefined;
+            smith.bytesWithHash(&name, 2);
+            for (&name) |*c| c.* = 'a' + c.* % 26;
+            var origin: [40]u8 = undefined;
+            var host: [40]u8 = undefined;
+            const o = try std.mem.print(&origin, "http://{s}:{d}", .{ &name, smith.valueRangeAtMostWithHash(u16, 0, 65535, 3) });
+            try std.testing.expect(sameHostName(o, try std.mem.print(&host, "{s}:7125", .{&name})));
+            try std.testing.expect(!sameHostName(o, try std.mem.print(&host, "{s}.x:7125", .{&name})));
+        }
+    }.run, .{});
 }
 
 test "trustedOriginIP trusts configured IPv4 and IPv6 LAN origins" {

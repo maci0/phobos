@@ -3947,3 +3947,17 @@ v0.14.6 two release text checks failed: the README named v0.14.0 as the latest r
 notes did not state the number of commits. Published tags stay where they are, so v0.14.7 is a new
 version with the same program. The README, TODO.md and the notes now name it, and TODO.md marks the
 six versions as unpublished. Not run on a printer.
+
+## 2026-12-26: a page on the printer's host name can save
+
+Decision: maintainer. Fluidd answered "Unable to upload mod_data/user.cfg" on an AD5M with Forge-X.
+Forge-X serves the web interfaces on port 80 and sets `cors_domains: *`, and the check for changes
+from other websites skipped every pattern that names no host. A page opened by IP address passed
+because Forge-X trusts all addresses, a page opened by host name got 403. The released v0.13.2 did
+so on the printer (`Origin: http://kunos.local`: 403, `http://192.168.0.150`: 200), and v0.14.7 on
+x86_64.
+
+Such a pattern now also admits POST, PUT, DELETE and PATCH from a page on the host name of the
+request, whatever the ports. Without `cors_domains`, and for websites on other hosts, nothing
+changed. A website that points its own host name at the printer passes the check, as it did before
+from the port of phobos. [THREAT_MODEL.md](THREAT_MODEL.md#t7-requests-from-other-websites) says so.

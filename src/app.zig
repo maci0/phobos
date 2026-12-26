@@ -1203,7 +1203,7 @@ pub const App = struct {
             while (it.next()) |dom| {
                 if (!warned_wildcard and http_transport.corsPatternNamesNoHost(dom)) {
                     warned_wildcard = true;
-                    std.log.warn("[authorization] cors_domains entry '{s}' names no host: it allows credentialless reads and WebSocket upgrades, but not cross-origin POST/PUT/DELETE/PATCH (uploads/saves). List explicit origins instead.", .{dom});
+                    std.log.warn("[authorization] cors_domains entry '{s}' names no host: websites on other hosts may read without credentials and open WebSockets, but not save, upload or delete. Name the origins that may.", .{dom});
                 }
                 try list.append(self.alloc, dom);
             }

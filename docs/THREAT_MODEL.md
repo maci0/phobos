@@ -537,8 +537,9 @@ What protects phobos:
   when `cors_domains` is set, is the address of a trusted client.
 - POST, PUT, DELETE and PATCH with any other `Origin` get 403 before the login is checked. This
   matters because a browser can send a simple text/plain POST from a trusted address without asking
-  first. The wildcard `cors_domains: *` does not pass this check (`allow_wildcard=false`), but it
-  does open WebSockets (`allow_wildcard=true`). Requests without an `Origin`, which do not come from
+  first. The wildcard `cors_domains: *` passes this check only for a page on the host name of the
+  request, whatever its port (`sameHostName`), such as Fluidd on port 80 of the printer. It opens
+  WebSockets for every site (`allow_wildcard=true`). Requests without an `Origin`, which do not come from
   browsers, and methods that only read are not affected.
 - `Access-Control-Allow-Origin` is sent only to allowed origins. With the wildcard,
   `Access-Control-Allow-Credentials` is missing, so the browser blocks reads with credentials.
@@ -556,6 +557,8 @@ What remains:
   WebSocket. That WebSocket has access if the site has a token, or if the address of the browser is
   a trusted client. Do not combine the wildcard with tokens. Name the origins, and send tokens in
   headers.
+- A website that points its own host name at the printer (DNS rebinding) has the host name of the
+  request, so the check does not stop it. Before v0.14.8 it needed the port of phobos as well.
 - The check needs an `Origin`. GET requests across origins are limited only by CORS and the token.
 - Tokens in URLs still reach the logs of proxies and browsers. `Referrer-Policy: no-referrer` covers
   only the `Referer` that a browser would send from a phobos answer.
