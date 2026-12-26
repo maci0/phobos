@@ -180,6 +180,7 @@ install() {
     done
     ! get /server/info >/dev/null || fail "another server still answers on port 7125. Stop it first."
     say "saving the database and the configuration in $backup"
+    # shellcheck disable=SC2016 # the sh inside expands $1
     inside sh -c 'cp -p /root/printer_data/database/moonraker-sql.db* /root/printer_data/config/moonraker.conf "$1/"' sh "$backup" ||
         fail "cannot save the database"
 
