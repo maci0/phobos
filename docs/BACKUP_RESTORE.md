@@ -68,7 +68,7 @@ Retains the 10 newest files in `backup/database/`, pruning older ones after ever
 
 Backup/restore responses list deletions in `pruned_backups` and set `prune_failed` if pruning failed (backup still succeeds, leaving >10 files until later pruning succeeds). Check `prune_failed` and `server.database.list`.
 
-Names ending in `.tmp` are rejected (reserved for in-progress writes, hidden from listings, cleaned up). Backups require a privileged caller (plaintext secrets; regular JWT rejected — see [Failure domains](#failure-domains-accepted-risks)).
+Names ending in `.tmp` are rejected (reserved for in-progress writes, hidden from listings, cleaned up). Backups require a privileged caller (plaintext secrets; regular JWT rejected; see [Failure domains](#failure-domains-accepted-risks)).
 
 ### How you notice a failure
 
@@ -196,7 +196,7 @@ scripts/verify-backup-restore.sh \
   ~/printer_data/backup/database/<backup> moonraker authorized_users
 ```
 
-Runs `PRAGMA integrity_check` + `PRAGMA foreign_key_check` (SQLite) or full record validation (file backend), restores a sample into scratch memory, and asserts requested namespaces exist. Non-zero exit means empty, corrupt, wrong format, or missing namespace — do not rely on it.
+Runs `PRAGMA integrity_check` + `PRAGMA foreign_key_check` (SQLite) or full record validation (file backend), restores a sample into scratch memory, and asserts requested namespaces exist. Non-zero exit means empty, corrupt, wrong format, or missing namespace: do not rely on it.
 
 Requires only Bash and `python3` (runs on printer). Run after every off-device copy (`backup-offdevice.sh` runs it on pullback), after upgrades or storage changes, and periodically on the latest off-device copy. Treat missed runs as failures. Periodically perform a full scratch-datadir startup drill and check `/server/info`, users, and history.
 

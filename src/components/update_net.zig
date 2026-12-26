@@ -1408,7 +1408,7 @@ test "fuzz malformed ZIP archives fail inside a private directory" {
                     error.FileNotFound => return error.TestUnexpectedResult,
                     else => {},
                 };
-                // Verify extraction output (both success and error—failed
+                // Verify extraction output (both success and error: failed
                 // extracts may leave partial entries in private staging dirs):
                 // every file stays inside `out`, is a plain file (no links),
                 // and matches archived bytes.

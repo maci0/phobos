@@ -59,7 +59,7 @@ pub const JobQueueCtx = struct {
     queue_state: []const u8 = "paused",
     /// Guards `jobs`, `queue_state`, and `pause_requested` across Core handlers,
     /// job-state events, and the off-Core dispatch worker. Held only around
-    /// structural ops—NEVER across blocking `dispatchFn`/schedule/cancel calls
+    /// structural ops, NEVER across blocking `dispatchFn`/schedule/cancel calls
     /// (deadlock with joined worker). Uses constructor I/O.
     mutex: std.Io.Mutex = .init,
     /// Serializes snapshots with their writes. Callers release `mutex` first.
@@ -485,7 +485,7 @@ pub const JobQueueCtx = struct {
 };
 
 /// Dispatch worker: sleeps `transition_delay` after a print (woken by cancel
-/// event on pause/abort/deinit). Never null `delay_thread` here—only joiners
+/// event on pause/abort/deinit). Never null `delay_thread` here: only joiners
 /// (`cancelDelayTimer`/`deinit`) clear it after join to avoid UAF/leaks.
 fn transitionDelayCallback(self: *JobQueueCtx, reason: DispatchReason) void {
     const delay: std.Io.Duration = switch (reason) {
@@ -1558,7 +1558,7 @@ test "queue saves cannot persist older snapshots after newer changes" {
     defer second.cancel(io);
     defer fixture.release_first.set(io);
     try testing.expect(sleep.untilStopped(io, .fromSeconds(1), &fixture.second_started));
-    // Second save blocks on `save_mutex` until `release_first`—no timed wait needed.
+    // Second save blocks on `save_mutex` until `release_first`; no timed wait needed.
     fixture.release_first.set(io);
     first.await(io);
     second.await(io);

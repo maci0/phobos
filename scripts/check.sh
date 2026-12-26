@@ -402,7 +402,6 @@ PYTHON_TY_FILES=(
     "${PYTHON_LINT_FILES[@]}"
     tools/api_scanner
     tools/client_api_scanner
-    tools/coverage_heatmap.py
     tools/heatmap_png.py
     conformance
 )
@@ -431,7 +430,6 @@ PYTHON_UNCOVERED=(
     conformance/replay.py
     tools/api_scanner
     tools/client_api_scanner
-    tools/coverage_heatmap.py
     tools/heatmap_png.py
 )
 mapfile -t PYTHON_FILES < <(rg --files --hidden -g '!.git/**' -g '!.scratch/**' -g '!.venv/**' -g '!.testenv/**' -g '!.zig-cache/**' -g '!zig-out/**' -g '!vendor/**' -g '!__pycache__/**' | rg '\.py$' | LC_ALL=C sort)

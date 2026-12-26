@@ -1,1 +1,0 @@
-Invalidated study with FIFO scheduling and idle polling. A host kernel block worker starved and RCU stalled. The completed partial requests are not accepted as performance evidence. The owned VM was stopped and the CPU limits were restored.

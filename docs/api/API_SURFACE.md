@@ -258,7 +258,7 @@ ID-less JSON-RPC: `{"jsonrpc":"2.0","method":"notify_<name>","params":[...]}` pu
 ## 5. Authentication (`authorization.py`)
 
 Optional `[authorization]` section (when absent, Moonraker allows all; phobos trusts loopback only). `authenticate_request` precedence:
-1. `OPTIONS` (CORS preflight) — no auth.
+1. `OPTIONS` (CORS preflight): no auth.
 2. JWT (`X-Access-Token`, `Authorization: Bearer`, or `?access_token=`), EdDSA (Ed25519), 1 h access TTL (`JWT_EXP_TIME`) + refresh token, per-user `jwk_id`/`jwt_secret`.
 3. Oneshot token (`?token=` from `access.oneshot_token`), single-use, short TTL, IP-bound.
 4. API key (`X-Api-Key`) if `enable_api_key: true` (default), belonging to `_API_KEY_USER`.
@@ -300,7 +300,7 @@ WS-only endpoints (`server.files.delete_file`, `connection.*`, `server.websocket
 
 ## 7. Upstream test coverage
 
-Moonraker's tests mainly target config, DB, server lifecycle, and Klippy connection, and mostly failed in fixture setup during the recorded run ([TEST_COVERAGE.md](../TEST_COVERAGE.md), [TEST_RUN_FINDINGS.md](../TEST_RUN_FINDINGS.md)).
+Moonraker's tests mainly target config, DB, server lifecycle, and Klippy connection, and cannot serve as a parity oracle: of 473 tests at `9008485` (2026-06-01), 1 passed, 6 failed, and 466 errored in fixture setup ([findings](https://github.com/maci0/phobos/blob/v0.16.0/docs/TEST_RUN_FINDINGS.md)).
 
 ## 8. Counts
 

@@ -2,7 +2,7 @@
 
 Compares phobos vs stock Moonraker on identical hardware and profiles phobos CPU under load.
 
-Archived reports and limits: [`docs/PERFORMANCE.md`](../../docs/PERFORMANCE.md), [`docs/MEMORY.md`](../../docs/MEMORY.md) (v0.15.0 on 2026-12-26 via `printer_bench.py` in [`docs/perf/20261226-v0.15.0/`](../../docs/perf/20261226-v0.15.0/); October VM/printer study in [`docs/perf/optimization-20261023/`](../../docs/perf/optimization-20261023/) with [`METHOD.md`](../../docs/perf/optimization-20261023/METHOD.md)). Higher throughput and lower latency/RSS/CPU-per-request are better.
+Archived reports and limits: [`docs/PERFORMANCE.md`](../../docs/PERFORMANCE.md), [`docs/MEMORY.md`](../../docs/MEMORY.md) (v0.15.0 on 2026-12-26 via `printer_bench.py` in [`docs/perf/20261226-v0.15.0/`](../../docs/perf/20261226-v0.15.0/); October VM/printer study in [`docs/perf/optimization-20261023/`](../../docs/perf/optimization-20261023/) with [`METHOD.md`](../../docs/perf/optimization-20261023/METHOD.md); its isolation controls guarantee neither zero steal time nor constant hardware speed). Higher throughput and lower latency/RSS/CPU-per-request are better.
 
 ## Layout
 
@@ -32,7 +32,7 @@ Each run isolates configs, fresh DBs (`dev_mode` announcements, auto-refresh off
 
 ### Profiling & Vegeta notes
 
-- `profile.sh <endpoint> <rate> <seconds> [svg_out]`: profiles after 2 s warmup, fails on any failed/zero requests, saves Vegeta JSON + folded stacks (+ raw stacks/flat report under `perf`). Frame pointers alter codegen — never use profiling builds for latency/CPU comparisons. Set `PERF_SUDO=1` to run only `perf` via `sudo -n`.
+- `profile.sh <endpoint> <rate> <seconds> [svg_out]`: profiles after 2 s warmup, fails on any failed/zero requests, saves Vegeta JSON + folded stacks (+ raw stacks/flat report under `perf`). Frame pointers alter codegen: never use profiling builds for latency/CPU comparisons. Set `PERF_SUDO=1` to run only `perf` via `sudo -n`.
 - All load runs pass `-max-body=0` (Vegeta still reads full bodies for timing, so `bytes_in: 0` reflects storage, not wire bytes). Verify response correctness separately before loading.
 
 ### Charts

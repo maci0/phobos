@@ -11,7 +11,7 @@ Deterministic tree-sitter (`tree-sitter-python`) extractor of Moonraker's regist
 Scans every `.py` under `--source`, recording `source` (`file:lineno`) and `component`:
 - **Endpoints** (`register_endpoint`): path, `RequestType.{GET,POST,DELETE}` (plus legacy uppercase-deduped string lists), `transports`, `wrap_result`, `content_type`, `auth_required`/`auth`, `is_remote`. Non-literal args record `"<dynamic>"`; literal remote names (e.g. `objects/list`) count under `/printer/`.
 - **JSON-RPC methods**: derived via `common.py::APIDefinition.create` (drop leading `/`, `/` -> `.`; multi-verb endpoints prefix last segment with `get_`/`post_`/`delete_`; HTTP-only omitted).
-- **Remote methods** (`register_remote_method`), **static/upload handlers** (`register_static_file_handler`, `register_upload_handler`), **debug endpoints** (`register_debug_endpoint`, `debug_only: true` — Moonraker `--debug`, phobos `[database] enable_database_debug`), **router routes** (`add_handler`, `register_websocket_handler`, incl. literal loop tables; literal paths checked separately), and **notifications** (`register_notification`, `send_notification`, `notify_*` literals).
+- **Remote methods** (`register_remote_method`), **static/upload handlers** (`register_static_file_handler`, `register_upload_handler`), **debug endpoints** (`register_debug_endpoint`, `debug_only: true`; Moonraker `--debug`, phobos `[database] enable_database_debug`), **router routes** (`add_handler`, `register_websocket_handler`, incl. literal loop tables; literal paths checked separately), and **notifications** (`register_notification`, `send_notification`, `notify_*` literals).
 
 ## Modes
 
@@ -47,7 +47,7 @@ tools/coverage.sh
 uv run --locked python -m tools.heatmap_png docs/api/API_COVERAGE.md docs/api/coverage_heatmap.png
 ```
 
-`tools/coverage.sh` builds Debug phobos, dumps both profiles, checks `api_surface.json` (`123/123` endpoints, `130/130` methods, `27/27` notifications) and `forge_x_surface.json`, and runs `table --check` (exits 1 below 100%). Native host name-check only; see [BUILDS.md](../../docs/BUILDS.md), [COVERAGE_HEATMAP.md](../../docs/api/COVERAGE_HEATMAP.md), [FORGE_X.md](../../docs/api/FORGE_X.md), [TIMELAPSE.md](../../docs/TIMELAPSE.md), and [CI](../../.github/workflows/ci.yml). `tools/coverage_heatmap.py` is retired.
+`tools/coverage.sh` builds Debug phobos, dumps both profiles, checks `api_surface.json` (`123/123` endpoints, `130/130` methods, `27/27` notifications) and `forge_x_surface.json`, and runs `table --check` (exits 1 below 100%). Native host name-check only; see [BUILDS.md](../../docs/BUILDS.md), [COVERAGE_HEATMAP.md](../../docs/api/COVERAGE_HEATMAP.md), [FORGE_X.md](../../docs/api/FORGE_X.md), [TIMELAPSE.md](../../docs/TIMELAPSE.md), and [CI](../../.github/workflows/ci.yml).
 
 ## Tests
 

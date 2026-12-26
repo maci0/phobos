@@ -3,7 +3,7 @@
 //!
 //! Layout: logging helpers -> module re-exports in dependency order
 //! (util/json/store -> server/transport -> components -> app/main; lower layers
-//! must not import higher ones — use type-erased hosts/callbacks) -> testutil -> app/oracle.
+//! must not import higher ones; use type-erased hosts/callbacks) -> testutil -> app/oracle.
 const std = @import("std");
 const sort_strings = @import("util/sort_strings.zig");
 const builtin = @import("builtin");

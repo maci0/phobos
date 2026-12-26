@@ -2,7 +2,7 @@
 
 ![The word phobos standing on the horizon of Mars. Behind it the moon Phobos crosses the Sun.](../assets/banner.png)
 
-Visual metaphor: Phobos transiting the Sun from Mars — a small, lumpy black moon on a bright disc, against Mars's blue sunset sky (daytime sky is tan).
+Visual metaphor: Phobos transiting the Sun from Mars: a small, lumpy black moon on a bright disc, against Mars's blue sunset sky (daytime sky is tan).
 
 Always write the program lowercase (`phobos`); capitalize only the moon (`Phobos`).
 

@@ -189,7 +189,7 @@ pub const ServerInfo = struct {
         self.unknown = unknown.keys();
     }
 
-    /// Record and log a startup config warning (section, option, reason — never value);
+    /// Record and log a startup config warning (section, option, reason; never value);
     /// caps at `max_warnings` entries truncated to `max_warning_bytes`.
     pub fn warn(self: ?*ServerInfo, comptime format: []const u8, args: anytype) void {
         std.log.warn(format, args);

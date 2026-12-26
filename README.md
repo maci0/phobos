@@ -204,7 +204,7 @@ Restore the database only if damaged: stop both servers, save current DB files, 
 
 ### Try on a Z-Mod AD5M printer
 
-Isolated, read-only AD5M/5M Pro trial derived from [Z-Mod 1.7.4](https://github.com/ghzserg/zmod/releases/tag/1.7.4) (untested on hardware). Z-Mod's AD5M chroot is `/data/.mod/.zmod` ([official docs](https://wiki.zmod.link/Plugin/#example-installing-led_effect)), not `.forge-x`. AD5X uses a different path and MIPS binaries — do not install ARM binaries there.
+Isolated, read-only AD5M/5M Pro trial derived from [Z-Mod 1.7.4](https://github.com/ghzserg/zmod/releases/tag/1.7.4) (untested on hardware). Z-Mod's AD5M chroot is `/data/.mod/.zmod` ([official docs](https://wiki.zmod.link/Plugin/#example-installing-led_effect)), not `.forge-x`. AD5X uses a different path and MIPS binaries: do not install ARM binaries there.
 
 Why phobos cannot replace Moonraker on Z-Mod yet:
 - Z-Mod starts prints via `_PRINT_FILE` or `_ZSDCARD_PRINT_FILE` depending on screen mode; phobos chooses differently.
@@ -412,8 +412,6 @@ Measurements and Moonraker comparison:
 - [`docs/MEMORY.md`](docs/MEMORY.md), [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md): benchmarks and reproduction.
 - [`docs/api/API_SURFACE.md`](docs/api/API_SURFACE.md): target Moonraker API inventory.
 - [`docs/api/COVERAGE_HEATMAP.md`](docs/api/COVERAGE_HEATMAP.md): coverage counting and limits.
-- [`docs/TEST_RUN_FINDINGS.md`](docs/TEST_RUN_FINDINGS.md): why Moonraker's own test suite cannot prove parity.
-- [`docs/TEST_COVERAGE.md`](docs/TEST_COVERAGE.md): Moonraker Python test coverage.
 
 Contributor & internals:
 - [`DEVELOPMENT.md`](DEVELOPMENT.md): building, testing, adding components.

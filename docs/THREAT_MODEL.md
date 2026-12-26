@@ -38,7 +38,7 @@ Highest-leverage failure points: (1) `[server] host` + `trusted_clients` govern 
 ## Who may do what
 
 Every route has `auth_required` (`src/server/registry.zig`, default `true`). `authenticateRequest` (`src/components/authorization.zig`) evaluates in order:
-1. Ed25519 JWT (1 h access, `login_timeout` refresh; expiry always enforced via `jwtUser(..., true)` — expired/invalid JWT fails even on no-auth routes).
+1. Ed25519 JWT (1 h access, `login_timeout` refresh; expiry always enforced via `jwtUser(..., true)`; expired/invalid JWT fails even on no-auth routes).
 2. Oneshot token (single-use, 5 s TTL, IP-bound, carries issuing user, revoked on logout).
 3. API key (constant-time compare).
 4. Trusted client IP (disabled under `force_logins` once >1 user exists, i.e. a real user alongside the built-in API user).
@@ -50,9 +50,9 @@ Every route has `auth_required` (`src/server/registry.zig`, default `true`). `au
 - DB backup create/delete/restore and compact (`requirePrivileged`, `src/components/database.zig`)
 - All `debug.database.*` even with `[database] enable_database_debug` (`requireDebugAccess`, `src/components/database.zig`)
 
-G-code, power, services, and updates remain open to all logged-in users (T3, A1). Identity is injected only for methods listed in `takesIdentity` (`src/jsonrpc.zig`); callers without identity count as internal — every new privileged handler MUST be added to `takesIdentity`.
+G-code, power, services, and updates remain open to all logged-in users (T3, A1). Identity is injected only for methods listed in `takesIdentity` (`src/jsonrpc.zig`); callers without identity count as internal, so every new privileged handler MUST be added to `takesIdentity`.
 
-Dispatcher default-deny runs before handlers: `need_auth or (!trusted and transport != INTERNAL and user == null)`. `Caller.trusted` defaults `false` (set `true` only when `srv.auth == null` in `src/transport/{http,ws}.zig`); `INTERNAL` is unreachable from sockets. `access.info` requires no login (exposes auth modes, login requirement, trust status — low risk, matches Moonraker).
+Dispatcher default-deny runs before handlers: `need_auth or (!trusted and transport != INTERNAL and user == null)`. `Caller.trusted` defaults `false` (set `true` only when `srv.auth == null` in `src/transport/{http,ws}.zig`); `INTERNAL` is unreachable from sockets. `access.info` requires no login (exposes auth modes, login requirement, trust status; low risk, matches Moonraker).
 
 ## Trust boundaries
 
@@ -127,7 +127,7 @@ Residual: no warning/refusal for non-loopback bind with trusted clients and no u
 
 ### T2: Reading and changing traffic
 
-On-path interception/tampering of creds, tokens, G-code, requests (`listener.zig`, `http.zig`; `util/tls.zig` is outbound-only). Unmitigated in phobos — deploy on loopback behind a TLS proxy or on trusted LAN/VPN; never describe listener as HTTPS.
+On-path interception/tampering of creds, tokens, G-code, requests (`listener.zig`, `http.zig`; `util/tls.zig` is outbound-only). Unmitigated in phobos: deploy on loopback behind a TLS proxy or on trusted LAN/VPN; never describe listener as HTTPS.
 
 ### T3: Commands on the host
 
@@ -136,7 +136,7 @@ API-to-host privilege boundary: `update_manager.zig` (`git`, optional apt/pip sh
 - **Restart/reboot/services**: `machine.reboot`/`shutdown` are no-ops returning `"ok"`; `server.restart` re-execs self with original argv (refused during print/update, `server_misc.zig`); services checked against allowlist (`default_allowed_services`, `validServiceName`, `serviceAllowed`).
 - **Git/shell/subprocesses**: `gitRun` passes argv without shell (512 KiB cap, 20 s `git_local_timeout_s`), strips `GIT_*` while keeping `HOME`/proxy/SSH (`setGitEnvironment`), validates refs via `gitRefSafe` (blocks leading `-`, whitespace, control chars, `..`, `:`, `~`, `^`). Daemon installs no shell runner; injected runners quote every arg (`shellQuote`/`shellJoin`, `pipInstallRequirements`). `feather_updates.zig` rejects host-power args (`hostPowerArg`) and uses argv `daemonFeatherRun` (`app.zig`; tests inject quoted `featherCmd`/`updateShellOk`). Timeouts TERM then KILL the whole process group (`runGroup`, `util/process.zig`).
 - **Sudo**: password piped on stdin only, privileged-tier gated before storing or running `sudo -S -l`, stored only in `MachineCtx.sudo_password` and freed on replace/exit.
-- **Timelapse**: `pixelformat` allowlisted; API/DB `extraoutputparams` validated by `validateExtraArguments` (rejects paths/filenames/file-I/O flags; config values trusted); filter chains allowlisted (`unsafeFilterValue`/`filterAllowed`: `scale`, `crop`, `pad`, `fps`, `format`, `setsar`, `setdar`, `transpose`, `hflip`, `vflip`, `rotate`, `null`, `copy`, `trim`, `setpts`, `settb`, `eq`, `hue`, `negate`, `fade`, `unsharp`, `gblur`, `boxblur`, `yadif`, `deinterlace` — rejects file-opening filters like `subtitles`/`lut3d`/`sendcmd=f=`/`movie` and quoted/escaped names/labels).
+- **Timelapse**: `pixelformat` allowlisted; API/DB `extraoutputparams` validated by `validateExtraArguments` (rejects paths/filenames/file-I/O flags; config values trusted); filter chains allowlisted (`unsafeFilterValue`/`filterAllowed`: `scale`, `crop`, `pad`, `fps`, `format`, `setsar`, `setdar`, `transpose`, `hflip`, `vflip`, `rotate`, `null`, `copy`, `trim`, `setpts`, `settb`, `eq`, `hue`, `negate`, `fade`, `unsharp`, `gblur`, `boxblur`, `yadif`, `deinterlace`; rejects file-opening filters like `subtitles`/`lut3d`/`sendcmd=f=`/`movie` and quoted/escaped names/labels).
 - **Analysis**: disabled unless `[analysis] enable_estimator: true` or `App.setAnalysisRunner` (else `EstimatorNotAvailable`); downloads require exact version + SHA-256; argv without shell, 1 MiB `max_output_bytes`, 600 s default / 10 s probe, serialized off Core; works on copies in private `0700` dir outside writable roots and atomically replaces only if inode/mtime unchanged under Core.
 
 Residual: `auth_required` is the sole gate on most endpoints; compromised configured Git/update remotes execute as phobos user on service restart (no signature check); estimator dir `<datadir>/tools/klipper_estimator/` and embedder runners are trusted code; `git fetch`/archives/scans consume CPU/disk.
@@ -171,19 +171,19 @@ Cross-origin WS/CSRF/reads (`changeAllowed`, `originAllowed`, `corsOriginAllowed
 
 Controls:
 - WS upgrade requires `Origin` matching request host, `cors_domains`, or (if `cors_domains` set) trusted IP.
-- Cross-origin POST/PUT/DELETE/PATCH return 403 before auth. With `cors_domains: *`, allowed for same hostname any port (`sameHostName`), HTTPS `Sec-Fetch-Site: same-origin|same-site`, or home-network suffixes `.lan`/`.local`/`.home`/`.home.arpa`/`.internal`/`.localdomain` (`onHomeNetwork`). Non-browser (no `Origin`) and read methods unaffected.
+- Cross-origin POST/PUT/DELETE/PATCH return 403 before auth. `Sec-Fetch-Site: same-origin` always passes, so a proxy may rewrite `Host`. With `cors_domains: *`, also allowed for same hostname any port (`sameHostName`), HTTPS `Sec-Fetch-Site: same-site`, or home-network suffixes `.lan`/`.local`/`.home`/`.home.arpa`/`.internal`/`.localdomain` (`onHomeNetwork`). Non-browser (no `Origin`) and read methods unaffected.
 - `Access-Control-Allow-Origin` echoed only for allowed origins (CR/LF/controls rejected); wildcard omits `Access-Control-Allow-Credentials`.
 - `GET /server/redirect` always refused.
 - JSON/error headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` (no CSP/HSTS by design); file downloads add `Content-Security-Policy: default-src 'none'; sandbox`.
 - Access log redacts `access_token` and `token` ([Logging](#logging)).
 
-Residual: `cors_domains: *` allows uncredentialed cross-origin reads and any-site WS upgrades (usable if browser IP is trusted or site holds a token — prefer explicit origins and header tokens); DNS rebinding matches hostname (pre-v0.14.8 required matching port too); wildcard permits HTTPS same-site subdomains and home-network devices (`.lan`/`.home` are unreserved — drop from `home_suffixes` if ever delegated publicly); cross-origin GET relies on CORS/token; URL tokens leak to proxy/browser logs.
+Residual: `cors_domains: *` allows uncredentialed cross-origin reads and any-site WS upgrades (usable if browser IP is trusted or site holds a token; prefer explicit origins and header tokens); DNS rebinding matches hostname (pre-v0.14.8 required matching port too); wildcard permits HTTPS same-site subdomains and home-network devices (`.lan`/`.home` are unreserved; drop from `home_suffixes` if ever delegated publicly); cross-origin GET relies on CORS/token; URL tokens leak to proxy/browser logs.
 
 ### T8: Trust in the Klippy socket
 
 Local Klippy UDS peer is trusted completely (`klippy_connection.zig`, `/klippysocket` in `http.zig`, `app.zig`, `extensions.zig`).
 
-Controls: socket file permissions; `/klippysocket` requires upgrade auth (`authenticate(..., true)`); `/websocket` identifies once (`ws.zig`, repeatable only after logout retaining client data); <=1 agent per connection (`registerAgent`, `extensions.zig`), <=256 agents, <=256 `max_agent_methods` (`error.AgentCapacity`), <=16 concurrent requests/connection; independent request waiters resist status floods; unknown print states map to `JobEvent.other` (never `.standby`/`.started`, `job_state.zig`); off-Core readers snapshot under Core (`snapshotHeaterNames` in `paneldue.zig`, `getLoadedFilename` under job-state lock).
+Controls: socket file permissions; `/klippysocket` requires upgrade auth (`authenticate(..., true)`); `/websocket` identifies once (`ws.zig`; a second attempt is refused before its credentials are read; repeatable only after logout, retaining client data); <=1 agent per connection (`registerAgent`, `extensions.zig`), <=256 agents, <=256 `max_agent_methods` (`error.AgentCapacity`), <=16 concurrent requests/connection; independent request waiters resist status floods (a hung Klippy socket still stalls relay clients); unknown print states map to `JobEvent.other` (never `.standby`/`.started`, `job_state.zig`); off-Core readers snapshot under Core (`snapshotHeaterNames` in `paneldue.zig`, `getLoadedFilename` under job-state lock).
 
 Residual: any local process able to connect can spoof Klippy; tighten socket dir permissions and never relay `/klippysocket` unauthenticated.
 
@@ -202,7 +202,7 @@ Residual: logged-in users editing webcams/Spoolman/DB can probe internal hosts (
 
 `sqlite_store.zig` (`database/moonraker-sql.db`), `file_store.zig` (<=64 MiB/namespace JSON), `authorized_users`.
 
-Controls: PBKDF2+salt passwords (API key and Ed25519 `jwt_secret` stored plaintext); SQLite + WAL/SHM set `0600`; in-memory secrets wiped with `secureZero` (`User.freeValues`, `AuthCtx.deinit`); MQTT secrets loaded at startup only (<=1 MiB, `mqtt_credentials.zig`); `server.config` redacts credential options to `********` incl. `orig` (`isCredentialOption`/`redactedValue` in `server/methods.zig`: `_`/`-`-delimited Unicode-folded tokens `password`, `passwd`, `pwd`, `secret`, `token`, `key`, `apikey`, `authkey`, `privatekey`, `credential`, `credentials`, plus `secrets_path`; excludes `username`, `address`, `port`, `plain`, `enable_api_key`; URLs redact userinfo and matching/`auth` query keys); `access.post_api_key` persists before activating.
+Controls: PBKDF2+salt passwords (API key and Ed25519 `jwt_secret` stored plaintext); SQLite + WAL/SHM set `0600`; in-memory secrets wiped with `secureZero` (`User.freeValues`, `AuthCtx.deinit`); MQTT secrets loaded at startup only (<=1 MiB, `mqtt_credentials.zig`); `server.config` redacts credential options to `********` incl. `orig` (`isCredentialOption`/`redactedValue` in `server/methods.zig`: `_`/`-`-delimited Unicode-folded tokens `password`, `passwd`, `pwd`, `secret`, `token`, `key`, `apikey`, `authkey`, `privatekey`, `credential`, `credentials`, plus `secrets_path`; excludes `username`, `address`, `port`, `plain`, `enable_api_key`; URLs redact userinfo and matching/`auth` query keys; a password with an unescaped `/`, `?`, or `#` is hidden whole unless it also has an `@` before that character or starts with a valid port number); `access.post_api_key` persists before activating.
 
 Residual: no at-rest encryption (protect datadir + backups, T13); non-matching option names are unredacted; sudo password stays in RAM (T3).
 
@@ -226,7 +226,7 @@ Residual: physical harm possible if serial port or trusted MQTT topic is comprom
 
 `POST`/`DELETE /server/database/backup`, `POST /server/database/restore`, `POST /server/database/compact` (`database.zig`, `sqlite_store.zig`, `file_store.zig`; usage in [BACKUP_RESTORE.md](BACKUP_RESTORE.md)).
 
-- **All four**: privileged tier before I/O; serialized via `lockMaintenance` (concurrent -> `Conflict`); refused during prints (`printingRefusal`); compact fails if pre-size unreadable (never reports 0).
+- **All four**: privileged tier before I/O; serialized via `lockMaintenance` (concurrent -> `Conflict`). Backup, restore, and compact are refused during prints (`printingRefusal`); delete is not. Compact fails if pre-size unreadable (never reports 0).
 - **Create/delete**: stored in `<data>/backup/database/` (`backupDir`); `backupFilenameValid` blocks `/`, `\`, NUL, `.`, `..`, `*.tmp`; existing names rejected (`backupExists`); mode `0600`, atomic temp + fsync + dir fsync (+ SQLite check); keeps 10 newest (`max_backups=10`, `pruneBackupsRetain`, sparing just-created backup and restore source; reports `pruned_backups`/`prune_failed` and logs; orphaned `.tmp` cleaned after 1 h); dir-sync failure on delete returns `BackendError`.
 - **Restore**: missing source fails first; `snapshotBeforeRestore` (ns timestamp) must succeed before overwriting; SQLite verifies `PRAGMA integrity_check` + `PRAGMA foreign_key_check` (`verifyIntegrity`); single transaction filtering valid `namespace_store` rows (logging dropped empties) and copying `job_history`/`job_totals`/`authorized_users` by column name (`copyTableByName`, failing cleanly on missing read or non-default `NOT NULL` columns via `backupHasColumns`); file backend validates archive header, namespace names (`fileName`), JSON objects, and `max_file*64` (`max_file` = 64 MiB).
 - **DB invariants**: `PRAGMA foreign_keys=ON`; `namespace_store` has `CHECK(length>0)` (3-column legacy tables rebuilt; extra-column tables rejected on restore); empty namespaces refused everywhere; file backend rejects `/`, `\`, NUL and >`max_file`; usernames forbid `.`; all SQL params bound (incl. restore `?1`); startup rejects `[database] path: :memory:` (`error.InvalidDatabasePath` in `main.zig`).
@@ -291,7 +291,7 @@ Invalid options are rejected, never silently defaulted (`src/app.zig`):
 
 ### Text and numbers
 
-- Option names and semantic tokens fold Unicode like Python `str.lower` (`confighelper.zig`, `unicode_case.zig`, `eqlFoldToken`/`lower` — sections remain case-sensitive; prevents U+212A / dotted-I confusion); usernames never truncated.
+- Option names and semantic tokens fold Unicode like Python `str.lower` (`confighelper.zig`, `unicode_case.zig`, `eqlFoldToken`/`lower`; sections remain case-sensitive; prevents U+212A / dotted-I confusion); usernames never truncated.
 - Config numbers follow Python (`validSeparators`/`getInt`/`getFloat`, `buildServerConfig` in `server/methods.zig`): underscores only between digits, hex floats rejected, Unicode `Nd` digits converted (`asciiDigits`/`decimalDigit`, incl. JSON-RPC `timeout` in `json/params.zig`; 256/512 B buffers fail rather than truncate).
 - History `since`/`until` must be finite (`InvalidParams`); CPU % uses `roundHalfEven` (`machine.zig`); stored temps reject non-finite (`round2`, `data_store.zig`); used memory floors at 0 (`parseSystemMemory`).
 - External text sanitized as Unicode (`safeOutput` blanks controls; `progressText` uses `?`; invalid XML numeric entities like `&#0;`/`&#xD800;` stay literal in `decodeEntity`, `rss.zig`; timelapse `outputName` maps non-`[A-Za-z0-9_-]` to `_`).
@@ -325,7 +325,7 @@ Derived from code (unexploited); attacker is authenticated/trusted except A6.
 - **A5 (Authenticated DoS / flash wear)**: slow headers (60..3600 s × 128 conns), 2 GiB uploads, repeated metadata/archive scans, wide subscriptions; config writer can allocate 64×1,000,000 sensor histories. No per-client quota.
 - **A6 (Password guessing, unauthenticated)**: `access.login` (`authorization.zig`) enforces 10/300 s per name and IP before 100k-round PBKDF2 with uniform error/timing, but allows ~10 guesses/5 min indefinitely, 5-min user lockout DoS, 4,096-entry table eviction under distributed attempts, and no per-name/missing-`_remote_ip` account-creation throttle.
 - **A7 (Backup secret theft/overwrite)**: API key or trusted IP can create/read plaintext backup (`authorized_users` + API key) or restore crafted DB; regular JWT blocked on backups, user CRUD, and API key (`handleUserPost`/`Delete`, `handle{Get,Post}ApiKey`); debug routes block `authorized_users` (T14); 10-backup cap can prune last good backup (T13).
-- **A8 (MQTT API calls — closed)**: MQTT API requests run with `need_auth=true` (`mqttApiDispatch`, `apiResponse`) plus dispatcher default-deny; kept as regression reminder for future transports.
+- **A8 (MQTT API calls, closed)**: MQTT API requests run with `need_auth=true` (`mqttApiDispatch`, `apiResponse`) plus dispatcher default-deny; kept as regression reminder for future transports.
 - **A9 (Analysis resource use)**: enabled estimator consumes CPU/disk on requests, uploads, and rescans (serialized with timeout, no per-client quota).
 
 ### Difference from Moonraker: `/klippysocket` after logout

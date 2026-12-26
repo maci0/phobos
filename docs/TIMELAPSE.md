@@ -46,7 +46,7 @@ GET returns `Settings` fields ([`timelapse.zig`](../src/components/timelapse.zig
 
 Persisted in DB (`timelapse.config`). Options set in `[timelapse]` override DB values, appear in `blockedsettings`, and reject POST edits (`snapshoturl` is config-only). Camera comes from configured webcam or first webcam (config `snapshoturl`/rotation/flips override; relative URLs resolve on `localhost`; fallback `http://localhost:8080/?action=snapshot`).
 
-`extraoutputparams` parses quoted FFmpeg args with bounded count and no shell — treat as admin-only. Missing `ffmpeg` disables auto-render and errors on manual render.
+`extraoutputparams` parses quoted FFmpeg args with bounded count and no shell; treat as admin-only. Missing `ffmpeg` disables auto-render and errors on manual render.
 
 ## Limits and testing
 

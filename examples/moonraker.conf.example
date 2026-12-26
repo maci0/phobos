@@ -10,7 +10,7 @@
 
 [server]
 # Bind address/port. 127.0.0.1 is local-only; for 0.0.0.0/:: configure [authorization] first.
-# No built-in TLS — front with a TLS reverse proxy outside trusted networks.
+# No built-in TLS: front with a TLS reverse proxy outside trusted networks.
 host: 127.0.0.1
 port: 7125
 # Klippy Unix socket path.

@@ -1,16 +1,16 @@
 # Read performance capture, 2026-10-23
 
-Candidate: phobos `v0.2.3` (`ReleaseFast`, bulk ASCII JSON decode, direct buffered encode, reused SQLite statements, stat-only existence checks, compact console snapshots, 1 MiB worker stacks; binaries match release matrix; no added deps). Full provenance hashes live in environment JSON. Earlier [study](../optimization-20261022/) unchanged.
+Candidate: phobos `v0.2.3` (`ReleaseFast`, bulk ASCII JSON decode, direct buffered encode, reused SQLite statements, stat-only existence checks, compact console snapshots, 1 MiB worker stacks; binaries match release matrix; no added deps). Full provenance hashes live in environment JSON. Earlier [study](https://github.com/maci0/phobos/tree/v0.16.0/docs/perf/optimization-20261022) unchanged.
 
 Active charts and `all-builds.json` compare candidate vs Moonraker. Compare only matching fixture/rate/duration/collector/environment rows. Tables = 3-trial medians; whiskers = min–max (not CIs or pooled percentiles). Lower CPU/latency/RSS better; paced throughput measures meeting offered rate.
 
 ## Fixtures and fidelity
 
-Identical to [2026-10-22](../optimization-20261022-2/METHOD.md#fixtures-and-fidelity): frozen 266-job SQLite seed (7 null end times) + 64 KiB DB item (empty fixture: 64 KiB item only; prod DB untouched); 6 history parity + DB/config preflights; Vegeta `-max-body=0` drains full bodies; `independent` cycles 6 non-Klippy endpoints; synthetic config stub (no status flood).
+Identical to [2026-10-22](https://github.com/maci0/phobos/blob/v0.16.0/docs/perf/optimization-20261022-2/METHOD.md#fixtures-and-fidelity): frozen 266-job SQLite seed (7 null end times) + 64 KiB DB item (empty fixture: 64 KiB item only; prod DB untouched); 6 history parity + DB/config preflights; Vegeta `-max-body=0` drains full bodies; `independent` cycles 6 non-Klippy endpoints; synthetic config stub (no status flood).
 
 ## Physical Forge-X
 
-Identical protocol to [2026-10-22](../optimization-20261022-2/METHOD.md#physical-forge-x): Forge-X 1.4.2 chroot Moonraker (API 1.4.0, Python 3.11.10) vs candidate on loopback 7126 (prod 7125 paused/restored); server CPU 1, Python generator CPU 0; 12 s HTTP at 50/75/10/10 req/s (keepalive, <=8 workers, 3 s timeout); ~100 ms load / ~250 ms idle sampling; health guard (ready, standby/complete, idle, zero targets, >=16 MiB `MemAvailable`); 21 full WS subscriptions at 1.75/s (4/7 s interval across 7 Klippy tick phases, `CLOCK_MONOTONIC` + `CLOCK_MONOTONIC_RAW` post-snapshot delta; earlier mixed-clock failure archived).
+Identical protocol to [2026-10-22](https://github.com/maci0/phobos/blob/v0.16.0/docs/perf/optimization-20261022-2/METHOD.md#physical-forge-x): Forge-X 1.4.2 chroot Moonraker (API 1.4.0, Python 3.11.10) vs candidate on loopback 7126 (prod 7125 paused/restored); server CPU 1, Python generator CPU 0; 12 s HTTP at 50/75/10/10 req/s (keepalive, <=8 workers, 3 s timeout); ~100 ms load / ~250 ms idle sampling; health guard (ready, standby/complete, idle, zero targets, >=16 MiB `MemAvailable`); 21 full WS subscriptions at 1.75/s (4/7 s interval across 7 Klippy tick phases, `CLOCK_MONOTONIC` + `CLOCK_MONOTONIC_RAW` post-snapshot delta; earlier mixed-clock failure archived).
 
 ## Isolated native KVM
 

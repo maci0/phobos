@@ -1006,8 +1006,8 @@ fn loadRateLimit(ctx: *UpdateCtx) struct { limit: ?i64, remaining: ?i64, reset: 
 }
 
 /// Build `_handle_{status,refresh}_request` payload (`github_rate_limit`,
-/// `github_requests_remaining`, `github_limit_reset_time`—null until a fetch
-/// returns headers—plus `version_info` and `busy`).
+/// `github_requests_remaining`, `github_limit_reset_time`, null until a fetch
+/// returns headers, plus `version_info` and `busy`).
 fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value {
     const cached = if (ctx.store) |store| try store.getNamespace(alloc, "update_manager") else .null;
     const own_cached = if (ctx.store) |store| try store.getNamespace(alloc, net_cache_namespace) else .null;

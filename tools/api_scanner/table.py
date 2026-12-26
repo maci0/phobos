@@ -23,7 +23,7 @@ S_MISSING = "❌ Missing"
 # Curated Moonraker diffs keyed by RPC method, "path:/...", "notify:...",
 # "remote:...", or fallback "component:<name>": (status, note); default (S_FULL, MATCHES).
 # tools/site/build.py renders notes (capitalizes first letter, strips edge backticks,
-# links methods and docs/<NAME>.md) — start each note with a plain word.
+# links methods and docs/<NAME>.md); start each note with a plain word.
 MATCHES = "No recorded behavior difference."
 DATABASE_ITEM_KEYS = (
     S_PARTIAL,

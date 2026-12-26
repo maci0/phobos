@@ -10,8 +10,6 @@ Counts table statuses only (not a completeness score). Redraw when the table cha
 uv run --locked python -m tools.heatmap_png docs/api/API_COVERAGE.md docs/api/coverage_heatmap.png
 ```
 
-`tools/coverage_heatmap.py` is retired (reproduces old reports only; hand-assigned depth scores are retired).
-
 ## What the coverage gate proves
 
 `tools/coverage.sh` checks registered endpoint, JSON-RPC method, notification, and router-route names on the native host target (including partial implementations). It does not prove response fidelity, notification timing, hardware control, load safety, or cross-target ABI (tracked per target in [BUILDS.md](../BUILDS.md)). Physical drivers and real-Klippy bridging require on-hardware verification.

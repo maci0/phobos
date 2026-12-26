@@ -4121,3 +4121,20 @@ Verification:
 ## 2026-12-26: release 0.16.0
 
 Decision: maintainer requested a minor release (`0.16.0`) after the memory/CPU optimization series and benchmark refresh. Fixed an asymmetric (`mid > right_count`) in-place rotation merge bug in `src/util/sort.zig` caught by CI `ReleaseFast` (`f35b552`). Bumped `build.zig.zon`, added `docs/releases/v0.16.0.md`, and updated `README.md` and `TODO.md`. Verified `scripts/test.sh Debug`, `util/sort.zig` Debug and ReleaseFast tests, `pytest` (`tools/site/tests`, `tools/perf_harness/tests`, `tools/release/tests`), `mark.py --check`, and `biome lint`.
+
+## 2026-12-26: condensed documentation checked against the originals
+
+Decision: maintainer asked for a condensing pass over all Markdown files and code comments. `0f1956d` had done it, so its result was compared with the text before it, and only errors were changed.
+
+- `docs/THREAT_MODEL.md`: `Sec-Fetch-Site: same-origin` passes without the `cors_domains` wildcard (T7). Deleting a backup is not refused during a print (T13; `handleDeleteBackup` has no `printingRefusal`). Restored: limits of URL password redaction (T10), refusal of a second `identify` before its credentials are read, and relay clients stalled by a hung Klippy socket (T8).
+- Restored the rule for taking over Forge-X changes (`docs/api/FORGE_X.md`), the limits of the isolation controls (`tools/perf_harness/README.md`), and the `--config` exception in a comment of `examples/backup-offdevice.sh`.
+- `AGENTS.md`, `DEVELOPMENT.md`, `docs/STDLIB.md`: allocator, reader buffer, thread stacks, and single-file test list match v0.16.0.
+- Em dashes that the condensing added to docs and comments were replaced.
+
+Verification: with comments removed, code is identical before and after. No behavior changed. The Zig tests were not run again.
+
+## 2026-12-26: old documents removed
+
+Decision: maintainer asked to drop old, useless documents. Removed `docs/TEST_COVERAGE.md` and `docs/TEST_RUN_FINDINGS.md` (one run of Moonraker's own test suite; its result is now in `docs/api/API_SURFACE.md`) and the raw benchmark data from before v0.2.3 in `docs/perf/`: `history-memory-20261021/`, `history-tuning-20261021/`, `host-v0.2.1/`, `optimization-20261022/`, `optimization-20261022-2/`, `v0.2.2/`, `printer-v0.2.1*`, and `temperature-memory-20261021.json`. Also removed the retired `tools/coverage_heatmap.py`; `tools/heatmap_png.py` replaced it.
+
+Every removed file is in tag `v0.16.0`; paths and links to them in older entries refer to that tag. Links in current documents were changed to it. Release notes and the captures of 2026-10-23 and later stay.

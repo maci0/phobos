@@ -133,6 +133,6 @@ Sources: [Raspberry Pi processors](https://www.raspberrypi.com/documentation/com
 
 `tools/release/prepare.py` wraps each verified binary into an unversioned `phobos-<target-suffix>.zip` (AD5M: `phobos-arm-linux-musleabihf.zip`) for native update manager. Version lives in the release URL and `release_info.json`, not the executable name.
 
-Flat archive containing `phobos` (`0755`, byte-identical to raw binary), `release_info.json` (`project_owner`, `project_name`, `version`, `asset_name` — used to preserve arch on updates), `.version`, and `LICENSE`, with fixed timestamps/permissions. Combined `SHA256SUMS` covers raw binaries and ZIPs.
+Flat archive containing `phobos` (`0755`, byte-identical to raw binary), `release_info.json` (`project_owner`, `project_name`, `version`, `asset_name`; used to preserve arch on updates), `.version`, and `LICENSE`, with fixed timestamps/permissions. Combined `SHA256SUMS` covers raw binaries and ZIPs.
 
 Unpack into a dedicated directory (e.g. `/data/phobos`, never `/data`, since Moonraker replaces the configured app directory on ZIP updates). Starting and boot integration are separate steps ([Forge-X installation guide](../README.md#run-on-a-forge-x-printer)).

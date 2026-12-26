@@ -25,7 +25,7 @@ Trial end: 21 new WS subscriptions to all objects at 1.75/s (2 workers); `after_
 
 ## PC
 
-4-CPU Intel Xeon cloud VM (16 GB RAM, Linux 6.12), Moonraker `73e8d797660c` on Python 3.12.11 (`msgspec` 0.23.0, `uvloop` 0.24.0), empty history. Server CPU 1, load CPU 2, `klippy_stub.py` (145 macros, ~336 KB) CPU 0. Shared host without frequency/steal controls — compare servers within this run only, not against October's isolated VM.
+4-CPU Intel Xeon cloud VM (16 GB RAM, Linux 6.12), Moonraker `73e8d797660c` on Python 3.12.11 (`msgspec` 0.23.0, `uvloop` 0.24.0), empty history. Server CPU 1, load CPU 2, `klippy_stub.py` (145 macros, ~336 KB) CPU 0. Shared host without frequency/steal controls: compare servers within this run only, not against October's isolated VM.
 
 ## Artifacts & plotting
 

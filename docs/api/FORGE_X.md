@@ -63,7 +63,7 @@ Links point to Forge-X `f2c3f27`. Verification uses Zig tests, loopback, temp fi
 - **ZIP recovery** (`main` `d8c38d6`): `--compat forge-x` (`recoverNet`) reinstalls web/ZIP sources from latest release ignoring cached/local metadata while still refusing `.git` dirs (default profile recovers Git only).
 - **ZIP installation**: phobos keeps stricter staging/CRC validation in a temp dir before replacement (`update_net.zig`).
 - **Serial components**: PanelDue/WLED source diffs vs 2025-01-24 reflect older Forge-X code; check observable wire behavior before adding profile branches (real accessories untested).
-- **Dependencies/platform & external programs**: Python-specific `dbus_next`/pip changes are omitted. No profile loads Python Moonraker components; future WASM hooks alone will not run Obico/OctoEverywhere/Telegram Bot.
+- **Dependencies/platform & external programs**: Python-specific `dbus_next`/pip changes are omitted; take over only what an external program is seen to need. Per-platform runners and package-operation limits stay. No profile loads Python Moonraker components; future WASM hooks alone will not run Obico/OctoEverywhere/Telegram Bot.
 
 ## Startup profile
 

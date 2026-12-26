@@ -1,1 +1,0 @@
-Complete physical study with a 16 KiB reader and SMP, a corrected raw-clock measurement, 1.75 Hz subscriptions and batched status. It is superseded by the selected study with the 64 KiB reader and the standard allocator.

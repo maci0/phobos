@@ -1,4 +1,4 @@
-//! confighelper.zig — INI parser matching Moonraker's `confighelper.py` /
+//! confighelper.zig: INI parser matching Moonraker's `confighelper.py` /
 //! `FileSourceWrapper`:
 //! - `[section name]` (case-sensitive, spaces allowed); duplicate within one
 //!   file is `ParseError`, across files merges.
@@ -239,7 +239,7 @@ pub const ConfigParser = struct {
         var lines: Lines = .{ .text = text, .plain = !self.process_includes };
         while (lines.next()) |raw_line| {
             const place: Place = .{ .file = base_file, .text = text, .line = raw_line };
-            // Expand tabs (4-space stops — Moonraker uses expandtabs(4)).
+            // Expand tabs (4-space stops; Moonraker uses expandtabs(4)).
             // Stack buffer for normal lines; heap for over-long lines so a long
             // config value is never silently truncated (worst case 4× on tabs).
             var tab_stack: [4096]u8 = undefined;

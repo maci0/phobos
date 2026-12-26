@@ -62,7 +62,7 @@ Downloads set MIME types for images, text, CSS, JSON, video, and ZIP; HTML and J
 
 ## Watching for changes by other programs
 
-Uses Linux inotify (`CONFIG_INOTIFY_USER` required; default `file_system_observer: inotify` fails startup with `ObserverUnavailable` if absent — set `none` on kernels without it). External creates, writes, renames, and deletes notify clients and invalidate cached metadata; `none` reports API mutations only.
+Uses Linux inotify (`CONFIG_INOTIFY_USER` required; default `file_system_observer: inotify` fails startup with `ObserverUnavailable` if absent; set `none` on kernels without it). External creates, writes, renames, and deletes notify clients and invalidate cached metadata; `none` reports API mutations only.
 
 Coalesces multiple writes and atomic replacements into one event. Read-only roots report on close-write (prevents churn on open logs). Excludes `.thumbs`, `.git`, and configured excludes.
 

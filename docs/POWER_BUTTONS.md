@@ -2,7 +2,7 @@
 
 `[power <name>]` configures switchable devices (smart plugs, GPIO relays, Klipper outputs); `[button <name>]` configures GPIO buttons and press/release actions.
 
-**Verify target, `initial_state`, timers, bound services, and queue options before enabling** — `initial_state` can switch real hardware immediately at startup.
+**Verify target, `initial_state`, timers, bound services, and queue options before enabling**: `initial_state` can switch real hardware immediately at startup.
 
 ## Turning on a device
 
