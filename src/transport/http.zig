@@ -188,6 +188,8 @@ pub const HttpCreds = struct {
     x_forwarded_for: ?[]const u8 = null,
     /// `Origin` header, else `Sec-WebSocket-Origin`.
     origin: ?[]const u8 = null,
+    /// `Sec-Fetch-Site` header.
+    fetch_site: FetchSite = .other,
     /// `Idempotency-Key` header. Empty value is treated as absent.
     idempotency_key: ?[]const u8 = null,
     host: ?[]const u8 = null,
@@ -800,20 +802,19 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         // CSRF guard for ambient (trusted-IP) auth: a cross-origin browser
         // "simple" request (e.g. text/plain POST, no preflight) carries the
         // victim's source IP, which trusted_clients may authenticate. When
-        // an Origin is present on a state-changing method, it must pass the
-        // same check as WebSocket upgrades, except that `*` admits only pages
-        // on the host of the request. No Origin (non-browser clients)
-        // passes; safe methods and preflight are unaffected.
+        // an Origin is present on a state-changing method, `changeAllowed`
+        // decides. No Origin (non-browser clients) passes; safe methods and
+        // preflight are unaffected.
         switch (req.head.method) {
             .POST, .PUT, .DELETE, .PATCH => {
-                if (!originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth, false)) {
+                if (!changeAllowed(srv.cors_domains, creds.origin, creds.host, creds.fetch_site, srv.auth)) {
                     const wildcard_only = originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth, true);
                     std.log.warn("http {t} {s} refused (403 CSRF): Origin '{s}' Host '{s}'{s}", .{
                         req.head.method,
                         path,
                         creds.origin orelse "",
                         creds.host orelse "",
-                        if (wildcard_only) " (wildcard cors_domains does not authorize state-changing requests; list explicit origins)" else "",
+                        if (wildcard_only) " (a wildcard in cors_domains does not let other websites change things; if this is your web interface, add its Origin to cors_domains)" else "",
                     });
                     return refuseRequest(io, &req, alloc, headers, .forbidden, "Cross origin requests not allowed", target, creds, started_ns);
                 }
@@ -1371,6 +1372,35 @@ fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[
     return corsOriginAllowed(cors_domains, o, auth, allow_wildcard or (host != null and sameHostName(o, host.?)));
 }
 
+/// What the browser says about the page that sent a request, from
+/// `Sec-Fetch-Site`. Pages cannot set or change this header, and it stays true
+/// behind a reverse proxy that rewrites Host. Browsers send it to HTTPS
+/// and loopback addresses only.
+const FetchSite = enum {
+    same_origin,
+    same_site,
+    /// Absent, `cross-site`, `none` or unknown: no reason to trust the page.
+    other,
+
+    fn parse(value: []const u8) FetchSite {
+        if (std.mem.eql(u8, value, "same-origin")) return .same_origin;
+        if (std.mem.eql(u8, value, "same-site")) return .same_site;
+        return .other;
+    }
+};
+
+/// True if a state-changing HTTP request may run. Besides the origins of
+/// `originAllowed`, a page of the same origin may always change things. With a
+/// wildcard in `cors_domains`, so may a page of the same site (another port or
+/// subdomain) or on the host name of the request.
+fn changeAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, site: FetchSite, auth: ?*const authz.AuthCtx) bool {
+    return switch (site) {
+        .same_origin => true,
+        .same_site => originAllowed(cors_domains, origin, host, auth, true),
+        .other => originAllowed(cors_domains, origin, host, auth, false),
+    };
+}
+
 /// True if a web page's `origin` and the Host header name one host, whatever the
 /// ports. Browsers send neither user info nor a path; such an origin never matches.
 fn sameHostName(origin: []const u8, host: []const u8) bool {
@@ -1809,6 +1839,8 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
             14 => {
                 if (std.ascii.eqlIgnoreCase(h.name, "x-access-token")) {
                     if (creds.jwt == null) creds.jwt = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                } else if (std.ascii.eqlIgnoreCase(h.name, "sec-fetch-site")) {
+                    creds.fetch_site = .parse(h.value);
                 }
             },
             15 => {
@@ -4178,6 +4210,96 @@ test "with cors_domains '*' a page on the printer's host name can save, another 
         const saved = ts.app.file_ctx.fileExists("config", "mod_data/user.cfg");
         try std.testing.expectEqual(std.mem.endsWith(u8, case[1], "Created"), saved);
     }
+}
+
+test "changeAllowed: the browser's word for the same origin counts, for the same site only with a wildcard" {
+    const star = [_][]const u8{"*"};
+    const page = "https://printer.example";
+    for ([_]struct { FetchSite, bool, bool }{
+        .{ .same_origin, true, true },
+        .{ .same_site, false, true },
+        .{ .other, false, false },
+    }) |case| {
+        errdefer std.log.warn("site {t}", .{case[0]});
+        try std.testing.expectEqual(case[1], changeAllowed(&.{}, page, "127.0.0.1:7125", case[0], null));
+        try std.testing.expectEqual(case[2], changeAllowed(&star, page, "127.0.0.1:7125", case[0], null));
+        // A named origin and a request without one need no such word.
+        try std.testing.expect(changeAllowed(&.{page}, page, "127.0.0.1:7125", case[0], null));
+        try std.testing.expect(changeAllowed(&.{}, null, "127.0.0.1:7125", case[0], null));
+    }
+    try std.testing.expectEqual(FetchSite.same_origin, FetchSite.parse("same-origin"));
+    try std.testing.expectEqual(FetchSite.same_site, FetchSite.parse("same-site"));
+    for ([_][]const u8{ "", "none", "cross-site", "Same-Origin", "same-origin, cross-site", "same-origin " }) |value|
+        try std.testing.expectEqual(FetchSite.other, FetchSite.parse(value));
+}
+
+test "behind an HTTPS reverse proxy (Caddy) the web interface can save, another website cannot" {
+    const alloc = std.testing.allocator;
+    const body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"user.cfg\"\r\n\r\nok\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\nmod_data\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\nconfig\r\n--b--\r\n";
+    const created = "HTTP/1.1 201 Created";
+    const refused = "HTTP/1.1 403 Forbidden";
+    const Case = struct { host: []const u8, origin: []const u8, site: []const u8, plain: []const u8, star: []const u8 };
+    const cases = [_]Case{
+        // `reverse_proxy printer:7125` keeps the Host of the browser.
+        .{ .host = "printer.example", .origin = "https://printer.example", .site = "same-origin", .plain = created, .star = created },
+        // `header_up Host {upstream_hostport}` replaces it.
+        .{ .host = "192.168.0.2:7125", .origin = "https://printer.example", .site = "same-origin", .plain = created, .star = created },
+        // The interface and the API have names of their own.
+        .{ .host = "api.example.com", .origin = "https://ui.example.com", .site = "same-site", .plain = refused, .star = created },
+        // The browser sees two unrelated sites, and Caddy sends the interface's name:
+        // `header_up Host ui.lan`.
+        .{ .host = "ui.lan", .origin = "https://ui.lan", .site = "cross-site", .plain = created, .star = created },
+        .{ .host = "api.lan", .origin = "https://ui.lan", .site = "cross-site", .plain = refused, .star = refused },
+        .{ .host = "192.168.0.2:7125", .origin = "https://evil.example", .site = "cross-site", .plain = refused, .star = refused },
+        .{ .host = "printer.example", .origin = "https://evil.example", .site = "cross-site", .plain = refused, .star = refused },
+    };
+    // Without `cors_domains`, and with the `*` that Forge-X sets.
+    for ([_][]const u8{ "", "cors_domains:\n *\n" }, 0..) |cors, with_star| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const io = std.testing.io;
+        var cfg_buf: [128]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = "m.cfg", .data = try std.mem.print(&cfg_buf, "[authorization]\ntrusted_clients:\n 0.0.0.0/0\n{s}", .{cors}) });
+        const cfg_path = try tmp.dir.realPathFileAlloc(io, "m.cfg", alloc);
+        defer alloc.free(cfg_path);
+        const ts = try @import("../testutil/server.zig").TestServer.initWithConfig(alloc, cfg_path);
+        defer ts.stop();
+        for (cases) |case| {
+            errdefer std.log.warn("cors_domains '{s}' host '{s}' origin '{s}'", .{ cors, case.host, case.origin });
+            // The headers Caddy 2.11 passes on from Chromium.
+            var req_buf: [1536]u8 = undefined;
+            const request = try std.mem.print(&req_buf, "POST /server/files/upload HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nSec-Fetch-Dest: empty\r\nSec-Fetch-Mode: cors\r\nSec-Fetch-Site: {s}\r\n" ++
+                "Via: 2.0 Caddy\r\nX-Forwarded-For: 192.168.0.3\r\nX-Forwarded-Host: printer.example\r\nX-Forwarded-Proto: https\r\n" ++
+                "Content-Type: multipart/form-data; boundary=b\r\nContent-Length: {d}\r\n\r\n{s}", .{ case.host, case.origin, case.site, body.len, body });
+            var buf: [1024]u8 = undefined;
+            try std.testing.expectEqualStrings(if (with_star == 1) case.star else case.plain, try rawStatusLine(ts.io, ts.port(), request, &buf));
+        }
+        try std.testing.expect(ts.app.file_ctx.fileExists("config", "mod_data/user.cfg"));
+    }
+}
+
+test "fuzz changeAllowed: never less than the origin check, and an unknown Sec-Fetch-Site adds nothing" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var o: [48]u8 = undefined;
+            var h: [24]u8 = undefined;
+            var v: [16]u8 = undefined;
+            const origin = o[0..smith.valueRangeAtMostWithHash(u8, 0, o.len, 0)];
+            const host = h[0..smith.valueRangeAtMostWithHash(u8, 0, h.len, 1)];
+            const value = v[0..smith.valueRangeAtMostWithHash(u8, 0, v.len, 2)];
+            smith.bytesWithHash(origin, 3);
+            smith.bytesWithHash(host, 4);
+            smith.bytesWithHash(value, 5);
+            const cors = [_][]const u8{"*"};
+            const base = originAllowed(&cors, origin, host, null, false);
+            const site: FetchSite = .parse(value);
+            if (base) try std.testing.expect(changeAllowed(&cors, origin, host, site, null));
+            if (site == .other) try std.testing.expectEqual(base, changeAllowed(&cors, origin, host, site, null));
+            try std.testing.expect(changeAllowed(&.{}, origin, host, .same_origin, null));
+        }
+    }.run, .{});
 }
 
 test "fuzz sameHostName and withoutPort: ports never matter, a longer name never matches" {

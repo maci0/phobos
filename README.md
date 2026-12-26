@@ -427,6 +427,36 @@ There can be 64 names. At most four lookups run at once, each with a deadline of
 results are cached: a match for 84,000 seconds, a miss for 30 seconds. IP addresses and CIDR ranges
 need no external command.
 
+### Behind a reverse proxy
+
+A proxy such as Caddy can put HTTPS in front of the web interface. If the interface loads but saving
+fails with "Cross origin requests not allowed" (Fluidd: "Unable to upload"), phobos took the page for
+another website. That happens when the interface and phobos have different names and `cors_domains`
+does not name the interface. One of these settings is enough:
+
+- In Caddy, send the name of the interface as `Host`:
+
+  ```
+  moonraker.example.com {
+      reverse_proxy 192.168.0.2:7125 {
+          header_up Host fluidd.example.com
+      }
+  }
+  ```
+
+- In `moonraker.conf` (on Forge-X `mod_data/user.moonraker.conf`), name the interface below an
+  existing `*`, then restart phobos:
+
+  ```ini
+  [authorization]
+  cors_domains:
+    *
+    https://fluidd.example.com
+  ```
+
+Versions after v0.15.0 need neither setting if the browser sees one name, or, with `cors_domains: *`,
+two subdomains of one domain. Two unrelated names, such as `fluidd.lan` and `moonraker.lan`, still do.
+
 ## Architecture
 
 phobos uses `std.Io.net` on the `std.Io.Threaded` backend, the only standard I/O backend available on

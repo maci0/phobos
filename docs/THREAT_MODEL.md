@@ -527,7 +527,7 @@ address from every peer, trusted or not.
 A website that the user visits can try to use phobos through the browser: by opening a WebSocket, by
 sending a form, or by reading answers across origins.
 
-Code: `originAllowed`, `corsOriginAllowed`, `buildResponseHeaders` and `extractCreds` in
+Code: `changeAllowed`, `originAllowed`, `corsOriginAllowed`, `buildResponseHeaders` and `extractCreds` in
 `src/transport/http.zig`. `extractCreds` also takes tokens from the URL (`?access_token=`,
 `?token=`).
 
@@ -538,7 +538,10 @@ What protects phobos:
 - POST, PUT, DELETE and PATCH with any other `Origin` get 403 before the login is checked. This
   matters because a browser can send a simple text/plain POST from a trusted address without asking
   first. The wildcard `cors_domains: *` passes this check only for a page on the host name of the
-  request, whatever its port (`sameHostName`), such as Fluidd on port 80 of the printer. It opens
+  request, whatever its port (`sameHostName`), such as Fluidd on port 80 of the printer. Over HTTPS
+  the browser also says in `Sec-Fetch-Site` where the page comes from, which no page can forge:
+  `same-origin` always passes, and `same-site` (another port or subdomain) passes with the wildcard.
+  A reverse proxy that changes `Host` therefore does not block the web interface. The wildcard opens
   WebSockets for every site (`allow_wildcard=true`). Requests without an `Origin`, which do not come from
   browsers, and methods that only read are not affected.
 - `Access-Control-Allow-Origin` is sent only to allowed origins. With the wildcard,
@@ -559,6 +562,8 @@ What remains:
   headers.
 - A website that points its own host name at the printer (DNS rebinding) has the host name of the
   request, so the check does not stop it. Before v0.14.8 it needed the port of phobos as well.
+- With `cors_domains: *` behind HTTPS, a page on another subdomain of the same domain can change
+  things.
 - The check needs an `Origin`. GET requests across origins are limited only by CORS and the token.
 - Tokens in URLs still reach the logs of proxies and browsers. `Referrer-Policy: no-referrer` covers
   only the `Referer` that a browser would send from a phobos answer.

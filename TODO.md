@@ -127,6 +127,8 @@ tests cover. They are not a new test on a physical printer.
   - An uploaded `.ufp` file is stored as it is. Moonraker unpacks its G-code.
   - The metadata records of files that were deleted while phobos was stopped stay stored.
   - `OPTIONS` answers 204 on every path.
+  - A POST, PUT, PATCH or DELETE from another website gets 403. Moonraker runs it. See
+    [Behind a reverse proxy](README.md#behind-a-reverse-proxy).
 - An estimator that `[analysis]` cannot start still stops phobos at startup.
 - Some incomplete settings load without a warning: a GPIO power device without `pin`, an HTTP power device
   without its URLs, a sensor without a topic, and unknown option names.

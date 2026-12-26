@@ -4040,3 +4040,19 @@ Decision: maintainer. The release has 21 files, their checksums match and all ei
 Cortex-A7 and x86-64 files are the ones that were measured. The command from the website, run against its public
 address, updated the AD5M from v0.14.8 to v0.15.0: Klipper ready, no failed component, no warning, standby, targets
 zero. The previous program and the database are in `/data/phobos-backup-20261226-125828`.
+
+## 2026-12-26: saving behind an HTTPS reverse proxy
+
+Decision: maintainer, who asked for the proxy case to work and to be tested. A user of v0.14.8 and v0.15.0 could not
+save from Fluidd behind Caddy, where Fluidd and Moonraker have a name each. With Caddy 2.11.9, Chromium and the
+released v0.15.0, reads and the WebSocket worked and an upload got 403 in two cases: Caddy replaced `Host` with the
+address of the printer, or the page and the API had different names. Moonraker does not check the origin of HTTP
+requests.
+
+phobos now also reads `Sec-Fetch-Site`, which browsers send over HTTPS and pages cannot forge. `same-origin` may
+always change things, `same-site` only with a wildcard in `cors_domains`. Other websites still get 403, because a
+simple POST can start G-code on a printer that trusts every address. For unrelated names the README gives a Caddy
+setting and a phobos setting. Both let an upload and a deletion through on v0.15.0.
+
+The test sends the headers that Caddy passed on, with and without `cors_domains: *`. The page at `/` no longer names a
+version to visitors without access. A test had failed because of it.

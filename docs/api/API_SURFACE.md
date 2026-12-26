@@ -560,8 +560,10 @@ In phobos, `[authorization] cors_domains` takes Moonraker's patterns (`*` matche
 `*://app.example.com`), and also a bare host, `host:port` or `*.domain` for any scheme and port. A
 matching `Origin` is repeated in the answer with
 `Access-Control-Allow-Origin/-Credentials/-Methods/-Headers`, and an `OPTIONS` preflight gets `204`
-with those headers and no login. Patterns that name no host (`*`, `*://*`) grant no credentials and
-never permit a POST or DELETE from another origin.
+with those headers and no login. Patterns that name no host (`*`, `*://*`) grant no credentials, and
+permit a POST or DELETE only from a page on the same host name or, over HTTPS, the same site.
+Moonraker runs such requests from every website. For a web interface behind a proxy see
+[Behind a reverse proxy](../../README.md#behind-a-reverse-proxy).
 
 ### Users
 
