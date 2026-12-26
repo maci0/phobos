@@ -90,15 +90,18 @@ fn isIgnorable(cp: u21) bool {
 /// Decodes the code point at `offset`, or null when the bytes there are not
 /// valid UTF-8 (callers copy such bytes through unchanged).
 fn decodeAt(text: []const u8, offset: usize) ?struct { cp: u21, len: usize } {
-    const len = std.unicode.utf8ByteSequenceLength(text[offset]) catch return null;
+    const b0 = text[offset];
+    if (b0 < 0x80) return .{ .cp = b0, .len = 1 };
+    const len = std.unicode.utf8ByteSequenceLength(b0) catch return null;
     if (offset + len > text.len) return null;
-    const view = std.unicode.Utf8View.init(text[offset..][0..len]) catch return null;
-    var it = view.iterator();
-    return .{ .cp = it.nextCodepoint().?, .len = len };
+    const cp = std.unicode.utf8Decode(text[offset..][0..len]) catch return null;
+    return .{ .cp = cp, .len = len };
 }
 
 fn prevCodepoint(text: []const u8, before: usize) ?struct { cp: u21, start: usize } {
     if (before == 0) return null;
+    const last = text[before - 1];
+    if (last < 0x80) return .{ .cp = last, .start = before - 1 };
     var start = before - 1;
     while (start > 0 and (text[start] & 0xC0) == 0x80) start -= 1;
     const decoded = decodeAt(text, start) orelse return null;
@@ -132,6 +135,19 @@ const Mode = enum { upper, lower, title, capitalize };
 const CaseMode = enum { upper, lower, title };
 
 fn mapCodepoint(text: []const u8, at: usize, cp: u21, raw: []const u8, mode: CaseMode, enc_buf: *[4]u8) []const u8 {
+    if (cp < 0x80) {
+        const b: u8 = @intCast(cp);
+        switch (mode) {
+            .upper, .title => if (b >= 'a' and b <= 'z') {
+                enc_buf[0] = b - 32;
+                return enc_buf[0..1];
+            } else return raw,
+            .lower => if (b >= 'A' and b <= 'Z') {
+                enc_buf[0] = b + 32;
+                return enc_buf[0..1];
+            } else return raw,
+        }
+    }
     const simple: []const CaseRange = switch (mode) {
         .upper => blk: {
             if (findExpansion(&upper_expansions, cp)) |exp| return exp;
@@ -163,7 +179,21 @@ fn mapCodepoint(text: []const u8, at: usize, cp: u21, raw: []const u8, mode: Cas
 }
 
 fn appendMapped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, text: []const u8, mode: Mode) std.mem.Allocator.Error!void {
+    try list.ensureUnusedCapacity(alloc, text.len);
     var i: usize = 0;
+    if (mode == .lower) {
+        while (i < text.len and text[i] < 0x80) : (i += 1) {
+            const b = text[i];
+            list.appendAssumeCapacity(if (b >= 'A' and b <= 'Z') b + 32 else b);
+        }
+        if (i == text.len) return;
+    } else if (mode == .upper) {
+        while (i < text.len and text[i] < 0x80) : (i += 1) {
+            const b = text[i];
+            list.appendAssumeCapacity(if (b >= 'a' and b <= 'z') b - 32 else b);
+        }
+        if (i == text.len) return;
+    }
     var at_start = true;
     var enc_buf: [4]u8 = undefined;
     while (i < text.len) {
@@ -184,13 +214,15 @@ fn appendMapped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, text: []cons
             .capitalize => if (at == 0) .title else .lower,
         };
         try list.appendSlice(alloc, mapCodepoint(text, at, cp, raw, case_mode, &enc_buf));
-        // Python `str.isalpha` (category L*) drives titlecase word starts.
-        at_start = !inRanges(&alpha_ranges, cp);
+        if (mode == .title) {
+            // Python `str.isalpha` (category L*) drives titlecase word starts.
+            at_start = if (cp < 0x80) !std.ascii.isAlphabetic(@intCast(cp)) else !inRanges(&alpha_ranges, cp);
+        }
     }
 }
 
 fn mapAlloc(alloc: std.mem.Allocator, text: []const u8, mode: Mode) std.mem.Allocator.Error![]u8 {
-    var list: std.ArrayList(u8) = .empty;
+    var list: std.ArrayList(u8) = try .initCapacity(alloc, text.len);
     errdefer list.deinit(alloc);
     try appendMapped(&list, alloc, text, mode);
     return list.toOwnedSlice(alloc);
@@ -221,6 +253,19 @@ pub fn capitalize(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.
 /// Python `str.lower()` or `str.upper()` (handles e.g. long-s, ff ligature,
 /// Kelvin sign). Invalid bytes never match.
 pub fn eqlFoldToken(text: []const u8, token: []const u8) bool {
+    var has_non_ascii = false;
+    var match = text.len == token.len;
+    for (text, 0..) |b, i| {
+        if (b >= 0x80) {
+            has_non_ascii = true;
+            break;
+        }
+        if (match) {
+            const low = if (b >= 'A' and b <= 'Z') b + 32 else b;
+            if (low != token[i]) match = false;
+        }
+    }
+    if (!has_non_ascii) return match;
     return eqlFoldMode(text, token, .lower) or eqlFoldMode(text, token, .upper);
 }
 
@@ -329,30 +374,32 @@ pub fn validNumberSeparators(text: []const u8) bool {
     var prev_digit = false;
     var i: usize = 0;
     while (i < text.len) {
-        const len = firstCodepointLen(text[i..]);
-        if (len == 0) {
-            prev_digit = false;
+        const b = text[i];
+        if (b < 0x80) {
+            if (b == '_') {
+                if (!prev_digit) return false;
+                if (i + 1 >= text.len) return false;
+                const nb = text[i + 1];
+                if (nb < 0x80) {
+                    if (nb < '0' or nb > '9') return false;
+                } else {
+                    const nd = decodeAt(text, i + 1) orelse return false;
+                    if (decimalDigit(nd.cp) == null) return false;
+                }
+                prev_digit = false;
+            } else {
+                prev_digit = b >= '0' and b <= '9';
+            }
             i += 1;
             continue;
         }
-        const cp = std.unicode.utf8Decode(text[i..][0..len]) catch {
+        const d = decodeAt(text, i) orelse {
             prev_digit = false;
             i += 1;
             continue;
         };
-        if (cp == '_') {
-            if (!prev_digit) return false;
-            const next_at = i + len;
-            if (next_at >= text.len) return false;
-            const nlen = firstCodepointLen(text[next_at..]);
-            if (nlen == 0) return false;
-            const ncp = std.unicode.utf8Decode(text[next_at..][0..nlen]) catch return false;
-            if (decimalDigit(ncp) == null) return false;
-            prev_digit = false;
-        } else {
-            prev_digit = decimalDigit(cp) != null;
-        }
-        i += len;
+        prev_digit = decimalDigit(d.cp) != null;
+        i += d.len;
     }
     return true;
 }
@@ -374,14 +421,16 @@ const connector_punct_ranges = [_]Range2{ .{ .lo = 95, .hi = 95 }, .{ .lo = 8255
 /// True for `_` and every letter in `alpha_ranges`. Python's `str.isidentifier`
 /// also accepts letter numbers such as U+2160, which the table leaves out.
 pub fn isIdentifierStart(cp: u21) bool {
-    return cp == '_' or inRanges(&alpha_ranges, cp);
+    if (cp < 0x80) return cp == '_' or std.ascii.isAlphabetic(@intCast(cp));
+    return inRanges(&alpha_ranges, cp);
 }
 
 /// True for identifier-continue code points: identifier-start plus decimal
 /// digits, marks, connector punctuation (Pc), and the two
 /// Other_ID_Continue code points U+00B7/U+0387 (Python/XID continue set).
 pub fn isIdentifierContinue(cp: u21) bool {
-    return isIdentifierStart(cp) or inRanges(&decimal_digit_ranges, cp) or
+    if (cp < 0x80) return cp == '_' or std.ascii.isAlphanumeric(@intCast(cp));
+    return inRanges(&alpha_ranges, cp) or inRanges(&decimal_digit_ranges, cp) or
         inRanges(&mark_ranges, cp) or inRanges(&connector_punct_ranges, cp) or
         cp == 0xB7 or cp == 0x387;
 }
@@ -408,17 +457,43 @@ pub fn findWhere(text: []const u8, pred: *const fn (u21) bool) usize {
     return text.len;
 }
 
+fn isAsciiWhitespace(b: u8) bool {
+    return switch (b) {
+        ' ', '\t', '\n', '\r', 0x0B, 0x0C, 0x1C...0x1F => true,
+        else => false,
+    };
+}
+
 /// Trim Unicode whitespace (Python `str.strip()` units), so a NO-BREAK SPACE
 /// or IDEOGRAPHIC SPACE around a value is not kept as part of it. Invalid
 /// bytes are not whitespace and delimit the trim.
 pub fn trim(text: []const u8) []const u8 {
-    return trimEnd(trimStartWhere(text, isWhitespace));
+    var start: usize = 0;
+    while (start < text.len) {
+        const b = text[start];
+        if (b < 0x80) {
+            if (!isAsciiWhitespace(b)) break;
+            start += 1;
+            continue;
+        }
+        const d = decodeAt(text, start) orelse break;
+        if (!isWhitespace(d.cp)) break;
+        start += d.len;
+    }
+    return trimEnd(text[start..]);
 }
 
 /// `trim` for the end of the text only.
 pub fn trimEnd(text: []const u8) []const u8 {
     var end = text.len;
-    while (prevCodepoint(text, end)) |prev| {
+    while (end > 0) {
+        const b = text[end - 1];
+        if (b < 0x80) {
+            if (!isAsciiWhitespace(b)) break;
+            end -= 1;
+            continue;
+        }
+        const prev = prevCodepoint(text, end) orelse break;
         if (!isWhitespace(prev.cp)) break;
         end = prev.start;
     }
@@ -432,6 +507,11 @@ pub fn truncateUtf8(text: []const u8, max_bytes: usize) []const u8 {
     var boundary: usize = 0;
     var i: usize = 0;
     while (i < end) {
+        if (text[i] < 0x80) {
+            i += 1;
+            boundary = i;
+            continue;
+        }
         const decoded = decodeAt(text, i) orelse return text[0..i];
         i += decoded.len;
         if (i <= end) boundary = i;
@@ -445,19 +525,26 @@ pub fn truncateUtf8(text: []const u8, max_bytes: usize) []const u8 {
 /// U+FF10..U+FF19). Non-Nd numerics (superscripts, fractions) are not
 /// digits for these parsers and return null.
 pub fn decimalDigit(cp: u21) ?u8 {
+    if (cp < 0x80) return if (cp >= '0' and cp <= '9') @intCast(cp - '0') else null;
+    if (cp < 0x660) return null;
     const blocks = [_]u21{
-        0x30,    0x660,   0x6F0,   0x7C0,   0x966,   0x9E6,   0xA66,   0xAE6,   0xB66,   0xBE6,
-        0xC66,   0xCE6,   0xD66,   0xDE6,   0xE50,   0xED0,   0xF20,   0x1040,  0x1090,  0x17E0,
-        0x1810,  0x1946,  0x19D0,  0x1A80,  0x1A90,  0x1B50,  0x1BB0,  0x1C40,  0x1C50,  0xA620,
-        0xA8D0,  0xA900,  0xA9D0,  0xA9F0,  0xAA50,  0xABF0,  0xFF10,  0x104A0, 0x10D30, 0x11066,
-        0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0, 0x11650, 0x116C0, 0x11730, 0x118E0,
-        0x11950, 0x11C50, 0x11D50, 0x11DA0, 0x11F50, 0x16A60, 0x16AC0, 0x16B50, 0x1D7CE, 0x1D7D8,
-        0x1D7E2, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E950, 0x1FBF0,
+        0x660,   0x6F0,   0x7C0,   0x966,   0x9E6,   0xA66,   0xAE6,   0xB66,   0xBE6,   0xC66,
+        0xCE6,   0xD66,   0xDE6,   0xE50,   0xED0,   0xF20,   0x1040,  0x1090,  0x17E0,  0x1810,
+        0x1946,  0x19D0,  0x1A80,  0x1A90,  0x1B50,  0x1BB0,  0x1C40,  0x1C50,  0xA620,  0xA8D0,
+        0xA900,  0xA9D0,  0xA9F0,  0xAA50,  0xABF0,  0xFF10,  0x104A0, 0x10D30, 0x11066, 0x110F0,
+        0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0, 0x11650, 0x116C0, 0x11730, 0x118E0, 0x11950,
+        0x11C50, 0x11D50, 0x11DA0, 0x11F50, 0x16A60, 0x16AC0, 0x16B50, 0x1D7CE, 0x1D7D8, 0x1D7E2,
+        0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E950, 0x1FBF0,
     };
-    for (blocks) |lo| {
-        if (cp >= lo and cp < lo + 10) return @intCast(cp - lo);
+    var lo: usize = 0;
+    var hi: usize = blocks.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (blocks[mid] <= cp) lo = mid + 1 else hi = mid;
     }
-    return null;
+    if (lo == 0) return null;
+    const base = blocks[lo - 1];
+    return if (cp < base + 10) @intCast(cp - base) else null;
 }
 
 /// Normalize Python numeric string into `out` (`>= text.len`): maps Unicode
@@ -465,29 +552,32 @@ pub fn decimalDigit(cp: u21) ?u8 {
 /// leaves ASCII `.`/`e`/signs. Returns null if already ASCII or containing
 /// disallowed non-ASCII (caller falls back to original slice).
 pub fn asciiDigits(text: []const u8, out: []u8) ?[]const u8 {
+    var needs_work = false;
+    for (text) |b| {
+        if (b == '_' or b >= 0x80) {
+            needs_work = true;
+            break;
+        }
+    }
+    if (!needs_work) return null;
     var written: usize = 0;
     var i: usize = 0;
-    var changed = false;
     while (i < text.len) {
-        const decoded = decodeAt(text, i) orelse return null;
-        i += decoded.len;
-        const cp = decoded.cp;
-        if (cp < 0x80) {
-            if (cp == '_') {
-                changed = true;
-                continue;
-            }
-            out[written] = @intCast(cp);
+        const b = text[i];
+        if (b < 0x80) {
+            i += 1;
+            if (b == '_') continue;
+            out[written] = b;
             written += 1;
             continue;
         }
-        changed = true;
-        if (decimalDigit(cp)) |d| {
+        const decoded = decodeAt(text, i) orelse return null;
+        i += decoded.len;
+        if (decimalDigit(decoded.cp)) |d| {
             out[written] = '0' + d;
             written += 1;
         } else return null;
     }
-    if (!changed) return null;
     return out[0..written];
 }
 

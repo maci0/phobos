@@ -184,6 +184,16 @@ fn parseIntLong(t: []const u8) Error!i64 {
 }
 
 fn parseFloat(s: []const u8) Error!f64 {
+    if (s.len > 0) {
+        var plain = true;
+        for (s) |b| {
+            if (!((b >= '0' and b <= '9') or b == '.' or b == '-' or b == '+' or b == 'e' or b == 'E')) {
+                plain = false;
+                break;
+            }
+        }
+        if (plain) return std.fmt.parseFloat(f64, s) catch error.InvalidParams;
+    }
     const t = unicode_case.trim(s);
     try validateSeparators(t);
     if (std.mem.findAny(u8, t, "xX") != null) return error.InvalidParams;
