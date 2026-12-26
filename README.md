@@ -34,7 +34,7 @@ Moonraker is ~36,000 lines of Python/asyncio; phobos is Zig 0.17, statically lin
 
 ## Status
 
-Latest release: [v0.15.1](docs/releases/v0.15.1.md).
+Latest release: [v0.16.0](docs/releases/v0.16.0.md).
 
 Automated checks match registered endpoint, JSON-RPC method, and notification names against Moonraker `73e8d797660c` (does not prove behavioral parity; known differences in [coverage table](docs/api/API_COVERAGE.md) and [TODO.md](TODO.md)).
 
@@ -80,28 +80,28 @@ On other models, verify CPU, kernel, and firmware yourself. Camera, parking, and
 
 ### Download the AD5M binary
 
-AD5M / 5M Pro guides use Cortex-A7 `phobos-v0.15.1-arm-linux-musleabihf` (other CPUs: [BUILDS.md](docs/BUILDS.md)). SQLite is bundled; neither Zig nor Python is needed on the printer. Timelapse requires FFmpeg ([TIMELAPSE.md](docs/TIMELAPSE.md)).
+AD5M / 5M Pro guides use Cortex-A7 `phobos-v0.16.0-arm-linux-musleabihf` (other CPUs: [BUILDS.md](docs/BUILDS.md)). SQLite is bundled; neither Zig nor Python is needed on the printer. Timelapse requires FFmpeg ([TIMELAPSE.md](docs/TIMELAPSE.md)).
 
 Download and verify on your workstation, then copy to persistent storage on the printer (`/tmp` is a small RAM filesystem):
 
 ```sh
-mkdir -p ~/phobos-v0.15.1 &&
-cd ~/phobos-v0.15.1 &&
-curl -fLO https://github.com/maci0/phobos/releases/download/v0.15.1/phobos-v0.15.1-arm-linux-musleabihf &&
-curl -fLO https://github.com/maci0/phobos/releases/download/v0.15.1/SHA256SUMS &&
-grep '  phobos-v0.15.1-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
+mkdir -p ~/phobos-v0.16.0 &&
+cd ~/phobos-v0.16.0 &&
+curl -fLO https://github.com/maci0/phobos/releases/download/v0.16.0/phobos-v0.16.0-arm-linux-musleabihf &&
+curl -fLO https://github.com/maci0/phobos/releases/download/v0.16.0/SHA256SUMS &&
+grep '  phobos-v0.16.0-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
 ```
 
 macOS/BSD (`shasum` instead of `sha256sum`):
 
 ```sh
-grep '  phobos-v0.15.1-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -
+grep '  phobos-v0.16.0-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -
 ```
 
 `SHA256SUMS` checks integrity only; verify CI build provenance with `gh`:
 
 ```sh
-gh attestation verify phobos-v0.15.1-arm-linux-musleabihf --repo maci0/phobos
+gh attestation verify phobos-v0.16.0-arm-linux-musleabihf --repo maci0/phobos
 gh attestation verify SHA256SUMS --repo maci0/phobos
 ```
 
@@ -122,8 +122,8 @@ phobos runs with `--compat forge-x` inside `/data/.mod/.forge-x` (Forge-X's chro
 From your [verified download](#download-the-ad5m-binary) directory, copy to the printer (if using the release ZIP unpacked in `/data/phobos`, skip copying and use `/data/phobos/phobos` below):
 
 ```sh
-cat phobos-v0.15.1-arm-linux-musleabihf | ssh root@192.168.0.150 \
-  'test ! -e /data/phobos-v0.15.1 && cat > /data/phobos-v0.15.1.new && chmod 755 /data/phobos-v0.15.1.new && mv /data/phobos-v0.15.1.new /data/phobos-v0.15.1'
+cat phobos-v0.16.0-arm-linux-musleabihf | ssh root@192.168.0.150 \
+  'test ! -e /data/phobos-v0.16.0 && cat > /data/phobos-v0.16.0.new && chmod 755 /data/phobos-v0.16.0.new && mv /data/phobos-v0.16.0.new /data/phobos-v0.16.0'
 ```
 
 Wait until printing/calibration stops and heater targets are zero, then stop the running server (phobos exits with `AddressInUse` if port 7125 is occupied):
@@ -143,7 +143,7 @@ Never run two servers against one database.
 Start phobos in the foreground over SSH:
 
 ```sh
-chroot /data/.mod/.forge-x /data/phobos-v0.15.1 \
+chroot /data/.mod/.forge-x /data/phobos-v0.16.0 \
   --compat forge-x -d /root/printer_data
 ```
 
@@ -153,7 +153,7 @@ Optional background launcher `/data/phobos-run.sh`:
 
 ```sh
 #!/bin/sh
-exec /data/phobos-v0.15.1 --compat forge-x -d /root/printer_data >> /data/logFiles/phobos.log 2>&1
+exec /data/phobos-v0.16.0 --compat forge-x -d /root/printer_data >> /data/logFiles/phobos.log 2>&1
 ```
 
 Stop foreground phobos, then launch until reboot with `nohup chroot /data/.mod/.forge-x /data/phobos-run.sh </dev/null >/data/phobos-start.log 2>&1 &` (or use [Start phobos at boot](#start-phobos-at-boot)).
@@ -169,7 +169,7 @@ Forge-X runs executable `S*` scripts in the chroot's `/etc/init.d`. Outside the 
 ```sh
 #!/bin/sh
 PID_FILE=/run/phobos.pid
-DAEMON=/data/phobos-v0.15.1
+DAEMON=/data/phobos-v0.16.0
 
 case "$1" in
   start)
@@ -217,10 +217,10 @@ Wait until idle with zero heater targets. Keep Moonraker running on 7125; the tr
 After [downloading and verifying](#download-the-ad5m-binary), check free disk space and copy into persistent storage inside the chroot (not `/tmp`):
 
 ```sh
-cat phobos-v0.15.1-arm-linux-musleabihf | ssh root@192.168.0.150 '
+cat phobos-v0.16.0-arm-linux-musleabihf | ssh root@192.168.0.150 '
   set -eu
   case "$(uname -m)" in armv7l) ;; *) echo "AD5M ARMv7 required" >&2; exit 1 ;; esac
-  trial=/data/.mod/.zmod/root/phobos-trial-v0.15.1
+  trial=/data/.mod/.zmod/root/phobos-trial-v0.16.0
   test -x /data/.mod/.zmod/bin/sh
   test ! -e "$trial"
   mkdir -m 700 "$trial"
@@ -233,7 +233,7 @@ Over SSH on the printer, write a private config and run in the foreground:
 
 ```sh
 zmod_root=/data/.mod/.zmod
-trial=/root/phobos-trial-v0.15.1
+trial=/root/phobos-trial-v0.16.0
 cat > "$zmod_root$trial/probe.cfg" <<'CFG'
 [server]
 host: 127.0.0.1
@@ -247,7 +247,7 @@ file_system_observer: none
 trusted_clients: 127.0.0.1
 
 [database]
-path: /root/phobos-trial-v0.15.1/database/moonraker-sql.db
+path: /root/phobos-trial-v0.16.0/database/moonraker-sql.db
 CFG
 chroot "$zmod_root" "$trial/phobos" --compat moonraker \
   -c "$trial/probe.cfg" -d "$trial"
@@ -273,7 +273,7 @@ scripts/build-release.sh --output .scratch/ad5x-build ad5x-mipsel
 scripts/build-release.sh --verify-only --output .scratch/ad5x-build ad5x-mipsel
 ```
 
-Produces `.scratch/ad5x-build/phobos-v0.15.1-mipsel-linux-musleabihf`, `SHA256SUMS`, and `profiles.tsv` (also shipped in releases as binary + Moonraker ZIP). Direct Zig command and verification scope: [BUILDS.md#ad5x-mips](docs/BUILDS.md#ad5x-mips).
+Produces `.scratch/ad5x-build/phobos-v0.16.0-mipsel-linux-musleabihf`, `SHA256SUMS`, and `profiles.tsv` (also shipped in releases as binary + Moonraker ZIP). Direct Zig command and verification scope: [BUILDS.md#ad5x-mips](docs/BUILDS.md#ad5x-mips).
 
 Untested on AD5X hardware; all Z-Mod gaps above apply. AD5X chroot is `/usr/data/.mod/.zmod` (AD5M paths/ARM binary do not apply). Do not replace Moonraker, boot services, or live DB until an isolated AD5X trial passes.
 
