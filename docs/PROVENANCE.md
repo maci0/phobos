@@ -4068,3 +4068,14 @@ Decision: maintainer, who wants the check kept and this user's setup to work wit
 
 Decision: maintainer, so that users behind a reverse proxy get the fix. The tag follows once the whole CI has passed
 on this commit and its x86-64 file has been tried behind Caddy with a browser.
+
+## 2026-12-26: v0.15.1 behind Caddy, and what the check does not stop
+
+The x86-64 file of the CI run for `e6ebfc3` was tried behind Caddy 2.11.9 with Chromium. Upload, reading back and
+deletion worked from `fluidd.example.com` to `moonraker.example.com`, from `fluidd.lan` to `moonraker.lan`, under one
+name, and with a replaced `Host`. A foreign website got 403 for upload and deletion.
+
+With `cors_domains: *` and every address trusted, the same website could open the WebSocket, write to the database and
+send G-code (which failed only because no Klipper was connected). Moonraker allows this too. The entry above and the
+notes of v0.14.8, "Websites on other hosts still cannot change anything", hold only for HTTP requests. README and the
+notes of v0.15.1 now say so.

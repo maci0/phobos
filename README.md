@@ -461,6 +461,10 @@ Since v0.15.1 neither is needed in these cases:
 - `cors_domains` is `*`, and the name of the interface ends in `.lan`, `.local`, `.home`, `.home.arpa`,
   `.internal` or `.localdomain`.
 
+As in Moonraker, `*` also lets every website open a WebSocket. If `trusted_clients` trusts your
+computer, such a website can send commands to the printer. To prevent that, name the interface
+instead of `*`.
+
 ## Architecture
 
 phobos uses `std.Io.net` on the `std.Io.Threaded` backend, the only standard I/O backend available on

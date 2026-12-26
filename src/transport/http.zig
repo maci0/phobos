@@ -814,7 +814,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
                         path,
                         creds.origin orelse "",
                         creds.host orelse "",
-                        if (wildcard_only) " (a wildcard in cors_domains does not let other websites change things; if this is your web interface, add its Origin to cors_domains)" else "",
+                        if (wildcard_only) " (a wildcard in cors_domains does not allow this to other websites; if this is your web interface, add its Origin to cors_domains)" else "",
                     });
                     return refuseRequest(io, &req, alloc, headers, .forbidden, "Cross origin requests not allowed", target, creds, started_ns);
                 }
