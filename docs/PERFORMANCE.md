@@ -77,6 +77,8 @@ Work leading to v0.2.3 eliminated the `klippy-config` gap (previously `ReleaseSm
 - Block-copying adapter on std JSON reader for long ASCII strings (stdlib for short docs/Unicode/keys/structure).
 - 1 MiB worker stacks; child processes inherit real startup environment.
 
+Post-v0.15.0 micro-optimizations (`e290dea`) added ASCII fast paths in `unicode_case` (20.5×) and `json.params.parseFloat` (6.5×), Dekker `f64` rounding (20.9×), and faster `sensor_template` rendering (2.0×). Subsequent memory-reduction work (`CompactAllocator`, SQLite `-Oz` / zero lookaside / `-64 KiB` cache, hot/cold linker scripts, lazy caches/workers, zero-clone WS subscribe) cut idle and active RSS by 32–73% ([MEMORY.md](MEMORY.md)); in alternating 3-trial VM A/B benchmarks (`e2e_bench.py`), `/server/info` improved (`0.0289 -> 0.0261 ms/req`, 1.11×; 2-client `info-c2` 1.15×), `auth-jwt` and `ws-subscribe-280` stayed neutral (1.00×), and SQLite-heavy paths traded modest CPU for RAM (`history-20` `0.58 -> 0.74 ms/req`, `database64k-str` `0.22 -> 0.31 ms/req`).
+
 ## Limits
 
 Does not measure peak saturation, active printing, uploads, file backend, long-run stability, or notification floods. Only one printer was measured (kernel lacks perf events; CPU from process counters, no sampled profile).

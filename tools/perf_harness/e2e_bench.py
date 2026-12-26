@@ -149,7 +149,7 @@ def binary_info(bin_path: Path) -> dict[str, Any]:
     }
     size_bin = shutil.which("size")
     if size_bin:
-        res = subprocess.run(  # noqa: S603
+        res = subprocess.run(
             [size_bin, str(bin_path)],
             capture_output=True,
             text=True,
@@ -417,7 +417,7 @@ class WsClient:
 def start_klippy_stub(
     repo_root: Path, sock_path: Path, macros: int
 ) -> subprocess.Popen[bytes]:
-    proc = subprocess.Popen(  # noqa: S603
+    proc = subprocess.Popen(
         [
             sys.executable,
             str(repo_root / "tools/perf_harness/klippy_stub.py"),
@@ -735,7 +735,7 @@ def run_trial(
 
         # 1. Measure --version CLI startup
         t_v0 = time.perf_counter()
-        subprocess.run(  # noqa: S603
+        subprocess.run(
             [str(bin_path), "--version"], check=True, stdout=subprocess.DEVNULL
         )
         cli_ms = (time.perf_counter() - t_v0) * 1000.0
@@ -746,9 +746,7 @@ def run_trial(
             cmd = ["taskset", "-c", "0,1", *cmd]
 
         t_boot0 = time.perf_counter()
-        proc = subprocess.Popen(  # noqa: S603
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
-        )
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             wait_server_ready(port)
             boot_ms = (time.perf_counter() - t_boot0) * 1000.0
@@ -1075,7 +1073,7 @@ def main(argv: list[str] | None = None) -> int:
             stub.wait(timeout=5)
 
     git_bin = shutil.which("git") or "git"
-    git_rev = subprocess.check_output(  # noqa: S603
+    git_rev = subprocess.check_output(
         [git_bin, "rev-parse", "--short", "HEAD"], text=True, cwd=repo_root
     ).strip()
     report: dict[str, Any] = {

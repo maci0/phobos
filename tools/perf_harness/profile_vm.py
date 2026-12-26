@@ -260,7 +260,7 @@ interval:ms:{int(duration_s * 1000)} {{
     exit();
 }}
 """
-    res = subprocess.run(  # noqa: S603
+    res = subprocess.run(
         [sudo, bpf, "-e", script],
         capture_output=True,
         text=True,
@@ -313,7 +313,7 @@ def _capture_perf(
     )
     t.start()
     time.sleep(0.2)
-    rec = subprocess.run(  # noqa: S603
+    rec = subprocess.run(
         [
             sudo_bin,
             perf_bin,
@@ -339,7 +339,7 @@ def _capture_perf(
     t.join()
     if rec.returncode != 0:
         return {"available": False, "stderr": rec.stderr[-500:]}
-    scr = subprocess.run(  # noqa: S603
+    scr = subprocess.run(
         [sudo_bin, perf_bin, "script", "-i", str(perf_data)],
         capture_output=True,
         text=True,
@@ -414,7 +414,7 @@ def main(argv: list[str] | None = None) -> int:
         stub = e2e_bench.start_klippy_stub(repo_root, klippy_sock, 145)
         port = e2e_bench.free_port()
         cfg = e2e_bench.write_config(data_dir, port, klippy_sock)
-        proc = subprocess.Popen(  # noqa: S603
+        proc = subprocess.Popen(
             [str(args.bin.resolve()), "-d", str(data_dir), "-c", str(cfg)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
