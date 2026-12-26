@@ -94,8 +94,12 @@ choose_at_boot() {
 }
 
 write_service() {
-    # A script that already starts this program may have changes of the owner.
-    if grep -q "^DAEMON=$DATA/phobos/phobos\$" "$SERVICE" 2>/dev/null; then return 0; fi
+    # A script that already starts this program may have changes of the owner,
+    # unless it is exactly the one that this installer wrote until v0.16.0.
+    if grep -q "^DAEMON=$DATA/phobos/phobos\$" "$SERVICE" 2>/dev/null; then
+        sum=$(sed "s#^DAEMON=.*#DAEMON=/data/phobos/phobos#" "$SERVICE" | sha256sum)
+        [ "${sum%% *}" = cdf0ccbe560b8cb1ce6b19c7e6b0a31d24d0f312e61d5d95a133b70690569ea2 ] || return 0
+    fi
     mkdir -p "$FX/etc/init.d"
     cat >"$SERVICE.new" <<EOF
 #!/bin/sh

@@ -180,6 +180,32 @@ def test_updates_phobos_and_keeps_the_changes_of_the_owner(printer: Printer) -> 
     assert "# old" in (printer.backups()[0] / "phobos").read_text()
 
 
+@pytest.mark.parametrize("log", ["phobos.log", "other.log"])
+def test_updates_only_an_unchanged_service_script(printer: Printer, log: str) -> None:
+    earlier = f"""#!/bin/sh
+PID_FILE=/run/phobos.pid
+DAEMON={printer.program}
+
+case "$1" in
+  start)
+    /usr/sbin/start-stop-daemon -S -o -b -m -p "$PID_FILE" -x "$DAEMON" \\
+      -O /data/logFiles/{log} -- --compat forge-x -d /root/printer_data
+    ;;
+  stop)
+    /usr/sbin/start-stop-daemon -K -o -p "$PID_FILE" -x "$DAEMON" || exit 1
+    rm -f "$PID_FILE"
+    ;;
+  *) exit 1 ;;
+esac
+"""
+    printer.old_phobos()
+    printer.write(printer.service, earlier)
+    assert printer.run().returncode == 0
+    replaced = printer.service.read_text() != earlier
+    assert replaced == (log == "phobos.log")
+    assert ("should_start()" in printer.service.read_text()) == replaced
+
+
 def test_older_forge_x_has_another_setting(printer: Printer) -> None:
     printer.start("moonraker")
     printer.write(printer.forge_x / "opt/config/mod/mod_params.json", "{}")

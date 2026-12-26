@@ -4151,3 +4151,18 @@ Changes:
 Verification:
 - Live read-only AD5M (`192.168.0.150`, Forge-X `1.4.2-16-gef6988b8`, `moonraker_api = 'DISABLED'`, BusyBox v1.37.0 chroot): verified `/server/info` (`klippy_state: "ready"`, no failed components/warnings), `/server/webcams/list` (`4gx_camera`), `/machine/timelapse/lastframeinfo`, `/machine/update/status`, `/opt/config/mod/mod_params.json`, `zconf.sh` output, `wc -c`, and `start-stop-daemon -K -t -q` flags. No production files were modified; no motion, heat, restart, or print occurred.
 - Automated suites: full Debug Zig tests (`scripts/test.sh Debug`), `tools/coverage.sh` (upstream + Forge-X 100%), `shellcheck site/install.sh`, `biome lint --error-on-warnings site`, `mark.py --check`, `ruff`/`black`, and `pytest` (`tools/site/tests`, `tools/release/tests`, including mock-root `S90phobos` mode-gate/rotation/exit-wait test). Live ZIP self-update and reboot-mode switching on hardware were not executed.
+
+## 2026-12-27: installer replaces the old Forge-X boot script; printer test
+
+The maintainer left the open printer test to the implementer. It showed that `site/install.sh` never updated an existing `S90phobos`, so an updated printer kept the boot script without the `moonraker_api` check.
+
+Change: `write_service` in `site/install.sh` replaces a script that is byte-identical to the one it wrote until v0.16.0 (compared by SHA-256, with the `DAEMON` path normalized) and keeps one that the owner changed. `test_updates_only_an_unchanged_service_script` covers both cases.
+
+Verification on the AD5M (`192.168.0.150`, Forge-X, idle, heaters off, `moonraker_api = 'DISABLED'`):
+
+- The changed installer updated v0.15.1 to v0.16.0 and replaced the boot script.
+- `start` while running keeps the process. `restart` and `try-restart` replace it, and the API reports Klipper `ready` afterwards. `stop` ends it, closes port 7125, and removes the PID file. `try-restart` and `stop` while stopped do nothing and return 0.
+- A temporary copy of the script with its own settings file does not start phobos for `MOONRAKER` or with no setting, and does for `USER_DEFINED`, `DISABLED`, and `disable_moonraker = 1` alone.
+- After one reboot phobos started by itself and Klipper was `ready` after 48 s, with no failed components. `moonraker_api` was unchanged.
+
+Not tested: the self-restart after a ZIP update of phobos, which v0.16.0 does not contain, and log rotation on the printer.
