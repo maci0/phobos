@@ -3990,3 +3990,10 @@ A Chromium browser opened the web interfaces as `http://kunos.local` and saved
 
 `user.cfg` was restored afterwards. Resident memory was 9,476 kB, at most 10,496 kB. Heating, motion
 and printing were not tested.
+
+## 2026-12-26: release 0.15.0
+
+Decision: maintainer, who asked for a cleanup and a minor release. There was no branch or worktree
+left to merge. The program is the one of v0.14.8 with a new version number. The whole CI had passed on
+the commit before (`950eae8`). Caches and two leftover journal files of a test database were removed
+from the checkout. The printer keeps v0.14.8.
