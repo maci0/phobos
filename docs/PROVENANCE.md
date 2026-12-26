@@ -4096,3 +4096,9 @@ The WebSocket was to follow the same rule in a later version. The maintainer dro
 Source: the maintainer passed on the report of a user. The printer model, the file and the length of the print are not
 known, and there is no log. The notes of v0.14.8, v0.15.0 and v0.15.1 say that no version after v0.13.2 has printed.
 That holds only for our own AD5M. The published notes were not changed.
+
+## 2026-12-26: release notes corrected about printing
+
+Decision: maintainer. The notes of v0.14.7, v0.14.8, v0.15.0 and v0.15.1 now say that a user reported a print with
+v0.14.7, and that our own printer has not printed with a version after v0.13.2. Only this sentence changed, here and in
+the published releases. Tags and files are the same. This replaces "The published notes were not changed" above.
