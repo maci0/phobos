@@ -715,8 +715,10 @@ pub const Dispatcher = struct {
     /// One request object. Null means no reply (a response object, or a
     /// successful request without an id).
     fn processObject(self: *Dispatcher, caller: Caller, obj: std.json.ObjectMap, alloc: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
-        // Everything except the returned bytes is freed on return.
-        var handler_arena = std.heap.ArenaAllocator.init(alloc);
+        // Everything except the returned bytes is freed on return. Back the
+        // scratch arena with `self.alloc` rather than `alloc` (often a caller
+        // arena) so large raw replies do not force the caller arena to double.
+        var handler_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer handler_arena.deinit();
         const handler_alloc = handler_arena.allocator();
 

@@ -17,6 +17,7 @@ const util_alloc = @import("../util/alloc.zig");
 const webreq = @import("../json/params.zig");
 const error_text = @import("../util/error_text.zig");
 const jv = @import("../json/value.zig");
+const raw_scan = @import("../json/raw_scan.zig");
 const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
 const notify = @import("../server/notify.zig");
@@ -549,6 +550,9 @@ pub const HistoryCtx = struct {
     /// On startup, mark any stale "in_progress" jobs as "interrupted".
     /// Mirrors Moonraker's component_init interrupted-job detection.
     pub fn markInterruptedJobs(self: *HistoryCtx) !void {
+        if (try self.store.hasInProgressHistoryJobs()) |has_any| {
+            if (!has_any) return;
+        }
         var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -670,7 +674,35 @@ pub const HistoryCtx = struct {
         if (files.len == 0) return;
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
-        const all = if (files.len == 1) null else try self.store.readWhole(scratch.allocator(), ns_file_metadata);
+        const sa = scratch.allocator();
+        if (files.len > 1) {
+            if (try self.store.getFileMetadataJobs(sa)) |rows| {
+                if (rows.len == 0) return;
+                if (rows.len <= 8) {
+                    for (files) |*file| {
+                        if (file.filename.len == 0) continue;
+                        for (rows) |row| {
+                            if (row.modified == file.modified and std.mem.eql(u8, row.filename, file.filename)) {
+                                file.job = .{ .start_time = row.start_time, .job_id = try alloc.dupe(u8, row.job_id) };
+                                break;
+                            }
+                        }
+                    }
+                    return;
+                }
+                var by_name: std.StringHashMapUnmanaged(ds.FileMetadataJob) = .empty;
+                try by_name.ensureTotalCapacity(sa, @intCast(rows.len));
+                for (rows) |row| by_name.putAssumeCapacity(row.filename, row);
+                for (files) |*file| {
+                    if (file.filename.len == 0) continue;
+                    const row = by_name.get(file.filename) orelse continue;
+                    if (row.modified != file.modified) continue;
+                    file.job = .{ .start_time = row.start_time, .job_id = try alloc.dupe(u8, row.job_id) };
+                }
+                return;
+            }
+        }
+        const all = if (files.len == 1) null else try self.store.readWhole(sa, ns_file_metadata);
         for (files) |*file| {
             if (file.filename.len == 0) continue;
             const record = (if (all) |records| records.object.get(file.filename) else blk: {
@@ -990,8 +1022,169 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     return .{ .object = obj };
 }
 
-/// Raw-JSON fast path for GET /server/history/list.
+/// Parse list query arguments shared by `handleList` and `handleListRaw`.
+const ListArgs = struct {
+    limit: i64,
+    start: i64,
+    since: f64,
+    before: f64,
+    ascending: bool,
+};
+
+fn parseListArgs(params: std.json.Value, alloc: std.mem.Allocator) !ListArgs {
+    const limit = (try webreq.optional(i64, params, "limit")) orelse 50;
+    const start = (try webreq.optional(i64, params, "start")) orelse 0;
+    const since = (try webreq.optional(f64, params, "since")) orelse -1.0;
+    const before = (try webreq.optional(f64, params, "before")) orelse -1.0;
+    if (!std.math.isFinite(since) or !std.math.isFinite(before))
+        return error_text.fail(error.InvalidParams, "The 'since' and 'before' arguments must be finite", .{});
+    const order_str_raw = (try webreq.optional([]const u8, params, "order")) orelse "desc";
+    const ascending = if (std.ascii.eqlIgnoreCase(order_str_raw, "ASC"))
+        true
+    else if (std.ascii.eqlIgnoreCase(order_str_raw, "DESC"))
+        false
+    else blk: {
+        const order = try unicode_case.upper(alloc, order_str_raw);
+        defer alloc.free(order);
+        if (std.mem.eql(u8, order, "ASC")) break :blk true;
+        if (std.mem.eql(u8, order, "DESC")) break :blk false;
+        return error_text.fail(error.InvalidParams, "Invalid `order` value: {s}", .{order});
+    };
+    return .{ .limit = limit, .start = start, .since = since, .before = before, .ascending = ascending };
+}
+
+fn checkFileExists(c: *const HistoryCtx, alloc: std.mem.Allocator, filename: []const u8, printed: ?f64, modified_cache: *std.StringHashMapUnmanaged(?f64)) !bool {
+    const files = c.files orelse return false;
+    const gop = try modified_cache.getOrPut(alloc, filename);
+    if (!gop.found_existing) gop.value_ptr.* = files.modified(files.ctx, filename);
+    return if (gop.value_ptr.*) |now| std.math.approxEqRel(f64, now, printed orelse now, 1e-9) else false;
+}
+
+fn writeJsonFloat(w: *std.Io.Writer, val: f64) std.Io.Writer.Error!void {
+    if (!std.math.isFinite(val)) return w.writeAll("null");
+    var jw: std.json.Stringify = .{ .writer = w };
+    try jw.write(val);
+}
+
+/// Zero-DOM raw-JSON fast path for GET /server/history/list.
 pub fn handleListRaw(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!registry.RawReply {
+    const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
+    const args = try parseListArgs(params, alloc);
+    const raw_page = try c.store.getHistoryPageRaw(alloc, .{
+        .limit = args.limit,
+        .start = args.start,
+        .ascending = args.ascending,
+        .since = args.since,
+        .before = args.before,
+    });
+    switch (raw_page) {
+        .rows => |rows| {
+            if (rows.len == 0) {
+                return .{ .raw_cached = .{
+                    .json = "{\"count\":0,\"jobs\":[]}",
+                    .http = "{\"result\":{\"count\":0,\"jobs\":[]}}",
+                } };
+            }
+            var modified_cache: std.StringHashMapUnmanaged(?f64) = .empty;
+            defer modified_cache.deinit(alloc);
+            var est: usize = 64;
+            for (rows) |r| est += r.filename.len + r.metadata_json.len + r.auxiliary_data_json.len + 220;
+            var out: std.Io.Writer.Allocating = try .initCapacity(alloc, est);
+            errdefer out.deinit();
+            const w = &out.writer;
+            w.print("{{\"result\":{{\"count\":{d},\"jobs\":[", .{rows.len}) catch return error.OutOfMemory;
+            for (rows, 0..) |r, idx| {
+                if (idx > 0) w.writeByte(',') catch return error.OutOfMemory;
+                const printed = raw_scan.findNumericField(r.metadata_json, "modified");
+                const exists = try checkFileExists(c, alloc, r.filename, printed, &modified_cache);
+                w.writeAll("{\"job_id\":\"") catch return error.OutOfMemory;
+                w.writeAll(r.job_id) catch return error.OutOfMemory;
+                w.writeAll("\",\"exists\":") catch return error.OutOfMemory;
+                w.writeAll(if (exists) "true" else "false") catch return error.OutOfMemory;
+                w.writeAll(",\"end_time\":") catch return error.OutOfMemory;
+                if (r.end_time) |et| writeJsonFloat(w, et) catch return error.OutOfMemory else w.writeAll("null") catch return error.OutOfMemory;
+                w.writeAll(",\"filament_used\":") catch return error.OutOfMemory;
+                writeJsonFloat(w, r.filament_used) catch return error.OutOfMemory;
+                w.writeAll(",\"filename\":") catch return error.OutOfMemory;
+                jv.writeJsonString(w, r.filename) catch return error.OutOfMemory;
+                w.writeAll(",\"metadata\":") catch return error.OutOfMemory;
+                w.writeAll(r.metadata_json) catch return error.OutOfMemory;
+                w.writeAll(",\"print_duration\":") catch return error.OutOfMemory;
+                writeJsonFloat(w, r.print_duration) catch return error.OutOfMemory;
+                w.writeAll(",\"status\":") catch return error.OutOfMemory;
+                jv.writeJsonString(w, r.status) catch return error.OutOfMemory;
+                w.writeAll(",\"start_time\":") catch return error.OutOfMemory;
+                writeJsonFloat(w, r.start_time) catch return error.OutOfMemory;
+                w.writeAll(",\"total_duration\":") catch return error.OutOfMemory;
+                writeJsonFloat(w, r.total_duration) catch return error.OutOfMemory;
+                w.writeAll(",\"auxiliary_data\":") catch return error.OutOfMemory;
+                w.writeAll(r.auxiliary_data_json) catch return error.OutOfMemory;
+                w.writeAll(",\"user\":") catch return error.OutOfMemory;
+                jv.writeJsonString(w, r.user) catch return error.OutOfMemory;
+                w.writeByte('}') catch return error.OutOfMemory;
+            }
+            w.writeAll("]}}") catch return error.OutOfMemory;
+            return .{ .raw_wrapped = try out.toOwnedSlice() };
+        },
+        .kv => |kv_jobs| {
+            if (kv_jobs.len == 0) {
+                return .{ .raw_cached = .{
+                    .json = "{\"count\":0,\"jobs\":[]}",
+                    .http = "{\"result\":{\"count\":0,\"jobs\":[]}}",
+                } };
+            }
+            var modified_cache: std.StringHashMapUnmanaged(?f64) = .empty;
+            defer modified_cache.deinit(alloc);
+            var est: usize = 64;
+            for (kv_jobs) |j| est += j.raw_json.len + 64;
+            var out: std.Io.Writer.Allocating = try .initCapacity(alloc, est);
+            errdefer out.deinit();
+            const w = &out.writer;
+            w.print("{{\"result\":{{\"count\":{d},\"jobs\":[", .{kv_jobs.len}) catch return error.OutOfMemory;
+            kv_loop: for (kv_jobs, 0..) |job, idx| {
+                if (idx > 0) w.writeByte(',') catch return error.OutOfMemory;
+                var it = raw_scan.ObjectIter.init(job.raw_json, jv.max_value_depth) catch break :kv_loop;
+                var filename: []const u8 = "";
+                var printed: ?f64 = null;
+                w.writeByte('{') catch return error.OutOfMemory;
+                var wrote_any = false;
+                while (it.next() catch break :kv_loop) |entry| {
+                    if (!entry.key_has_escape) {
+                        if (std.mem.eql(u8, entry.key, "instance_id") or
+                            std.mem.eql(u8, entry.key, "job_id") or
+                            std.mem.eql(u8, entry.key, "exists")) continue;
+                        if (std.mem.eql(u8, entry.key, "filename")) {
+                            const val = job.raw_json[entry.val_start..entry.val_end];
+                            if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+                                var esc = false;
+                                if (raw_scan.skipString(val, 0, &esc) == val.len and !esc) filename = val[1 .. val.len - 1];
+                            }
+                        } else if (std.mem.eql(u8, entry.key, "metadata")) {
+                            printed = raw_scan.findNumericField(job.raw_json[entry.val_start..entry.val_end], "modified");
+                        }
+                    }
+                    if (wrote_any) w.writeByte(',') catch return error.OutOfMemory;
+                    wrote_any = true;
+                    w.writeByte('"') catch return error.OutOfMemory;
+                    w.writeAll(entry.key) catch return error.OutOfMemory;
+                    w.writeAll("\":") catch return error.OutOfMemory;
+                    w.writeAll(job.raw_json[entry.val_start..entry.val_end]) catch return error.OutOfMemory;
+                }
+                const exists = try checkFileExists(c, alloc, filename, printed, &modified_cache);
+                if (wrote_any) w.writeByte(',') catch return error.OutOfMemory;
+                w.writeAll("\"job_id\":") catch return error.OutOfMemory;
+                jv.writeJsonString(w, job.key) catch return error.OutOfMemory;
+                w.writeAll(",\"exists\":") catch return error.OutOfMemory;
+                w.writeAll(if (exists) "true}" else "false}") catch return error.OutOfMemory;
+            } else {
+                w.writeAll("]}}") catch return error.OutOfMemory;
+                return .{ .raw_wrapped = try out.toOwnedSlice() };
+            }
+            // Fallback if any KV entry had escaped filename or malformed structure.
+            out.deinit();
+        },
+        .fallback => {},
+    }
     const jobs = try listJobs(ctx, params, alloc);
     if (jobs.items.len == 0) {
         return .{ .raw_cached = .{

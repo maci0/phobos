@@ -32,6 +32,7 @@ const error_text = @import("../util/error_text.zig");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
 const jv = @import("../json/value.zig");
+const raw_scan = @import("../json/raw_scan.zig");
 const confighelper = @import("../config/confighelper.zig");
 const NotifyBus = @import("../server/notify.zig").NotifyBus;
 const gcode_metadata = @import("gcode_metadata.zig");
@@ -415,6 +416,15 @@ pub const FileCtx = struct {
     /// for (size, mtime). Its values have the types `buildMetadata` gives them.
     fn cachedMetadata(self: *FileCtx, alloc: std.mem.Allocator, abs: []const u8, size: u64, mtime: f64) ?std.json.Value {
         return self.lookupCachedMetadata(alloc, abs, .{ .size = size, .mtime = mtime });
+    }
+
+    /// Raw cached metadata JSON slice in `alloc` without DOM parse/stringify.
+    fn cachedMetadataRaw(self: *FileCtx, alloc: std.mem.Allocator, abs: []const u8, size: u64, mtime: f64) ?[]const u8 {
+        self.lockMeta();
+        defer self.unlockMeta();
+        const entry = self.metadata_cache.getPtr(abs) orelse return null;
+        if (entry.size != size or entry.mtime != mtime) return null;
+        return alloc.dupe(u8, entry.json) catch return null;
     }
 
     /// The metadata of a gcode file as it was last read, without a look at the
@@ -1483,6 +1493,227 @@ pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     defer if (reads) |counter| ctx.endRead(io, counter);
     return ctx.outsideCore(io, readDirectory, .{ ctx, io, alloc, resolved, extended }) catch |err|
         if (err == error.NotFound) missingDirectory(path) else err;
+}
+
+/// Zero-DOM raw JSON fast path for `GET /server/files/directory`: splices cached
+/// gcode metadata JSON directly without per-file DOM parse/stringify.
+pub fn handleGetDirectoryRaw(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!registry.RawReply {
+    const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
+    const io = try ctx.requireIo();
+    const locked = ctx.lockRead(io);
+    defer if (locked) ctx.changes.leave(io);
+    const path = ((try webreq.optional([]const u8, params, "path")) orelse "gcodes");
+    const extended = ((try webreq.optional(bool, params, "extended")) orelse false);
+    const resolved = try resolveRequestPath(ctx, alloc, path);
+    const reads = if (!locked) ctx.beginRead(io) else null;
+    defer if (reads) |counter| ctx.endRead(io, counter);
+    const wrapped = ctx.outsideCore(io, readDirectoryRaw, .{ ctx, io, alloc, resolved, extended }) catch |err|
+        return if (err == error.NotFound) missingDirectory(path) else err;
+    return .{ .raw_wrapped = wrapped };
+}
+
+fn readDirectoryRaw(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: Resolved, extended: bool) ![]const u8 {
+    const DirEntry = struct {
+        name: []const u8,
+        modified: f64,
+        size: i64,
+        permissions: []const u8,
+    };
+    const FileEntry = struct {
+        name: []const u8,
+        modified: f64,
+        size: i64,
+        permissions: []const u8,
+        meta_json: ?[]const u8 = null,
+        job: ?HistoryCtx.FileJob = null,
+    };
+
+    var dirs: std.ArrayList(DirEntry) = .empty;
+    var files: std.ArrayList(FileEntry) = .empty;
+    var printed: std.ArrayList(HistoryCtx.PrintedFile) = .empty;
+    var printed_at: std.ArrayList(usize) = .empty;
+
+    var dir = resolved.openDirectory(io, alloc) catch |err| return accessError(err);
+    defer dir.close(io);
+
+    const is_gcodes = extended and std.mem.eql(u8, resolved.root.name, "gcodes");
+    const root_perms = resolved.root.permissions();
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
+        const lstat = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue) else null;
+        const kind = if (lstat) |st| st.kind else entry.kind;
+        const name = try alloc.dupe(u8, entry.name);
+        const child_rel = if (resolved.rel.len == 0) name else try alloc.print("{s}/{s}", .{ resolved.rel, name });
+        if (pathExcluded(ctx.excludes, resolved.root.name, child_rel)) continue;
+        var child: Resolved = .{ .root = resolved.root, .rel = child_rel, .abs = "" };
+        const stat = (if (kind != .sym_link and kind != .unknown) lstat else null) orelse try entryStat(io, alloc, dir, name, kind, child) orelse continue;
+        const permissions = if (std.mem.eql(u8, name, ".git")) "" else if (kind == .sym_link and stat.kind == .file) "r" else root_perms;
+        const mtime = mtimeSecs(stat);
+        const size = sizeI64(stat.size);
+        switch (stat.kind) {
+            .directory => try dirs.append(alloc, .{
+                .name = name,
+                .modified = mtime,
+                .size = size,
+                .permissions = permissions,
+            }),
+            .file => {
+                var meta_json: ?[]const u8 = null;
+                if (is_gcodes and isGcodeExt(name)) {
+                    child.abs = try std.Io.Dir.path.join(alloc, &.{ resolved.abs, name });
+                    if (ctx.cachedMetadataRaw(alloc, child.abs, stat.size, mtime)) |cached| {
+                        meta_json = cached;
+                        try printed.append(alloc, .{ .filename = child_rel, .modified = mtime });
+                        try printed_at.append(alloc, files.items.len);
+                    } else if (fileRecord(ctx, alloc, child, .parse, stat)) |metadata| {
+                        meta_json = ctx.cachedMetadataRaw(alloc, child.abs, stat.size, mtime) orelse
+                            try std.json.Stringify.valueAlloc(alloc, jv.StringifyValue{ .value = metadata }, .{});
+                        const meta_fn = if (metadata.object.get("filename")) |f| if (f == .string) f.string else child_rel else child_rel;
+                        const meta_mod = if (metadata.object.get("modified")) |m| if (m == .float) m.float else mtime else mtime;
+                        try printed.append(alloc, .{ .filename = meta_fn, .modified = meta_mod });
+                        try printed_at.append(alloc, files.items.len);
+                    } else |err| switch (err) {
+                        error.MetadataNotAvailable => {},
+                        error.OutOfMemory, error.Canceled => return err,
+                        else => std.log.warn("no metadata for listed file {s}: {s}", .{ child_rel, @errorName(err) }),
+                    }
+                }
+                try files.append(alloc, .{
+                    .name = name,
+                    .modified = mtime,
+                    .size = size,
+                    .permissions = permissions,
+                    .meta_json = meta_json,
+                });
+            },
+            else => {},
+        }
+    }
+
+    if (ctx.history) |history| if (printed.items.len > 0) {
+        history.findFileJobs(alloc, printed.items) catch |err|
+            std.log.warn("could not read the last jobs of listed files: {}", .{err});
+        for (printed.items, printed_at.items) |file, at| if (file.job) |job| {
+            files.items[at].job = job;
+        };
+    };
+
+    var total: u64 = 0;
+    var used: u64 = 0;
+    var free: u64 = 0;
+    if (phobos_disk_usage(dir.handle, &total, &used, &free) != 0) return error.DiskUsageUnavailable;
+
+    if (dirs.items.len >= 2) {
+        util_sort.stable(DirEntry, dirs.items, {}, struct {
+            fn lessThan(_: void, a: DirEntry, b: DirEntry) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.lessThan);
+    }
+    if (files.items.len >= 2) {
+        util_sort.stable(FileEntry, files.items, {}, struct {
+            fn lessThan(_: void, a: FileEntry, b: FileEntry) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.lessThan);
+    }
+
+    var cap: usize = 256 + dirs.items.len * 96 + files.items.len * 128;
+    for (files.items) |f| if (f.meta_json) |m| {
+        cap += m.len;
+    };
+    var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, cap);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+
+    w.writeAll("{\"result\":{\"dirs\":[") catch return error.OutOfMemory;
+    for (dirs.items, 0..) |d, i| {
+        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+        w.writeAll("{\"modified\":") catch return error.OutOfMemory;
+        jv.writeJsonFloat(w, d.modified) catch return error.OutOfMemory;
+        w.print(",\"size\":{d},\"permissions\":", .{d.size}) catch return error.OutOfMemory;
+        jv.writeJsonString(w, d.permissions) catch return error.OutOfMemory;
+        w.writeAll(",\"dirname\":") catch return error.OutOfMemory;
+        jv.writeJsonString(w, d.name) catch return error.OutOfMemory;
+        w.writeByte('}') catch return error.OutOfMemory;
+    }
+
+    w.writeAll("],\"files\":[") catch return error.OutOfMemory;
+    for (files.items, 0..) |f, i| {
+        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+        w.writeByte('{') catch return error.OutOfMemory;
+        if (f.meta_json) |mj| {
+            var saw_mod = false;
+            var saw_size = false;
+            var saw_perms = false;
+            var first_field = true;
+            if (raw_scan.ObjectIter.init(mj, jv.max_value_depth)) |iter_init| {
+                var iter = iter_init;
+                while (iter.next() catch null) |field| {
+                    if (!field.key_has_escape) {
+                        if (std.mem.eql(u8, field.key, "filename")) continue;
+                        if (f.job != null and (std.mem.eql(u8, field.key, "print_start_time") or std.mem.eql(u8, field.key, "job_id"))) continue;
+                        if (std.mem.eql(u8, field.key, "modified")) saw_mod = true;
+                        if (std.mem.eql(u8, field.key, "size")) saw_size = true;
+                        if (std.mem.eql(u8, field.key, "permissions")) saw_perms = true;
+                    }
+                    if (!first_field) w.writeByte(',') catch return error.OutOfMemory;
+                    first_field = false;
+                    w.writeByte('"') catch return error.OutOfMemory;
+                    w.writeAll(field.key) catch return error.OutOfMemory;
+                    w.writeAll("\":") catch return error.OutOfMemory;
+                    w.writeAll(mj[field.val_start..field.val_end]) catch return error.OutOfMemory;
+                }
+            } else |_| {}
+            if (!saw_mod) {
+                if (!first_field) w.writeByte(',') catch return error.OutOfMemory;
+                first_field = false;
+                w.writeAll("\"modified\":") catch return error.OutOfMemory;
+                jv.writeJsonFloat(w, f.modified) catch return error.OutOfMemory;
+            }
+            if (!saw_size) {
+                if (!first_field) w.writeByte(',') catch return error.OutOfMemory;
+                first_field = false;
+                w.print("\"size\":{d}", .{f.size}) catch return error.OutOfMemory;
+            }
+            if (!saw_perms) {
+                if (!first_field) w.writeByte(',') catch return error.OutOfMemory;
+                first_field = false;
+                w.writeAll("\"permissions\":") catch return error.OutOfMemory;
+                jv.writeJsonString(w, f.permissions) catch return error.OutOfMemory;
+            }
+            if (!first_field) w.writeByte(',') catch return error.OutOfMemory;
+            w.writeAll("\"filename\":") catch return error.OutOfMemory;
+            jv.writeJsonString(w, f.name) catch return error.OutOfMemory;
+            if (f.job) |job| {
+                w.writeAll(",\"print_start_time\":") catch return error.OutOfMemory;
+                jv.writeJsonFloat(w, job.start_time) catch return error.OutOfMemory;
+                w.writeAll(",\"job_id\":") catch return error.OutOfMemory;
+                jv.writeJsonString(w, job.job_id) catch return error.OutOfMemory;
+            }
+        } else {
+            w.writeAll("\"modified\":") catch return error.OutOfMemory;
+            jv.writeJsonFloat(w, f.modified) catch return error.OutOfMemory;
+            w.print(",\"size\":{d},\"permissions\":", .{f.size}) catch return error.OutOfMemory;
+            jv.writeJsonString(w, f.permissions) catch return error.OutOfMemory;
+            w.writeAll(",\"filename\":") catch return error.OutOfMemory;
+            jv.writeJsonString(w, f.name) catch return error.OutOfMemory;
+        }
+        w.writeByte('}') catch return error.OutOfMemory;
+    }
+
+    w.print("],\"disk_usage\":{{\"total\":{d},\"used\":{d},\"free\":{d}}},\"root_info\":{{\"name\":", .{
+        std.math.lossyCast(i64, total),
+        std.math.lossyCast(i64, used),
+        std.math.lossyCast(i64, free),
+    }) catch return error.OutOfMemory;
+    jv.writeJsonString(w, resolved.root.name) catch return error.OutOfMemory;
+    w.writeAll(",\"permissions\":") catch return error.OutOfMemory;
+    jv.writeJsonString(w, root_perms) catch return error.OutOfMemory;
+    w.writeAll("}}}") catch return error.OutOfMemory;
+    return try aw.toOwnedSlice();
 }
 
 /// Moonraker answers a request for a missing directory with 400.
@@ -2570,7 +2801,7 @@ pub fn registerFileManager(reg: *Registry, ctx: *FileCtx) !void {
     // directory: one HTTP path split across three handlers, but Moonraker
     // verb-prefixes ALL of them → server.files.get_directory / post_directory /
     // delete_directory (each also a JSON-RPC method, used by Mainsail/Fluidd).
-    try reg.registerEndpoint(.{ .path = "/server/files/directory", .methods = &.{.GET}, .multi_verb = true }, c, handleGetDirectory);
+    try reg.registerEndpointRaw(.{ .path = "/server/files/directory", .methods = &.{.GET}, .multi_verb = true }, c, handleGetDirectory, handleGetDirectoryRaw);
     try reg.registerEndpoint(.{ .path = "/server/files/directory", .methods = &.{.POST}, .multi_verb = true }, c, handlePostDirectory);
     try reg.registerEndpoint(.{ .path = "/server/files/directory", .methods = &.{.DELETE}, .multi_verb = true }, c, handleDeleteDirectory);
 

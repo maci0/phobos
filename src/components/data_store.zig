@@ -421,6 +421,37 @@ pub fn handleGcodeStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     return .{ .object = result };
 }
 
+/// Zero-DOM raw JSON fast path for `GET /server/gcode_store`.
+pub fn handleGcodeStoreRaw(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!registry.RawReply {
+    const c: *DataStoreCtx = @ptrCast(@alignCast(ctx));
+    const count = try webreq.optional(i64, params, "count");
+    if (c.io) |io| c.gcode_mutex.lockUncancelable(io);
+    defer if (c.io) |io| c.gcode_mutex.unlock(io);
+    const n = c.gcode_ring.entries.len;
+    const first: usize = if (count) |cnt|
+        if (cnt > 0) n - @min(std.math.lossyCast(usize, cnt), n) else @min(std.math.lossyCast(usize, @abs(cnt)), n)
+    else
+        0;
+    const items = n - first;
+    var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 48 + items * 64);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    w.writeAll("{\"result\":{\"gcode_store\":[") catch return error.OutOfMemory;
+    for (first..n, 0..) |index, i| {
+        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+        const entry = c.gcode_ring.entries.at(index);
+        w.writeAll("{\"message\":") catch return error.OutOfMemory;
+        jv.writeJsonString(w, entry.message) catch return error.OutOfMemory;
+        w.writeAll(",\"time\":") catch return error.OutOfMemory;
+        jv.writeJsonFloat(w, entry.time) catch return error.OutOfMemory;
+        w.writeAll(",\"type\":\"") catch return error.OutOfMemory;
+        w.writeAll(@tagName(entry.type)) catch return error.OutOfMemory;
+        w.writeAll("\"}") catch return error.OutOfMemory;
+    }
+    w.writeAll("]}}") catch return error.OutOfMemory;
+    return .{ .raw_wrapped = try aw.toOwnedSlice() };
+}
+
 /// GET /server/temperature_store → {"<sensor>": {"temperatures": [...], ...}}
 /// Snapshots the per-sensor ring buffers fed from the Klippy status stream.
 /// Heaters include targets+powers; fans include targets+speeds; plain sensors
@@ -471,20 +502,76 @@ pub fn handleTempStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     return .{ .object = result };
 }
 
+/// Zero-DOM raw JSON fast path for `GET /server/temperature_store`.
+pub fn handleTempStoreRaw(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!registry.RawReply {
+    const c: *DataStoreCtx = @ptrCast(@alignCast(ctx));
+    const include_monitors = ((try webreq.optional(bool, params, "include_monitors")) orelse false);
+
+    const io = c.io orelse return .{ .raw_wrapped = try alloc.dupe(u8, "{\"result\":{}}") };
+
+    c.temp_mutex.lockUncancelable(io);
+    defer c.temp_mutex.unlock(io);
+    c.addDueSamples(awakeNow(io));
+    var names: std.ArrayList([]const u8) = try .initCapacity(alloc, c.sensors.count());
+    defer names.deinit(alloc);
+    {
+        var kit = c.sensors.keyIterator();
+        while (kit.next()) |k| {
+            if (!include_monitors and c.monitors.contains(k.*)) continue;
+            names.appendAssumeCapacity(k.*);
+        }
+    }
+    sort_strings.sort(names.items);
+
+    var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 32 + names.items.len * 128);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    w.writeAll("{\"result\":{") catch return error.OutOfMemory;
+    for (names.items, 0..) |name, ni| {
+        if (ni != 0) w.writeByte(',') catch return error.OutOfMemory;
+        jv.writeJsonString(w, name) catch return error.OutOfMemory;
+        w.writeAll(":{") catch return error.OutOfMemory;
+        const s = c.sensors.getPtr(name).?;
+        var first_field = true;
+        inline for (comptime std.enums.values(TempField)) |field| {
+            if (s.series.get(field)) |series| {
+                if (!first_field) w.writeByte(',') catch return error.OutOfMemory;
+                first_field = false;
+                w.writeAll("\"" ++ @tagName(field) ++ "s\":[") catch return error.OutOfMemory;
+                for (0..series.samples.len) |i| {
+                    if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+                    const value = series.samples.at(i);
+                    if (std.math.isNan(value)) {
+                        w.writeAll("null") catch return error.OutOfMemory;
+                    } else {
+                        jv.writeJsonFloat(w, value) catch return error.OutOfMemory;
+                    }
+                }
+                w.writeByte(']') catch return error.OutOfMemory;
+            }
+        }
+        w.writeByte('}') catch return error.OutOfMemory;
+    }
+    w.writeAll("}}") catch return error.OutOfMemory;
+    return .{ .raw_wrapped = try aw.toOwnedSlice() };
+}
+
 // --- Registration ---
 
 pub fn registerDataStore(reg: *Registry, ctx: *DataStoreCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
 
-    try reg.registerEndpoint(
+    try reg.registerEndpointRaw(
         .{ .path = "/server/gcode_store", .methods = &.{.GET} },
         c,
         handleGcodeStore,
+        handleGcodeStoreRaw,
     );
-    try reg.registerEndpoint(
+    try reg.registerEndpointRaw(
         .{ .path = "/server/temperature_store", .methods = &.{.GET} },
         c,
         handleTempStore,
+        handleTempStoreRaw,
     );
 }
 
@@ -1149,4 +1236,32 @@ test "fuzz reconcile temperature snapshots and cache partial updates" {
             }
         }
     }.run, .{});
+}
+
+test "handleGcodeStoreRaw and handleTempStoreRaw match DOM handlers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var ctx = try DataStoreCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    try ctx.pushGcodeCommand("G28", 1.5);
+    try ctx.pushGcodeResponse("ok \"quoted\"", 2.25);
+    const status = try mkParams(a, "{\"bed\":{\"temperature\":25.5,\"target\":60.25}}");
+    try ctx.reconcileTemperatures(io, &.{"bed"}, &.{}, status.object);
+    ctx.addSamples(1);
+
+    const g_raw = try handleGcodeStoreRaw(@ptrCast(&ctx), .null, a);
+    const g_parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, g_raw.raw_wrapped, .{});
+    const g_items = g_parsed.object.get("result").?.object.get("gcode_store").?.array.items;
+    try testing.expectEqual(@as(usize, 2), g_items.len);
+    try testing.expectEqualStrings("G28", g_items[0].object.get("message").?.string);
+    try testing.expectEqualStrings("ok \"quoted\"", g_items[1].object.get("message").?.string);
+
+    const t_raw = try handleTempStoreRaw(@ptrCast(&ctx), .null, a);
+    const t_parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, t_raw.raw_wrapped, .{});
+    const bed = t_parsed.object.get("result").?.object.get("bed").?.object;
+    try testing.expectEqual(@as(f64, 25.5), bed.get("temperatures").?.array.items[0].float);
+    try testing.expectEqual(@as(f64, 60.25), bed.get("targets").?.array.items[0].float);
 }

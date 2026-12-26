@@ -196,6 +196,48 @@ pub fn deletePath(
 
 pub const HistoryJob = struct { key: []const u8, val: json.Value };
 pub const HistoryPage = struct { limit: i64, start: i64, ascending: bool };
+pub const HistoryFilter = struct {
+    limit: i64,
+    start: i64,
+    ascending: bool,
+    since: f64 = -1.0,
+    before: f64 = -1.0,
+};
+pub const RawItemResult = union(enum) {
+    json: []const u8,
+    not_found,
+    fallback,
+};
+pub const RawHistoryRow = struct {
+    job_id: []const u8,
+    filename: []const u8,
+    status: []const u8,
+    user: []const u8,
+    start_time: f64,
+    end_time: ?f64,
+    print_duration: f64,
+    total_duration: f64,
+    filament_used: f64,
+    metadata_json: []const u8,
+    auxiliary_data_json: []const u8,
+};
+pub const RawKvJob = struct {
+    key: []const u8,
+    raw_json: []const u8,
+};
+pub const RawHistoryPage = union(enum) {
+    rows: []RawHistoryRow,
+    kv: []RawKvJob,
+    fallback,
+};
+
+/// Minimal projection of a `file_metadata` record needed by `HistoryCtx.findFileJobs`.
+pub const FileMetadataJob = struct {
+    filename: []const u8,
+    modified: f64,
+    start_time: f64,
+    job_id: []const u8,
+};
 
 /// Result of a VACUUM compact (Moonraker `compact_database`).
 pub const Compaction = struct { previous_size: i64, new_size: i64 };
@@ -222,6 +264,14 @@ pub const VTable = struct {
     readWhole: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value = null,
     /// Optional unfiltered history page. Null selects the namespace fallback.
     getHistoryPage: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, page: HistoryPage) Error!?[]HistoryJob = null,
+    /// Optional zero-DOM single-segment raw JSON item fetch.
+    getItemRaw: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: []const u8) Error!RawItemResult = null,
+    /// Optional zero-DOM history page (with optional SQLite since/before filter pushdown).
+    getHistoryPageRaw: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, filter: HistoryFilter) Error!RawHistoryPage = null,
+    /// Optional fast probe for any `in_progress` history job so startup can skip full-table JSON decode.
+    hasInProgressHistoryJobs: ?*const fn (ctx: *anyopaque) Error!bool = null,
+    /// Optional zero-DOM projection of `file_metadata` job links for `HistoryCtx.findFileJobs`.
+    getFileMetadataJobs: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error![]FileMetadataJob = null,
     /// Optional largest numeric job id in `history`. Null selects the
     /// namespace-scan fallback in history.nextJobId, which otherwise would
     /// decode every job record on each print start (O(history) per job).
@@ -334,6 +384,24 @@ pub const DataStore = struct {
     pub fn getHistoryPage(self: DataStore, arena: std.mem.Allocator, page: HistoryPage) Error!?[]HistoryJob {
         const get_page = self.vtable.getHistoryPage orelse return null;
         return get_page(self.ctx, arena, page);
+    }
+    pub fn getItemRaw(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: []const u8) Error!RawItemResult {
+        const op = self.vtable.getItemRaw orelse return .fallback;
+        return op(self.ctx, arena, namespace, key);
+    }
+    pub fn getHistoryPageRaw(self: DataStore, arena: std.mem.Allocator, filter: HistoryFilter) Error!RawHistoryPage {
+        const op = self.vtable.getHistoryPageRaw orelse return .fallback;
+        return op(self.ctx, arena, filter);
+    }
+    /// Null when backend lacks a fast probe (caller scans all jobs).
+    pub fn hasInProgressHistoryJobs(self: DataStore) Error!?bool {
+        const op = self.vtable.hasInProgressHistoryJobs orelse return null;
+        return try op(self.ctx);
+    }
+    /// Null when backend lacks a zero-DOM projection (caller falls back to `readWhole`).
+    pub fn getFileMetadataJobs(self: DataStore, arena: std.mem.Allocator) Error!?[]FileMetadataJob {
+        const op = self.vtable.getFileMetadataJobs orelse return null;
+        return try op(self.ctx, arena);
     }
     pub fn getHistoryMaxJobId(self: DataStore, arena: std.mem.Allocator) Error!?u64 {
         const get_max = self.vtable.getHistoryMaxJobId orelse return null;

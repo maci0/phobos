@@ -307,6 +307,48 @@ fn listNamespaces(c: *DbCtx, _: std.json.Value, alloc: std.mem.Allocator, is_deb
     return buildListResponse(alloc, visible.keys(), try listBackups(c, alloc));
 }
 
+pub fn handleListRaw(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!registry.RawReply {
+    const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    const all_ns = try c.store.listNamespaces(alloc);
+
+    var visible: std.StringArrayHashMapUnmanaged(void) = .empty;
+    {
+        const policy_io = try ensurePolicyCache(c, alloc);
+        defer if (policy_io) |io| c.policy_mutex.unlock(io);
+        const fallback_forbidden: std.json.Value = if (policy_io != null)
+            .null
+        else
+            (try c.store.getItem(alloc, "database", "forbidden_namespaces")) orelse .null;
+
+        for ([_][]const []const u8{ all_ns, c.registered_namespaces }) |names| {
+            for (names) |ns| {
+                if (isCredentialNamespace(ns)) continue;
+                const extra_forbidden = if (policy_io != null) contains(c.cached_forbidden, ns) else listedIn(fallback_forbidden, ns);
+                if (isForbidden(ns) or extra_forbidden) continue;
+                try visible.put(alloc, ns, {});
+            }
+        }
+    }
+    sort_strings.sort(visible.keys());
+    const backups = try listBackups(c, alloc);
+
+    var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 256);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    w.writeAll("{\"result\":{\"namespaces\":[") catch return error.OutOfMemory;
+    for (visible.keys(), 0..) |ns, i| {
+        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+        jv.writeJsonString(w, ns) catch return error.OutOfMemory;
+    }
+    w.writeAll("],\"backups\":[") catch return error.OutOfMemory;
+    for (backups, 0..) |bkp, i| {
+        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+        jv.writeJsonString(w, bkp) catch return error.OutOfMemory;
+    }
+    w.writeAll("]}}") catch return error.OutOfMemory;
+    return .{ .raw_wrapped = try aw.toOwnedSlice() };
+}
+
 // --- item (GET, POST, DELETE) ---
 
 fn getItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debug: bool) anyerror!std.json.Value {
@@ -327,6 +369,46 @@ fn getItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debug
     };
 
     return buildItemResponse(alloc, namespace, key, value);
+}
+
+/// Zero-DOM raw-JSON fast path for GET /server/database/item. Splices stored
+/// JSON/string records straight into `{"result":{...}}` without parsing or
+/// re-stringifying into `std.json.Value`.
+pub fn handleGetItemRaw(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!jsonrpc.RawReply {
+    const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    const namespace = try webreq.required([]const u8, params, "namespace");
+    try requireNamespaceAccess(c, alloc, namespace, false, false);
+
+    const key = (try webreq.optional(std.json.Value, params, "key")) orelse .null;
+    if (key != .null) {
+        var segments: [ds.max_key_segments][]const u8 = undefined;
+        const path = try requestKey(key, &segments);
+        const pk = ds.parseKey(path) catch |err| return requestError(err);
+        if (pk.len == 1) {
+            const ns_z = try alloc.dupeSentinel(u8, namespace, 0);
+            switch (c.store.getItemRaw(alloc, ns_z, pk.segments[0]) catch |err| return requestError(err)) {
+                .json => |val_json| {
+                    var out: std.Io.Writer.Allocating = try .initCapacity(alloc, val_json.len + namespace.len + 96);
+                    errdefer out.deinit();
+                    const w = &out.writer;
+                    w.writeAll("{\"result\":{\"namespace\":") catch return error.OutOfMemory;
+                    jv.writeJsonString(w, namespace) catch return error.OutOfMemory;
+                    w.writeAll(",\"key\":") catch return error.OutOfMemory;
+                    switch (key) {
+                        .string => |ks| jv.writeJsonString(w, ks) catch return error.OutOfMemory,
+                        else => std.json.Stringify.value(jv.StringifyValue{ .value = key }, .{}, w) catch return error.OutOfMemory,
+                    }
+                    w.writeAll(",\"value\":") catch return error.OutOfMemory;
+                    w.writeAll(val_json) catch return error.OutOfMemory;
+                    w.writeAll("}}") catch return error.OutOfMemory;
+                    return .{ .raw_wrapped = try out.toOwnedSlice() };
+                },
+                .not_found => return missingKey(error.MissingDbKey, c, alloc, ns_z, path, key),
+                .fallback => {},
+            }
+        }
+    }
+    return .{ .value = try getItem(c, params, alloc, false) };
 }
 
 fn namespaceKnown(c: *DbCtx, alloc: std.mem.Allocator, namespace: []const u8) !bool {
@@ -855,20 +937,22 @@ pub fn registerDatabase(reg: *Registry, ctx: *DbCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
 
     // ---- /server/database/list ----
-    try reg.registerEndpoint(
+    try reg.registerEndpointRaw(
         .{ .path = "/server/database/list", .methods = &.{.GET} },
         c,
         handleList,
+        handleListRaw,
     );
 
     // ---- /server/database/item ----
     // Moonraker verb-prefixes all three: server.database.get_item / post_item /
     // delete_item (Mainsail/Fluidd call these over WS on init). One HTTP path,
     // three handlers → multi_verb on each.
-    try reg.registerEndpoint(
+    try reg.registerEndpointRaw(
         .{ .path = "/server/database/item", .methods = &.{.GET}, .multi_verb = true, .off_core = true, .brief = true },
         c,
         handleGetItem,
+        handleGetItemRaw,
     );
     try reg.registerEndpoint(
         .{ .path = "/server/database/item", .methods = &.{.POST}, .multi_verb = true },

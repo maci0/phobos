@@ -497,39 +497,48 @@ fn routeResponse(
     alloc: std.mem.Allocator,
 ) !Response {
     // Merge query/form args with JSON object body; non-empty body that is neither returns 400 (no silent query fallback).
-    var args: std.json.ObjectMap = .empty;
-    var fields: std.json.ObjectMap = .empty;
-    // `objects/` routes name Klipper objects, which may contain a colon.
-    const typed = !std.mem.startsWith(u8, path, "/printer/objects/");
-    addQueryArgs(alloc, &args, target, typed) catch |err| return fileErrResponse(alloc, err);
-    if (body.len > 0) {
-        if (std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{})) |parsed| {
-            if (jv.exceedsDepth(parsed, jv.max_value_depth)) return errorResponse(alloc, .bad_request, "Request body nested too deeply");
-            switch (parsed) {
-                .object => |object| fields = object,
-                .null => {},
-                else => return errorResponse(alloc, .bad_request, "Invalid params"),
+    const empty_raw_fast = route.raw_handler != null and
+        !route.identity and
+        target.len == path.len and
+        body.len == 0 and
+        pattern == null and
+        caller.idempotency_key == null and
+        !std.mem.eql(u8, path, "/printer/objects/query");
+    const params: std.json.Value = if (empty_raw_fast) .{ .object = .empty } else blk: {
+        var args: std.json.ObjectMap = .empty;
+        var fields: std.json.ObjectMap = .empty;
+        // `objects/` routes name Klipper objects, which may contain a colon.
+        const typed = !std.mem.startsWith(u8, path, "/printer/objects/");
+        addQueryArgs(alloc, &args, target, typed) catch |err| return fileErrResponse(alloc, err);
+        if (body.len > 0) {
+            if (std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{})) |parsed| {
+                if (jv.exceedsDepth(parsed, jv.max_value_depth)) return errorResponse(alloc, .bad_request, "Request body nested too deeply");
+                switch (parsed) {
+                    .object => |object| fields = object,
+                    .null => {},
+                    else => return errorResponse(alloc, .bad_request, "Invalid params"),
+                }
+            } else |_| {
+                // Only a body with at least one explicit `key=value` pair is a
+                // form. A bare token (no '=') is almost certainly broken JSON.
+                var pairs = std.mem.splitScalar(u8, body, '&');
+                while (pairs.next()) |pair| {
+                    if ((std.mem.findScalar(u8, pair, '=') orelse 0) > 0) break;
+                } else return errorResponse(alloc, .bad_request, "Invalid params");
+                addQueryArgs(alloc, &args, try alloc.print("?{s}", .{body}), typed) catch |err| return fileErrResponse(alloc, err);
             }
-        } else |_| {
-            // Only a body with at least one explicit `key=value` pair is a
-            // form. A bare token (no '=') is almost certainly broken JSON.
-            var pairs = std.mem.splitScalar(u8, body, '&');
-            while (pairs.next()) |pair| {
-                if ((std.mem.findScalar(u8, pair, '=') orelse 0) > 0) break;
-            } else return errorResponse(alloc, .bad_request, "Invalid params");
-            addQueryArgs(alloc, &args, try alloc.print("?{s}", .{body}), typed) catch |err| return fileErrResponse(alloc, err);
         }
-    }
-    if (std.mem.eql(u8, path, "/printer/objects/query")) args = try objectArgs(alloc, args);
-    if (fields.count() > 0) {
-        try args.ensureTotalCapacity(alloc, args.count() + fields.count() + 4);
-        for (fields.keys(), fields.values()) |key, value| {
-            if (!jsonrpc.isTransportKey(key)) try args.put(alloc, key, value);
+        if (std.mem.eql(u8, path, "/printer/objects/query")) args = try objectArgs(alloc, args);
+        if (fields.count() > 0) {
+            try args.ensureTotalCapacity(alloc, args.count() + fields.count() + 4);
+            for (fields.keys(), fields.values()) |key, value| {
+                if (!jsonrpc.isTransportKey(key)) try args.put(alloc, key, value);
+            }
         }
-    }
-    try jsonrpc.injectTransportKeys(alloc, &args, verb, caller, route.identity);
-    if (pattern) |m| try args.put(alloc, m.name, .{ .string = m.value });
-    const params: std.json.Value = .{ .object = args };
+        try jsonrpc.injectTransportKeys(alloc, &args, verb, caller, route.identity);
+        if (pattern) |m| try args.put(alloc, m.name, .{ .string = m.value });
+        break :blk .{ .object = args };
+    };
 
     // Dispatch under Core via fixed trampoline (`off_core` runs unlocked, matching JSON-RPC).
     // Start timer pre-lock so Core contention counts toward slow-request logging.
@@ -666,7 +675,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
     defer arena.deinit();
 
     while (!srv.stopping.load(.acquire)) {
-        _ = arena.reset(.{ .retain_with_limit = 16 * 1024 });
+        _ = arena.reset(.{ .retain_with_limit = 512 * 1024 });
         read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = if (reserved) srv.reserve_timeout else srv.http_header_timeout, .clock = .awake }) };
         var req = http_server.receiveHead() catch |err| {
             // A connection that ends between requests (peer close, or the

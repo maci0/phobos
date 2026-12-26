@@ -22,6 +22,7 @@ const sleep = @import("../util/sleep.zig");
 const net = std.Io.net;
 const framing = @import("klippy_frame.zig");
 const jv = @import("../json/value.zig");
+const raw_scan = @import("../json/raw_scan.zig");
 const jsonrpc = @import("../jsonrpc.zig");
 const notify = @import("../server/notify.zig");
 const methods = @import("../server/methods.zig");
@@ -36,7 +37,7 @@ const json_parse = @import("../json/parse.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 const error_text = @import("../util/error_text.zig");
 const util_alloc = @import("../util/alloc.zig");
-const read_buffer_size = 8 * 1024;
+const read_buffer_size = 16 * 1024;
 
 /// Who sent an `objects/subscribe`. Klippy reports what changed since its last
 /// push only in that response, so the reader also publishes it to everyone else.
@@ -65,6 +66,10 @@ pub const Waiter = struct {
     raw_result_start: usize = 0,
     raw_result_len: usize = 0,
     raw_is_falsy: bool = false,
+    /// Byte span of `status.configfile` within `status` (populated by
+    /// `buildFilteredPublishJson`) so `filterRawSubscribeResult` skips it in O(1).
+    raw_cf_start: usize = 0,
+    raw_cf_end: usize = 0,
     /// Set when the connection drops while waiting.
     failed: bool = false,
     /// Set by the reader under `pending_mutex` after removing this waiter from
@@ -125,44 +130,19 @@ fn isRawFalsy(slice: []const u8) bool {
 /// Returns `.err` if an `"error"` key exists or `"result"` is absent,
 /// `.falsy` for Python-falsy results, or `.none` on any scanner fallback case.
 pub fn extractRawResult(payload: []const u8) RawResult {
-    var stack_buf: [512]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
-    var scanner = std.json.Scanner.initCompleteInput(fba.allocator(), payload);
-    defer scanner.deinit();
-
-    const first = scanner.next() catch return .none;
-    if (first != .object_begin) return .none;
-
+    var iter = raw_scan.ObjectIter.init(payload, jv.max_value_depth - 1) catch return .none;
     var saw_result = false;
     var result_slice: []const u8 = "";
 
-    while (true) {
-        const key_tok = scanner.next() catch return .none;
-        switch (key_tok) {
-            .object_end => break,
-            .string => |key| {
-                if (std.mem.eql(u8, key, "error")) return .err;
-                const is_result = std.mem.eql(u8, key, "result");
-                const raw_start = scanner.cursor;
-                scanner.skipValue() catch return .none;
-                const raw_end = scanner.cursor;
-                if (is_result) {
-                    var s = raw_start;
-                    while (s < raw_end and isJsonWhitespace(payload[s])) s += 1;
-                    if (s >= raw_end or payload[s] != ':') return .none;
-                    s += 1;
-                    while (s < raw_end and isJsonWhitespace(payload[s])) s += 1;
-                    var e = raw_end;
-                    while (e > s and isJsonWhitespace(payload[e - 1])) e -= 1;
-                    if (e <= s) return .none;
-                    result_slice = payload[s..e];
-                    saw_result = true;
-                }
-            },
-            else => return .none,
+    while (iter.next() catch return .none) |entry| {
+        if (entry.key_has_escape) return .none;
+        if (std.mem.eql(u8, entry.key, "error")) return .err;
+        if (std.mem.eql(u8, entry.key, "result")) {
+            result_slice = payload[entry.val_start..entry.val_end];
+            saw_result = true;
         }
     }
-
+    if (iter.has_non_ascii and !std.unicode.utf8ValidateSlice(payload)) return .none;
     if (!saw_result) return .err;
     if (isRawFalsy(result_slice)) return .falsy;
     return .{ .value = result_slice };
@@ -178,110 +158,241 @@ const RawReplyScan = union(enum) {
     fallback,
 };
 
-/// Advance `scanner` past a single complete JSON value while enforcing
-/// `jv.max_value_depth`. Returns `false` on any syntax/depth/alloc error.
-fn skipValueChecked(scanner: *std.json.Scanner) bool {
-    const base_depth = scanner.stackHeight();
-    var depth = base_depth;
-    while (true) {
-        const tok = scanner.next() catch return false;
-        switch (tok) {
-            .object_begin, .array_begin => {
-                depth += 1;
-                if (depth > jv.max_value_depth) return false;
-            },
-            .object_end, .array_end => {
-                if (depth <= base_depth) return false;
-                depth -= 1;
-                if (depth == base_depth) return true;
-            },
-            .string, .number, .true, .false, .null => {
-                if (depth == base_depth) return true;
-            },
-            .partial_number,
-            .partial_string,
-            .partial_string_escaped_1,
-            .partial_string_escaped_2,
-            .partial_string_escaped_3,
-            .partial_string_escaped_4,
-            => {},
-            .end_of_document, .allocated_number, .allocated_string => return false,
-        }
-    }
-}
-
 /// Zero-alloc scanner for trusted Klippy `want_raw` replies. Checks JSON
-/// syntax, strict UTF-8, depth <= `jv.max_value_depth`, `.end_of_document`,
+/// syntax, strict UTF-8, depth <= `jv.max_value_depth`, trailing EOF,
 /// unescaped top-level keys, no duplicate top-level `"id"`/`"result"`, and no
 /// `"method"`/`"error"`. Cannot reject duplicate keys nested inside `"result"`;
 /// returns `.fallback` on any mismatch/escape/error for `json_parse.parse`.
 fn scanRawReply(payload: []const u8) RawReplyScan {
-    var stack_buf: [512]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
-    var scanner = std.json.Scanner.initCompleteInput(fba.allocator(), payload);
-    defer scanner.deinit();
-
-    const first = scanner.next() catch return .fallback;
-    if (first != .object_begin) return .fallback;
+    var iter = raw_scan.ObjectIter.init(payload, jv.max_value_depth - 1) catch return .fallback;
 
     var saw_id = false;
     var saw_result = false;
     var id_num: u64 = 0;
     var result_start: usize = 0;
-    var result_end: usize = 0;
+    var result_len: usize = 0;
 
-    while (true) {
-        const key_tok = scanner.next() catch return .fallback;
-        switch (key_tok) {
-            .object_end => break,
-            .string => |key| {
-                if (std.mem.eql(u8, key, "method") or std.mem.eql(u8, key, "error")) return .fallback;
-                if (std.mem.eql(u8, key, "id")) {
-                    if (saw_id) return .fallback;
-                    const id_tok = scanner.next() catch return .fallback;
-                    switch (id_tok) {
-                        .string => |id_str| {
-                            id_num = std.fmt.parseInt(u64, id_str, 10) catch return .fallback;
-                            saw_id = true;
-                        },
-                        else => return .fallback,
-                    }
-                    continue;
-                }
-                const is_result = std.mem.eql(u8, key, "result");
-                if (is_result and saw_result) return .fallback;
-                const raw_start = scanner.cursor;
-                if (!skipValueChecked(&scanner)) return .fallback;
-                const raw_end = scanner.cursor;
-                if (is_result) {
-                    var s = raw_start;
-                    while (s < raw_end and isJsonWhitespace(payload[s])) s += 1;
-                    if (s >= raw_end or payload[s] != ':') return .fallback;
-                    s += 1;
-                    while (s < raw_end and isJsonWhitespace(payload[s])) s += 1;
-                    var e = raw_end;
-                    while (e > s and isJsonWhitespace(payload[e - 1])) e -= 1;
-                    if (e <= s) return .fallback;
-                    result_start = s;
-                    result_end = e;
-                    saw_result = true;
-                }
-            },
-            else => return .fallback,
+    while (iter.next() catch return .fallback) |entry| {
+        if (entry.key_has_escape) return .fallback;
+        if (std.mem.eql(u8, entry.key, "method") or std.mem.eql(u8, entry.key, "error")) return .fallback;
+        if (std.mem.eql(u8, entry.key, "id")) {
+            if (saw_id) return .fallback;
+            const rv = payload[entry.val_start..entry.val_end];
+            if (rv.len < 3 or rv[0] != '"' or rv[rv.len - 1] != '"') return .fallback;
+            id_num = std.fmt.parseInt(u64, rv[1 .. rv.len - 1], 10) catch return .fallback;
+            saw_id = true;
+            continue;
+        }
+        if (std.mem.eql(u8, entry.key, "result")) {
+            if (saw_result) return .fallback;
+            result_start = entry.val_start;
+            result_len = entry.val_end - entry.val_start;
+            saw_result = true;
         }
     }
 
+    if (iter.has_non_ascii and !std.unicode.utf8ValidateSlice(payload)) return .fallback;
     if (!saw_id or !saw_result) return .fallback;
-    const tail = scanner.next() catch return .fallback;
-    if (tail != .end_of_document) return .fallback;
 
-    const slice = payload[result_start..result_end];
+    const slice = payload[result_start..][0..result_len];
     return .{ .match = .{
         .id = id_num,
         .result_start = result_start,
-        .result_len = result_end - result_start,
+        .result_len = result_len,
         .falsy = isRawFalsy(slice),
     } };
+}
+
+fn isEmptyRawObject(raw: []const u8) bool {
+    if (raw.len < 2 or raw[0] != '{' or raw[raw.len - 1] != '}') return false;
+    for (raw[1 .. raw.len - 1]) |b| {
+        if (!isJsonWhitespace(b)) return false;
+    }
+    return true;
+}
+
+const FilteredPublish = struct {
+    json: []u8,
+    cf_start: usize = 0,
+    cf_end: usize = 0,
+};
+
+/// Strip `configfile.{config,settings}` and empty `{}` status objects from a
+/// validated `objects/subscribe` `result` JSON slice so `prepareStatus` +
+/// `publishSubscribeResult` only parse the small dynamic status fields.
+/// Returns null on escaped/unexpected keys so callers fall back to full parse.
+fn buildFilteredPublishJson(alloc: std.mem.Allocator, result_slice: []const u8) error{OutOfMemory}!?FilteredPublish {
+    var top = raw_scan.ObjectIter.init(result_slice, jv.max_value_depth) catch return null;
+    var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 2048);
+    defer aw.deinit();
+    const w = &aw.writer;
+    w.writeByte('{') catch return error.OutOfMemory;
+    var first_top = true;
+    var saw_status = false;
+    var cf_start: usize = 0;
+    var cf_end: usize = 0;
+
+    while (top.next() catch return null) |entry| {
+        if (entry.key_has_escape) return null;
+        const entry_raw = result_slice[entry.val_start..entry.val_end];
+        if (!first_top) w.writeByte(',') catch return error.OutOfMemory;
+        first_top = false;
+        if (!std.mem.eql(u8, entry.key, "status")) {
+            w.writeByte('"') catch return error.OutOfMemory;
+            w.writeAll(entry.key) catch return error.OutOfMemory;
+            w.writeAll("\":") catch return error.OutOfMemory;
+            w.writeAll(entry_raw) catch return error.OutOfMemory;
+            continue;
+        }
+        if (saw_status) return null;
+        saw_status = true;
+        if (entry_raw.len < 2 or entry_raw[0] != '{') {
+            w.writeAll("\"status\":") catch return error.OutOfMemory;
+            w.writeAll(entry_raw) catch return error.OutOfMemory;
+            continue;
+        }
+        w.writeAll("\"status\":{") catch return error.OutOfMemory;
+        var st = raw_scan.ObjectIter.init(entry_raw, jv.max_value_depth) catch return null;
+        var first_obj = true;
+        while (st.next() catch return null) |obj| {
+            if (obj.key_has_escape) return null;
+            const obj_raw = entry_raw[obj.val_start..obj.val_end];
+            if (obj_raw.len >= 2 and obj_raw[0] == '{') {
+                if (isEmptyRawObject(obj_raw)) continue;
+                if (std.mem.eql(u8, obj.key, "configfile")) {
+                    cf_start = obj.val_start;
+                    cf_end = obj.val_end;
+                    var cf = raw_scan.ObjectIter.init(obj_raw, jv.max_value_depth) catch return null;
+                    var wrote_cf_header = false;
+                    while (cf.next() catch return null) |field| {
+                        if (field.key_has_escape) return null;
+                        if (std.mem.eql(u8, field.key, "config") or std.mem.eql(u8, field.key, "settings")) continue;
+                        const field_raw = obj_raw[field.val_start..field.val_end];
+                        if (!wrote_cf_header) {
+                            if (!first_obj) w.writeByte(',') catch return error.OutOfMemory;
+                            first_obj = false;
+                            w.writeAll("\"configfile\":{") catch return error.OutOfMemory;
+                            wrote_cf_header = true;
+                        } else {
+                            w.writeByte(',') catch return error.OutOfMemory;
+                        }
+                        w.writeByte('"') catch return error.OutOfMemory;
+                        w.writeAll(field.key) catch return error.OutOfMemory;
+                        w.writeAll("\":") catch return error.OutOfMemory;
+                        w.writeAll(field_raw) catch return error.OutOfMemory;
+                    }
+                    if (wrote_cf_header) w.writeByte('}') catch return error.OutOfMemory;
+                    continue;
+                }
+            }
+            if (!first_obj) w.writeByte(',') catch return error.OutOfMemory;
+            first_obj = false;
+            w.writeByte('"') catch return error.OutOfMemory;
+            w.writeAll(obj.key) catch return error.OutOfMemory;
+            w.writeAll("\":") catch return error.OutOfMemory;
+            w.writeAll(obj_raw) catch return error.OutOfMemory;
+        }
+        w.writeByte('}') catch return error.OutOfMemory;
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
+    return .{ .json = try aw.toOwnedSlice(), .cf_start = cf_start, .cf_end = cf_end };
+}
+
+/// Filter a validated `objects/subscribe` `result` JSON slice directly into
+/// `alloc` using `raw_scan.ObjectIter` (`@memcpy`ing full subscribed objects
+/// verbatim with zero DOM parse/stringify). Returns null on escaped/unexpected
+/// keys so callers fall back to DOM filtering.
+fn filterRawSubscribeResult(
+    alloc: std.mem.Allocator,
+    result_slice: []const u8,
+    subs: std.json.ObjectMap,
+    wrap_raw_http: bool,
+    cf_start: usize,
+    cf_end: usize,
+) error{OutOfMemory}!?[]u8 {
+    var top = raw_scan.ObjectIter.init(result_slice, jv.max_value_depth) catch return null;
+    var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, @min(result_slice.len + 16, 512 * 1024));
+    defer aw.deinit();
+    const w = &aw.writer;
+    if (wrap_raw_http) w.writeAll("{\"result\":") catch return error.OutOfMemory;
+    w.writeByte('{') catch return error.OutOfMemory;
+    var first_top = true;
+    var saw_status = false;
+
+    var field_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer field_map.deinit(alloc);
+
+    while (top.next() catch return null) |entry| {
+        if (entry.key_has_escape) return null;
+        const entry_raw = result_slice[entry.val_start..entry.val_end];
+        if (!first_top) w.writeByte(',') catch return error.OutOfMemory;
+        first_top = false;
+        if (!std.mem.eql(u8, entry.key, "status")) {
+            w.writeByte('"') catch return error.OutOfMemory;
+            w.writeAll(entry.key) catch return error.OutOfMemory;
+            w.writeAll("\":") catch return error.OutOfMemory;
+            w.writeAll(entry_raw) catch return error.OutOfMemory;
+            continue;
+        }
+        if (saw_status) return null;
+        saw_status = true;
+        w.writeAll("\"status\":{") catch return error.OutOfMemory;
+        if (entry_raw.len >= 2 and entry_raw[0] == '{') {
+            var st = raw_scan.ObjectIter.init(entry_raw, jv.max_value_depth) catch return null;
+            var first_obj = true;
+            while (st.nextWithSkip(cf_start, cf_end) catch return null) |obj| {
+                if (obj.key_has_escape) return null;
+                const obj_raw = entry_raw[obj.val_start..obj.val_end];
+                const fields = subs.get(obj.key) orelse continue;
+                if (fields == .null) {
+                    if (!first_obj) w.writeByte(',') catch return error.OutOfMemory;
+                    first_obj = false;
+                    w.writeByte('"') catch return error.OutOfMemory;
+                    w.writeAll(obj.key) catch return error.OutOfMemory;
+                    w.writeAll("\":") catch return error.OutOfMemory;
+                    w.writeAll(obj_raw) catch return error.OutOfMemory;
+                } else if (fields == .array and obj_raw.len >= 2 and obj_raw[0] == '{') {
+                    if (!first_obj) w.writeByte(',') catch return error.OutOfMemory;
+                    first_obj = false;
+                    w.writeByte('"') catch return error.OutOfMemory;
+                    w.writeAll(obj.key) catch return error.OutOfMemory;
+                    w.writeAll("\":{") catch return error.OutOfMemory;
+                    if (fields.array.items.len > 0) {
+                        field_map.clearRetainingCapacity();
+                        var obj_it = raw_scan.ObjectIter.init(obj_raw, jv.max_value_depth) catch return null;
+                        while (obj_it.next() catch return null) |f| {
+                            if (f.key_has_escape) return null;
+                            try field_map.put(alloc, f.key, obj_raw[f.val_start..f.val_end]);
+                        }
+                        var first_f = true;
+                        for (fields.array.items, 0..) |req_field, idx| {
+                            if (req_field != .string) continue;
+                            var dup = false;
+                            for (fields.array.items[0..idx]) |prev| {
+                                if (prev == .string and std.mem.eql(u8, prev.string, req_field.string)) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (dup) continue;
+                            if (field_map.get(req_field.string)) |raw_val| {
+                                if (!first_f) w.writeByte(',') catch return error.OutOfMemory;
+                                first_f = false;
+                                jv.writeJsonString(w, req_field.string) catch return error.OutOfMemory;
+                                w.writeByte(':') catch return error.OutOfMemory;
+                                w.writeAll(raw_val) catch return error.OutOfMemory;
+                            }
+                        }
+                    }
+                    w.writeByte('}') catch return error.OutOfMemory;
+                }
+            }
+        }
+        w.writeByte('}') catch return error.OutOfMemory;
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
+    if (wrap_raw_http) w.writeByte('}') catch return error.OutOfMemory;
+    return try aw.toOwnedSlice();
 }
 
 /// Moonraker's message for a Klippy error result (`_process_command`): the
@@ -618,6 +729,8 @@ pub const KlippyCtx = struct {
     write_mutex: std.Io.Mutex = std.Io.Mutex.init,
 
     read_buffer: [read_buffer_size]u8 = undefined,
+    /// Size hint for multi-buffer Klippy frames (reader task only; avoids growth reallocs).
+    last_large_frame_cap: usize = 0,
     reader: ?net.Stream.Reader = null,
     /// Active Unix socket stream; null when disconnected.
     stream: ?net.Stream = null,
@@ -929,6 +1042,7 @@ pub const KlippyCtx = struct {
             }
         }
         self.bus.core.run(io, handshakeCompleteLocked, .{ self, io });
+        util_alloc.purge();
     }
 
     fn registerRemoteMethod(self: *KlippyCtx, io: std.Io, alloc: std.mem.Allocator, name: []const u8) !void {
@@ -1163,19 +1277,49 @@ pub const KlippyCtx = struct {
         if (raw_payload) |raw| {
             switch (scanRawReply(raw)) {
                 .match => |m| {
-                    self.pending_mutex.lockUncancelable(io);
-                    defer self.pending_mutex.unlock(io);
-                    if (self.pending.get(m.id)) |waiter| {
-                        if (waiter.subscriber == null and waiter.want_raw and waiter.raw == null and waiter.response == null and !waiter.failed) {
-                            _ = self.pending.remove(m.id);
-                            waiter.raw = raw;
-                            waiter.raw_result_start = m.result_start;
-                            waiter.raw_result_len = m.result_len;
-                            waiter.raw_is_falsy = m.falsy;
-                            waiter.removed.store(true, .release);
-                            owned.* = true;
-                            waiter.sem.post(io);
-                            return;
+                    const sub_opt: ?Subscriber = blk: {
+                        self.pending_mutex.lockUncancelable(io);
+                        defer self.pending_mutex.unlock(io);
+                        const waiter = self.pending.get(m.id) orelse break :blk null;
+                        if (!waiter.want_raw or waiter.raw != null or waiter.response != null or waiter.failed) break :blk null;
+                        if (waiter.subscriber) |from| break :blk from;
+                        _ = self.pending.remove(m.id);
+                        waiter.raw = raw;
+                        waiter.raw_result_start = m.result_start;
+                        waiter.raw_result_len = m.result_len;
+                        waiter.raw_is_falsy = m.falsy;
+                        waiter.removed.store(true, .release);
+                        owned.* = true;
+                        waiter.sem.post(io);
+                        return;
+                    };
+                    if (sub_opt) |subscriber| {
+                        const result_slice = raw[m.result_start..][0..m.result_len];
+                        if (try buildFilteredPublishJson(self.gpa, result_slice)) |pub_res| {
+                            defer self.gpa.free(pub_res.json);
+                            if (json_parse.parse(self.gpa, pub_res.json)) |pub_parsed| {
+                                defer pub_parsed.deinit();
+                                self.prepareStatus(pub_parsed.value);
+                                self.bus.core.run(io, publishSubscribeResult, .{ self, io, pub_parsed.value, subscriber }) catch |err|
+                                    std.log.warn("klippy subscription status not published: {s}", .{@errorName(err)});
+                                self.pending_mutex.lockUncancelable(io);
+                                defer self.pending_mutex.unlock(io);
+                                if (self.pending.get(m.id)) |waiter| {
+                                    if (waiter.raw == null and waiter.response == null and !waiter.failed) {
+                                        _ = self.pending.remove(m.id);
+                                        waiter.raw = raw;
+                                        waiter.raw_result_start = m.result_start;
+                                        waiter.raw_result_len = m.result_len;
+                                        waiter.raw_is_falsy = m.falsy;
+                                        waiter.raw_cf_start = pub_res.cf_start;
+                                        waiter.raw_cf_end = pub_res.cf_end;
+                                        waiter.removed.store(true, .release);
+                                        owned.* = true;
+                                        waiter.sem.post(io);
+                                    }
+                                }
+                                return;
+                            } else |_| {}
                         }
                     }
                 },
@@ -1408,7 +1552,12 @@ pub const KlippyCtx = struct {
     /// Read one framed payload (gpa-owned). Klippy task only.
     fn readFrame(self: *KlippyCtx) ![]u8 {
         const reader = if (self.reader) |*r| r else return error.KlippyDisconnected;
-        return framing.read(self.gpa, &reader.interface);
+        const payload = try framing.readWithHint(self.gpa, &reader.interface, self.last_large_frame_cap);
+        if (payload.len >= read_buffer_size) {
+            const rounded = std.mem.alignForward(usize, payload.len, 64 * 1024);
+            self.last_large_frame_cap = @min(rounded, 512 * 1024);
+        }
+        return payload;
     }
 
     fn nextId(self: *KlippyCtx, io: std.Io) u64 {
@@ -1471,7 +1620,7 @@ pub const KlippyCtx = struct {
         const deadline = options.timeout.toDeadline(io);
         const started_ns = clock.monotonicNanos(io);
         const is_stop = std.mem.eql(u8, method, emergency_stop);
-        const use_raw = want_raw and options.subscriber == null;
+        const use_raw = want_raw;
         var waiter: Waiter = .{ .subscriber = options.subscriber, .want_raw = use_raw };
         var id: u64 = 0;
         const registered = registered: {
@@ -1545,6 +1694,26 @@ pub const KlippyCtx = struct {
             if (waiter.raw) |raw| {
                 if (waiter.raw_is_falsy) return if (options.wrap_raw_http) .{ .value = .{ .string = "ok" } } else .{ .raw_json = "\"ok\"" };
                 const result_slice = raw[waiter.raw_result_start..][0..waiter.raw_result_len];
+                if (options.subscriber) |from| {
+                    if (try filterRawSubscribeResult(alloc, result_slice, from.objects, options.wrap_raw_http, waiter.raw_cf_start, waiter.raw_cf_end)) |filtered| {
+                        return if (options.wrap_raw_http) .{ .raw_wrapped = filtered } else .{ .raw_json = filtered };
+                    }
+                    // Fallback for escaped keys inside a subscribed object: DOM filter + stringify.
+                    const parsed = try json_parse.parse(self.gpa, result_slice);
+                    defer parsed.deinit();
+                    var res_val = parsed.value;
+                    if (res_val == .object) if (res_val.object.getPtr("status")) |status| {
+                        status.* = try connections.filterStatus(parsed.arena.allocator(), from.objects, status.*, true);
+                    };
+                    var aw: std.Io.Writer.Allocating = .init(alloc);
+                    errdefer aw.deinit();
+                    if (options.wrap_raw_http) aw.writer.writeAll("{\"result\":") catch return error.OutOfMemory;
+                    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+                    jw.write(jv.StringifyValue{ .value = res_val }) catch return error.OutOfMemory;
+                    if (options.wrap_raw_http) aw.writer.writeByte('}') catch return error.OutOfMemory;
+                    const out = try aw.toOwnedSlice();
+                    return if (options.wrap_raw_http) .{ .raw_wrapped = out } else .{ .raw_json = out };
+                }
                 if (options.wrap_raw_http) {
                     const prefix = "{\"result\":";
                     const wrapped = try alloc.alloc(u8, prefix.len + result_slice.len + 1);
@@ -4097,6 +4266,75 @@ test "fuzz scanRawReply agrees with json_parse on matched frames" {
                     const reparsed = try json_parse.parse(alloc, raw_val);
                     defer reparsed.deinit();
                 },
+            }
+        }
+    }.run, .{});
+}
+
+test "buildFilteredPublishJson strips configfile config/settings and empty objects" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\{"eventtime":12.5,"status":{"webhooks":{"state":"ready"},"gcode_macro A":{},"gcode_macro B":{  },"configfile":{"config":{"printer":{}},"settings":{"printer":{}},"save_config_pending":false},"extruder":{"temperature":21.5}}}
+    ;
+    const filtered = (try buildFilteredPublishJson(alloc, raw)).?;
+    defer alloc.free(filtered.json);
+    try std.testing.expect(filtered.cf_end > filtered.cf_start);
+    const parsed = try json_parse.parse(alloc, filtered.json);
+    defer parsed.deinit();
+    const st = parsed.value.object.get("status").?.object;
+    try std.testing.expect(st.contains("webhooks"));
+    try std.testing.expect(st.contains("extruder"));
+    try std.testing.expect(!st.contains("gcode_macro A"));
+    try std.testing.expect(!st.contains("gcode_macro B"));
+    const cf = st.get("configfile").?.object;
+    try std.testing.expect(!cf.contains("config"));
+    try std.testing.expect(!cf.contains("settings"));
+    try std.testing.expectEqual(false, cf.get("save_config_pending").?.bool);
+}
+
+test "filterRawSubscribeResult matches connections.filterStatus for null and field-list subs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw =
+        \\{"eventtime":42.25,"status":{"webhooks":{"state":"ready"},"toolhead":{"position":[1,2,3,4],"homed_axes":"xyz"},"configfile":{"config":{"a":1},"warnings":[]},"ignored":{"x":1}}}
+    ;
+    const subs = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"toolhead":["position","position","missing"],"configfile":null,"webhooks":[]}
+    , .{});
+    const pub_res = (try buildFilteredPublishJson(a, raw)).?;
+    const out = (try filterRawSubscribeResult(a, raw, subs.object, false, pub_res.cf_start, pub_res.cf_end)).?;
+    const got = try json_parse.parse(a, out);
+    const expected_full = try json_parse.parse(a, raw);
+    const expected_st = try connections.filterStatus(a, subs.object, expected_full.value.object.get("status").?, true);
+    const got_st = got.value.object.get("status").?;
+    try std.testing.expectEqual(expected_st.object.count(), got_st.object.count());
+    try std.testing.expect(got_st.object.get("toolhead").?.object.contains("position"));
+    try std.testing.expect(!got_st.object.get("toolhead").?.object.contains("homed_axes"));
+    try std.testing.expectEqual(@as(usize, 0), got_st.object.get("webhooks").?.object.count());
+    try std.testing.expect(got_st.object.get("configfile").?.object.contains("config"));
+    try std.testing.expect(!got_st.object.contains("ignored"));
+}
+
+test "fuzz buildFilteredPublishJson and filterRawSubscribeResult never crash and emit valid JSON" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var buf: [160]u8 = undefined;
+            const len = smith.sliceWithHash(&buf, 0);
+            const slice = buf[0..len];
+            if (!std.unicode.utf8ValidateSlice(slice)) return;
+            if (try buildFilteredPublishJson(a, slice)) |pub_res| {
+                const parsed = try json_parse.parse(a, pub_res.json);
+                defer parsed.deinit();
+            }
+            var subs: std.json.ObjectMap = .empty;
+            try subs.put(a, "a", .null);
+            if (try filterRawSubscribeResult(a, slice, subs, false, 0, 0)) |filt_json| {
+                const parsed = try json_parse.parse(a, filt_json);
+                defer parsed.deinit();
             }
         }
     }.run, .{});

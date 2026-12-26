@@ -146,12 +146,13 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
 
     error_text.clear();
     if (std.mem.eql(u8, method, subscribe_method)) {
-        const raw = handleObjectsSubscribeRaw(srv, conn, params, options.sub_gen, alloc) catch |err| {
+        var sub_arena = std.heap.ArenaAllocator.init(srv.dispatcher.alloc);
+        defer sub_arena.deinit();
+        const raw = handleObjectsSubscribeRaw(srv, conn, params, options.sub_gen, sub_arena.allocator()) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const reply = try jsonrpc.handlerErrorReply(err, params, alloc);
             return jv.errorResponse(alloc, id, reply.rpc_code, reply.message);
         };
-        defer alloc.free(raw);
         if (id == .null) return alloc.dupe(u8, &.{});
         return jv.successResponseRaw(alloc, id, raw);
     }

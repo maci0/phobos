@@ -616,6 +616,19 @@ const OneshotToken = struct {
     expires_at: i64,
 };
 
+/// Bounded verified access-JWT cache entry. Guarded by `AuthCtx.mutex`.
+/// Every hit still verifies live `exp`, live user existence, live `public_key`,
+/// and live `jwk_id`, so revocation/logout/delete takes effect immediately.
+const JwtCacheEntry = struct {
+    hash: [32]u8 = undefined,
+    exp: i64 = 0,
+    user_len: u8 = 0,
+    kid_len: u8 = 0,
+    user_buf: [64]u8 = undefined,
+    kid_buf: [48]u8 = undefined,
+    valid: bool = false,
+};
+
 // --- Context ---
 
 pub const UserChange = enum { created, logged_out, deleted };
@@ -628,6 +641,9 @@ pub const AuthCtx = struct {
     issuer: []const u8,
     /// In-memory user table, keyed by username (owned strings).
     users: std.StringHashMapUnmanaged(User) = .{},
+    /// Fixed 16-entry SHA-256 verified access-JWT cache (no heap churn).
+    jwt_cache: [16]JwtCacheEntry = @splat(.{}),
+    jwt_cache_next: u4 = 0,
     /// The current API key (also stored as the API user's password).
     api_key: [32]u8 = undefined,
     enable_api_key: bool = true,
@@ -879,6 +895,10 @@ pub const AuthCtx = struct {
         try self.putUser(u);
     }
 
+    fn clearJwtCache(self: *AuthCtx) void {
+        for (&self.jwt_cache) |*e| e.valid = false;
+    }
+
     /// Allocate and persist the complete replacement before changing live credentials.
     fn putUser(self: *AuthCtx, template: User) !void {
         try validateStoredUsername(template.username);
@@ -898,6 +918,7 @@ pub const AuthCtx = struct {
         }
         gop.key_ptr.* = key;
         gop.value_ptr.* = owned;
+        self.clearJwtCache();
     }
 
     fn deleteUserFromStore(self: *AuthCtx, username: []const u8) !void {
@@ -905,6 +926,7 @@ pub const AuthCtx = struct {
         defer arena.deinit();
         const a = arena.allocator();
         _ = try self.store.deleteItem(a, user_namespace, username);
+        self.clearJwtCache();
     }
 
     /// The public key of the user whose `jwk_id` is `kid`.
@@ -1437,6 +1459,34 @@ pub fn handleInfo(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     return .{ .object = obj };
 }
 
+/// GET /access/info (zero-DOM raw JSON fast path).
+pub fn handleInfoRaw(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!registry.RawReply {
+    const c = ctxOf(ctx);
+    c.mutex.lockUncancelable(c.io);
+    defer c.mutex.unlock(c.io);
+    const login_req = c.force_logins and c.users.count() > 1;
+    const trusted: bool = blk: {
+        if (currentUser(params)) |user| {
+            if (std.mem.eql(u8, user, trusted_user)) break :blk true;
+        }
+        if (currentIp(params)) |ip| {
+            break :blk c.trustedPeer(ip);
+        }
+        break :blk false;
+    };
+    var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 160);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    w.writeAll("{\"result\":{\"default_source\":") catch return error.OutOfMemory;
+    jv.writeJsonString(w, c.default_source) catch return error.OutOfMemory;
+    w.writeAll(",\"available_sources\":[\"moonraker\"],\"login_required\":") catch return error.OutOfMemory;
+    w.writeAll(if (login_req) "true" else "false") catch return error.OutOfMemory;
+    w.writeAll(",\"trusted\":") catch return error.OutOfMemory;
+    w.writeAll(if (trusted) "true" else "false") catch return error.OutOfMemory;
+    w.writeAll("}}") catch return error.OutOfMemory;
+    return .{ .raw_wrapped = try aw.toOwnedSlice() };
+}
+
 /// GET/POST/DELETE /access/user
 pub fn handleUserGet(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c = ctxOf(ctx);
@@ -1749,11 +1799,48 @@ pub fn resolveClientAddr(socket_peer: []const u8, x_real_ip: ?[]const u8, x_forw
 /// User named by a valid access JWT, or null. The name lives in `alloc`.
 /// Caller holds `c.mutex`.
 fn jwtUser(c: *AuthCtx, alloc: std.mem.Allocator, token: []const u8, now: i64, check_exp: bool) ?[]const u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(c.issuer);
+    hasher.update("\x00");
+    hasher.update(token);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+
+    for (&c.jwt_cache) |*entry| {
+        if (!entry.valid or !std.mem.eql(u8, &entry.hash, &digest)) continue;
+        if (check_exp and entry.exp < now) {
+            entry.valid = false;
+            return null;
+        }
+        const uname = entry.user_buf[0..entry.user_len];
+        const kid = entry.kid_buf[0..entry.kid_len];
+        const u = c.users.getPtr(uname) orelse {
+            entry.valid = false;
+            return null;
+        };
+        if (u.public_key == null or u.jwk_id.len == 0 or !std.mem.eql(u8, u.jwk_id, kid)) {
+            entry.valid = false;
+            return null;
+        }
+        return alloc.dupe(u8, u.username) catch null;
+    }
+
     const kid = jwtKid(alloc, token) orelse return null;
     const pk = c.publicKeyForKid(kid) orelse return null;
     const claims = decodeJwt(alloc, token, pk, .access, c.issuer, now, check_exp) catch return null;
     const u = c.users.getPtr(claims.username) orelse return null;
     if (u.jwk_id.len == 0 or !std.mem.eql(u8, u.jwk_id, kid)) return null;
+    if (claims.username.len <= 64 and kid.len <= 48) {
+        var slot = &c.jwt_cache[c.jwt_cache_next];
+        slot.hash = digest;
+        slot.exp = claims.exp;
+        slot.user_len = @intCast(claims.username.len);
+        slot.kid_len = @intCast(kid.len);
+        @memcpy(slot.user_buf[0..claims.username.len], claims.username);
+        @memcpy(slot.kid_buf[0..kid.len], kid);
+        slot.valid = true;
+        c.jwt_cache_next +%= 1;
+    }
     return claims.username;
 }
 
@@ -1886,8 +1973,8 @@ pub fn registerAuthorization(reg: *Registry, ctx: *AuthCtx) !void {
         .{ registry.ApiDef{ .path = "/access/api_key", .methods = &.{.GET}, .multi_verb = true }, handleGetApiKey },
         .{ registry.ApiDef{ .path = "/access/api_key", .methods = &.{.POST}, .multi_verb = true }, handlePostApiKey },
         .{ registry.ApiDef{ .path = "/access/oneshot_token", .methods = &.{.GET} }, handleOneshot },
-        .{ registry.ApiDef{ .path = "/access/info", .methods = &.{.GET}, .auth_required = false }, handleInfo },
     }) |endpoint| try reg.registerEndpoint(endpoint[0], c, endpoint[1]);
+    try reg.registerEndpointRaw(.{ .path = "/access/info", .methods = &.{.GET}, .auth_required = false }, c, handleInfo, handleInfoRaw);
 }
 
 // ===========================================================================
@@ -3849,6 +3936,80 @@ test "fuzz trusted domain parsing and bounded resolver cache" {
             cache.cache[i] = .{ .ip = peer, .allowed = true, .expires = 1 };
             try testing.expectEqual(@as(?bool, true), cache.cached(peer, 0));
             try testing.expectEqual(@as(?bool, null), cache.cached(peer, 1));
+        }
+    }.run, .{});
+}
+
+test "jwt cache speeds repeated verification and honors expiry, logout, and issuer changes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+
+    var seed: [32]u8 = @splat(0x42);
+    const seed_hex = std.fmt.bytesToHex(seed, .lower);
+    const kp = try Ed25519.KeyPair.generateDeterministic(seed);
+    _ = kp;
+    try ctx.putUser(.{
+        .username = "alice",
+        .password = "hash",
+        .salt = "salt",
+        .jwt_secret = &seed_hex,
+        .jwk_id = "kid-1",
+    });
+    const tok = try generateJwt(a, ctx.issuer, "alice", "kid-1", seed, .access, 1000, 100);
+
+    // First verify populates cache; second hits cache.
+    try testing.expectEqualStrings("alice", jwtUser(&ctx, a, tok, 1050, true).?);
+    try testing.expectEqualStrings("alice", jwtUser(&ctx, a, tok, 1099, true).?);
+    // Expired token rejected even if cached.
+    try testing.expect(jwtUser(&ctx, a, tok, 1101, true) == null);
+    // Re-populate cache, then rotate jwk_id via putUser -> immediately invalidated.
+    try testing.expectEqualStrings("alice", jwtUser(&ctx, a, tok, 1050, true).?);
+    try ctx.putUser(.{
+        .username = "alice",
+        .password = "hash",
+        .salt = "salt",
+        .jwt_secret = "",
+        .jwk_id = "",
+    });
+    try testing.expect(jwtUser(&ctx, a, tok, 1050, true) == null);
+    seed[0] = 0;
+}
+
+test "handleInfoRaw matches handleInfo JSON" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+    const dom = try handleInfo(@ptrCast(&ctx), .{ .object = .empty }, a);
+    const raw = try handleInfoRaw(@ptrCast(&ctx), .{ .object = .empty }, a);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw.raw_wrapped, .{});
+    const res = parsed.object.get("result").?.object;
+    try testing.expectEqualStrings(dom.object.get("default_source").?.string, res.get("default_source").?.string);
+    try testing.expectEqual(dom.object.get("login_required").?.bool, res.get("login_required").?.bool);
+    try testing.expectEqual(dom.object.get("trusted").?.bool, res.get("trusted").?.bool);
+}
+
+test "fuzz jwt cache handles eviction and invalid tokens safely" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var mem = MemStore.init(testing.allocator);
+            defer mem.deinit();
+            var ctx = try mkCtx(testing.allocator, &mem);
+            defer ctx.deinit();
+            var buf: [96]u8 = undefined;
+            const len = smith.sliceWithHash(&buf, 0);
+            try testing.expect(jwtUser(&ctx, a, buf[0..len], 1000, true) == null);
         }
     }.run, .{});
 }

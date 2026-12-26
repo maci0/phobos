@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const json = std.json;
 const json_parse = @import("../json/parse.zig");
+const raw_scan = @import("../json/raw_scan.zig");
 const c = @import("sqlite_c.zig");
 const ds = @import("datastore.zig");
 const dir_sync = @import("../util/dir_sync.zig");
@@ -68,6 +69,8 @@ pub const SqliteStore = struct {
         history_ids_desc,
         table_page_asc,
         table_page_desc,
+        table_page_filtered_asc,
+        table_page_filtered_desc,
         table_ids_asc,
         table_ids_desc,
         table_jobs,
@@ -108,6 +111,8 @@ pub const SqliteStore = struct {
                 .history_ids_desc => page_key_ids ++ "length(key) DESC, key DESC",
                 .table_page_asc => job_history_select ++ " WHERE job_id >= 0 ORDER BY job_id ASC LIMIT ?1 OFFSET ?2",
                 .table_page_desc => job_history_select ++ " WHERE job_id >= 0 ORDER BY job_id DESC LIMIT ?1 OFFSET ?2",
+                .table_page_filtered_asc => job_history_select ++ " WHERE job_id >= 0 AND (?3 < 0 OR start_time > ?3) AND (?4 < 0 OR (end_time IS NOT NULL AND end_time >= 0 AND end_time < ?4)) ORDER BY job_id ASC LIMIT ?1 OFFSET ?2",
+                .table_page_filtered_desc => job_history_select ++ " WHERE job_id >= 0 AND (?3 < 0 OR start_time > ?3) AND (?4 < 0 OR (end_time IS NOT NULL AND end_time >= 0 AND end_time < ?4)) ORDER BY job_id DESC LIMIT ?1 OFFSET ?2",
                 .table_ids_asc => page_ids ++ "ASC",
                 .table_ids_desc => page_ids ++ "DESC",
                 .table_jobs => job_history_select,
@@ -491,6 +496,59 @@ pub const SqliteStore = struct {
         };
     }
 
+    /// Zero-DOM single-segment raw JSON fetch from `namespace_store`.
+    /// Avoids JSON parse + DOM allocation + re-stringify for object/array/string records.
+    pub fn getItemRaw(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: []const u8) Error!ds.RawItemResult {
+        if (std.mem.eql(u8, namespace, "history") or std.mem.eql(u8, namespace, "history_totals")) return .fallback;
+        self.lockRmw();
+        defer self.unlockRmw();
+        const stmt = try self.cachedStmt(.record_get);
+        defer resetStmt(stmt);
+        try bindText(stmt, 1, namespace);
+        try bindText(stmt, 2, key);
+        switch (c.sqlite3_step(stmt)) {
+            c.SQLITE_DONE => return .not_found,
+            c.SQLITE_ROW => {},
+            else => return Error.BackendError,
+        }
+        const bytes = colBytes(stmt, 0);
+        if (bytes.len == 0) return Error.BackendError;
+        switch (bytes[0]) {
+            0 => return .{ .json = "null" },
+            '?' => {
+                if (bytes.len != 2) return Error.BackendError;
+                return .{ .json = if (bytes[1] != 0) "true" else "false" };
+            },
+            'q' => {
+                if (bytes.len != 9) return Error.BackendError;
+                const iv = std.mem.readInt(i64, bytes[1..9], .little);
+                return .{ .json = try arena.print("{d}", .{iv}) };
+            },
+            'd' => {
+                if (bytes.len != 9) return Error.BackendError;
+                const fv: f64 = @bitCast(std.mem.readInt(u64, bytes[1..9], .little));
+                if (!std.math.isFinite(fv)) return .fallback;
+                const s = std.json.Stringify.valueAlloc(arena, fv, .{}) catch return Error.OutOfMemory;
+                return .{ .json = s };
+            },
+            's' => {
+                const str = bytes[1..];
+                if (!std.unicode.utf8ValidateSlice(str)) return Error.BackendError;
+                var aw: std.Io.Writer.Allocating = std.Io.Writer.Allocating.initCapacity(arena, str.len + 16) catch return Error.OutOfMemory;
+                jv.writeJsonString(&aw.writer, str) catch return Error.OutOfMemory;
+                return .{ .json = aw.written() };
+            },
+            '[', '{' => {
+                var has_non_ascii = false;
+                const end = raw_scan.skipValueTracked(bytes, 0, jv.max_value_depth, &has_non_ascii) orelse return .fallback;
+                if (raw_scan.skipWhitespace(bytes, end) != bytes.len) return .fallback;
+                if (has_non_ascii and !std.unicode.utf8ValidateSlice(bytes)) return .fallback;
+                return .{ .json = try arena.dupe(u8, bytes) };
+            },
+            else => return Error.BackendError,
+        }
+    }
+
     /// IMMEDIATE takes the write lock before the first read, so another
     /// process on the same file cannot write between a read and the write that
     /// depends on it. Callers must hold no transaction already.
@@ -802,6 +860,110 @@ pub const SqliteStore = struct {
         return result.toOwnedSlice(arena);
     }
 
+    /// Zero-DOM history page with optional SQLite `since`/`before` pushdown.
+    pub fn getHistoryPageRaw(self: *SqliteStore, arena: std.mem.Allocator, filter: ds.HistoryFilter) Error!ds.RawHistoryPage {
+        self.lockRmw();
+        defer self.unlockRmw();
+        const limited = filter.limit > 0;
+        const start: usize = if (limited) std.math.lossyCast(usize, filter.start) else 0;
+        const limit: usize = if (limited) std.math.lossyCast(usize, filter.limit) else std.math.maxInt(usize);
+        const has_filter = filter.since >= 0 or filter.before >= 0;
+
+        if (!try self.hasJobHistory()) {
+            const keys = try self.cachedStmt(if (filter.ascending) .history_keys_asc else .history_keys_desc);
+            defer resetStmt(keys);
+            var out: std.ArrayList(ds.RawKvJob) = .empty;
+            if (limited) try out.ensureTotalCapacity(arena, @min(limit, 1024));
+            var skipped: usize = 0;
+            while (out.items.len < limit) {
+                switch (c.sqlite3_step(keys)) {
+                    c.SQLITE_ROW => {},
+                    c.SQLITE_DONE => break,
+                    else => return Error.BackendError,
+                }
+                const key = colBytes(keys, 0);
+                const raw = colBytes(keys, 1);
+                if (canonicalHistoryId(key, raw) == null) return .fallback;
+                const end = raw_scan.skipValue(raw, 0, jv.max_value_depth) orelse return .fallback;
+                if (raw_scan.skipWhitespace(raw, end) != raw.len or !std.unicode.utf8ValidateSlice(raw)) return .fallback;
+                if (has_filter) {
+                    if (filter.since >= 0) {
+                        const st = raw_scan.findNumericField(raw, "start_time") orelse -1.0;
+                        if (st <= filter.since) continue;
+                    }
+                    if (filter.before >= 0) {
+                        const et = raw_scan.findNumericField(raw, "end_time") orelse continue;
+                        if (et < 0 or et >= filter.before) continue;
+                    }
+                }
+                if (skipped < start) {
+                    skipped += 1;
+                    continue;
+                }
+                try out.append(arena, .{
+                    .key = try arena.dupe(u8, key),
+                    .raw_json = try arena.dupe(u8, raw),
+                });
+            }
+            return .{ .kv = try out.toOwnedSlice(arena) };
+        }
+
+        // Check whether any KV row shadows `job_history`; fall back to merged path if so.
+        {
+            const kv_check = try self.cachedStmt(.history_keys);
+            defer resetStmt(kv_check);
+            switch (c.sqlite3_step(kv_check)) {
+                c.SQLITE_ROW => return .fallback,
+                c.SQLITE_DONE => {},
+                else => return Error.BackendError,
+            }
+        }
+
+        const stmt = try self.cachedStmt(if (has_filter)
+            (if (filter.ascending) .table_page_filtered_asc else .table_page_filtered_desc)
+        else
+            (if (filter.ascending) .table_page_asc else .table_page_desc));
+        defer resetStmt(stmt);
+        if (c.sqlite3_bind_int64(stmt, 1, if (limited) filter.limit else -1) != c.SQLITE_OK or
+            c.sqlite3_bind_int64(stmt, 2, if (limited) @max(0, filter.start) else 0) != c.SQLITE_OK) return Error.BackendError;
+        if (has_filter) {
+            if (c.sqlite3_bind_double(stmt, 3, filter.since) != c.SQLITE_OK or
+                c.sqlite3_bind_double(stmt, 4, filter.before) != c.SQLITE_OK) return Error.BackendError;
+        }
+        var rows: std.ArrayList(ds.RawHistoryRow) = .empty;
+        if (limited) try rows.ensureTotalCapacity(arena, @min(limit, 1024));
+        var rc = c.sqlite3_step(stmt);
+        while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
+            const jid = std.math.cast(u64, c.sqlite3_column_int64(stmt, 0)) orelse return Error.BackendError;
+            const key = try arena.print("{X:0>6}", .{jid});
+            const meta_raw = colBytes(stmt, 9);
+            const meta_valid = meta_raw.len > 0 and blk: {
+                const e = raw_scan.skipValue(meta_raw, 0, jv.max_value_depth) orelse break :blk false;
+                break :blk raw_scan.skipWhitespace(meta_raw, e) == meta_raw.len and std.unicode.utf8ValidateSlice(meta_raw);
+            };
+            const aux_raw = colBytes(stmt, 10);
+            const aux_valid = aux_raw.len > 0 and blk: {
+                const e = raw_scan.skipValue(aux_raw, 0, jv.max_value_depth) orelse break :blk false;
+                break :blk raw_scan.skipWhitespace(aux_raw, e) == aux_raw.len and std.unicode.utf8ValidateSlice(aux_raw);
+            };
+            try rows.append(arena, .{
+                .job_id = key,
+                .user = try colText(arena, stmt, 1),
+                .filename = try colText(arena, stmt, 2),
+                .status = try colText(arena, stmt, 3),
+                .start_time = c.sqlite3_column_double(stmt, 4),
+                .end_time = colFloat(stmt, 5),
+                .print_duration = c.sqlite3_column_double(stmt, 6),
+                .total_duration = c.sqlite3_column_double(stmt, 7),
+                .filament_used = c.sqlite3_column_double(stmt, 8),
+                .metadata_json = if (meta_valid) try arena.dupe(u8, meta_raw) else "{}",
+                .auxiliary_data_json = if (aux_valid) try arena.dupe(u8, aux_raw) else "[]",
+            });
+        }
+        if (rc != c.SQLITE_DONE) return Error.BackendError;
+        return .{ .rows = try rows.toOwnedSlice(arena) };
+    }
+
     /// Only a migrated Moonraker database has `job_history` and `job_totals`.
     fn hasTable(self: *SqliteStore, name: []const u8) Error!bool {
         const stmt = try self.cachedStmt(.table_exists);
@@ -904,6 +1066,73 @@ pub const SqliteStore = struct {
         if (job.count() > 0) try records.put(arena, "totals", .{ .object = job });
         if (aux.items.len > 0) try records.put(arena, "aux_totals", .{ .array = aux });
         return .{ .object = records };
+    }
+
+    /// Fast startup probe: true when any KV or migrated history row may have
+    /// `status == "in_progress"`. False lets startup skip full-history decode.
+    pub fn hasInProgressHistoryJobs(self: *SqliteStore) Error!bool {
+        self.lockRmw();
+        defer self.unlockRmw();
+        const kv = try self.prepare("SELECT 1 FROM namespace_store WHERE namespace='history' AND instr(CAST(value AS BLOB), x'696E5F70726F6772657373') > 0 LIMIT 1");
+        defer _ = c.sqlite3_finalize(kv);
+        const kv_rc = c.sqlite3_step(kv);
+        if (kv_rc == c.SQLITE_ROW) return true;
+        if (kv_rc != c.SQLITE_DONE) return Error.BackendError;
+        if (!try self.hasTable("job_history")) return false;
+        const tbl = try self.prepare("SELECT 1 FROM job_history WHERE status='in_progress' LIMIT 1");
+        defer _ = c.sqlite3_finalize(tbl);
+        const tbl_rc = c.sqlite3_step(tbl);
+        if (tbl_rc == c.SQLITE_ROW) return true;
+        if (tbl_rc != c.SQLITE_DONE) return Error.BackendError;
+        return false;
+    }
+
+    /// Zero-DOM projection of `gcode_metadata` rows to `(filename, modified, start_time, job_id)`.
+    pub fn getFileMetadataJobs(self: *SqliteStore, arena: std.mem.Allocator) Error![]ds.FileMetadataJob {
+        self.lockRmw();
+        defer self.unlockRmw();
+        const stmt = try self.cachedStmt(.namespace_rows);
+        defer resetStmt(stmt);
+        try bindText(stmt, 1, "gcode_metadata");
+        var out: std.ArrayList(ds.FileMetadataJob) = .empty;
+        var rc = c.sqlite3_step(stmt);
+        while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
+            const raw = colBytes(stmt, 1);
+            if (raw.len < 2 or raw[0] != '{') continue;
+            var it = raw_scan.ObjectIter.init(raw, jv.max_value_depth) catch continue;
+            var modified: ?f64 = null;
+            var start_time: ?f64 = null;
+            var job_id: ?[]const u8 = null;
+            while (it.next() catch break) |entry| {
+                if (entry.key_has_escape) continue;
+                const val = raw[entry.val_start..entry.val_end];
+                if (std.mem.eql(u8, entry.key, "modified")) {
+                    const v = std.fmt.parseFloat(f64, val) catch continue;
+                    if (std.math.isFinite(v)) modified = v;
+                } else if (std.mem.eql(u8, entry.key, "print_start_time")) {
+                    const v = std.fmt.parseFloat(f64, val) catch continue;
+                    if (std.math.isFinite(v)) start_time = v;
+                } else if (std.mem.eql(u8, entry.key, "job_id")) {
+                    if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+                        if (std.mem.findScalar(u8, val[1 .. val.len - 1], '\\') == null) {
+                            job_id = val[1 .. val.len - 1];
+                        } else {
+                            job_id = json.parseFromSliceLeaky([]const u8, arena, val, .{}) catch null;
+                        }
+                    }
+                }
+            }
+            if (modified != null and start_time != null and job_id != null) {
+                try out.append(arena, .{
+                    .filename = try colText(arena, stmt, 0),
+                    .modified = modified.?,
+                    .start_time = start_time.?,
+                    .job_id = try arena.dupe(u8, job_id.?),
+                });
+            }
+        }
+        if (rc != c.SQLITE_DONE) return Error.BackendError;
+        return out.toOwnedSlice(arena);
     }
 
     /// Largest job id across the KV records and the migrated table, 0 when

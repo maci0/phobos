@@ -6,7 +6,22 @@ pub const max_size = 20 * 1024 * 1024;
 
 /// Returns an owned payload. A truncated or oversized frame closes the session.
 pub fn read(alloc: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
-    var output: std.Io.Writer.Allocating = try .initCapacity(alloc, 256);
+    return readWithHint(alloc, reader, 1024);
+}
+
+/// Like `read`, using `hint_cap` for multi-buffer frames so repeated large
+/// Klippy frames avoid repeated realloc/copy growth steps.
+pub fn readWithHint(alloc: std.mem.Allocator, reader: *std.Io.Reader, hint_cap: usize) ![]u8 {
+    // Fast path: full frame already buffered -> exact single allocation, no writer growth.
+    const buffered = reader.buffered();
+    if (std.mem.findScalar(u8, buffered, delimiter)) |idx| {
+        if (idx >= max_size) return error.FrameTooLarge;
+        const out = try alloc.dupe(u8, buffered[0..idx]);
+        reader.toss(idx + 1);
+        return out;
+    }
+    const init_cap = @min(max_size, @max(@max(buffered.len *| 2, hint_cap), 1024));
+    var output: std.Io.Writer.Allocating = try .initCapacity(alloc, init_cap);
     defer output.deinit();
     _ = reader.streamDelimiterLimit(&output.writer, delimiter, .limited(max_size)) catch |err| switch (err) {
         error.StreamTooLong => return error.FrameTooLarge,

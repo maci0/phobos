@@ -946,6 +946,7 @@ fn run(alloc: std.mem.Allocator, environ: std.process.Environ, cli: *const Cli) 
     var local_listener = if (data_path) |path| openLocalSocket(aio, path) else null;
     defer if (local_listener) |*local| local.deinit(aio);
     var local_serving = if (local_listener) |*local| try aio.concurrent(serveLocalSocket, .{ local, aio, &srv }) else null;
+    util_alloc.purge();
     tcp_listener.serveWith(aio, @ptrCast(&srv), http_transport.connHandler) catch |err| {
         std.log.err("http listener on {s}:{d} serving failed: {s}", .{ startup.host, startup.port, @errorName(err) });
         fail(cli.output, .{

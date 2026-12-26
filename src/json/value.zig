@@ -56,6 +56,19 @@ pub const StringifyValue = struct {
     }
 };
 
+/// Write a quoted JSON string directly to `w` using the vectorized plain-ASCII
+/// fast path and buffered long-string escaper.
+pub fn writeJsonString(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    if (classifyAscii(text) == .plain) {
+        try w.writeByte('"');
+        try w.writeAll(text);
+        try w.writeByte('"');
+        return;
+    }
+    var jw: std.json.Stringify = .{ .writer = w };
+    try jw.write(StringifyValue{ .value = .{ .string = text } });
+}
+
 const string_buffer_size = 1024;
 const StringEscape = struct { bytes: [6]u8 = @splat(0), len: u3 = 0 };
 // Derive JSON's 34 mandatory escapes from the standard encoder at compile time.
@@ -179,6 +192,13 @@ fn classifyAscii(text: []const u8) AsciiKind {
         if (byte < 0x20 or byte == '"' or byte == '\\') has_escape = true;
     }
     return if (has_escape) .needs_escape else .plain;
+}
+
+/// Write a finite JSON number matching `std.json.Stringify` formatting, or `null` if non-finite.
+pub fn writeJsonFloat(w: *std.Io.Writer, val: f64) std.Io.Writer.Error!void {
+    if (!std.math.isFinite(val)) return w.writeAll("null");
+    var jw: std.json.Stringify = .{ .writer = w };
+    return jw.write(val);
 }
 
 test "StringifyValue matches std.json for every byte at vector boundaries and options" {
