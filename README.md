@@ -47,7 +47,7 @@ The [API coverage table](docs/api/API_COVERAGE.md) lists where the two behave di
 
 ## Status
 
-Latest release: [v0.15.0](docs/releases/v0.15.0.md).
+Latest release: [v0.15.1](docs/releases/v0.15.1.md).
 
 An automatic check compares the names of the endpoints, JSON-RPC methods and notifications in phobos
 with those of Moonraker `73e8d797660c`. It does not prove that they behave the same. The
@@ -110,7 +110,7 @@ macro functions have the limits listed in the [Forge-X tracker](docs/api/FORGE_X
 ### Download the AD5M binary
 
 Both guides for the FlashForge Adventurer 5M and 5M Pro use the Cortex-A7 file
-`phobos-v0.15.0-arm-linux-musleabihf`. For other Klipper hosts, find the file for your processor in
+`phobos-v0.15.1-arm-linux-musleabihf`. For other Klipper hosts, find the file for your processor in
 the [build guide](docs/BUILDS.md). SQLite is inside the file, and the printer needs neither a Zig
 compiler nor Python for it. Timelapse videos need an installed FFmpeg; see
 [timelapse](docs/TIMELAPSE.md).
@@ -120,17 +120,17 @@ copies it to the printer. Keep the files on persistent storage there: `/tmp` is 
 filesystem on these printers.
 
 ```sh
-mkdir -p ~/phobos-v0.15.0 &&
-cd ~/phobos-v0.15.0 &&
-curl -fLO https://github.com/maci0/phobos/releases/download/v0.15.0/phobos-v0.15.0-arm-linux-musleabihf &&
-curl -fLO https://github.com/maci0/phobos/releases/download/v0.15.0/SHA256SUMS &&
-grep '  phobos-v0.15.0-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
+mkdir -p ~/phobos-v0.15.1 &&
+cd ~/phobos-v0.15.1 &&
+curl -fLO https://github.com/maci0/phobos/releases/download/v0.15.1/phobos-v0.15.1-arm-linux-musleabihf &&
+curl -fLO https://github.com/maci0/phobos/releases/download/v0.15.1/SHA256SUMS &&
+grep '  phobos-v0.15.1-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
 ```
 
 macOS and BSD have no `sha256sum`. Use this as the last command there:
 
 ```sh
-grep '  phobos-v0.15.0-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -
+grep '  phobos-v0.15.1-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -
 ```
 
 `SHA256SUMS` comes from the same release as the binary, so this check only proves that the download
@@ -138,7 +138,7 @@ is not damaged. With the GitHub CLI `gh` you can also verify the build attestati
 That signature ties them to the tagged CI build:
 
 ```sh
-gh attestation verify phobos-v0.15.0-arm-linux-musleabihf --repo maci0/phobos
+gh attestation verify phobos-v0.15.1-arm-linux-musleabihf --repo maci0/phobos
 gh attestation verify SHA256SUMS --repo maci0/phobos
 ```
 
@@ -169,8 +169,8 @@ in `/data/phobos`, skip this copy and use `/data/phobos/phobos` as the executabl
 below.
 
 ```sh
-cat phobos-v0.15.0-arm-linux-musleabihf | ssh root@192.168.0.150 \
-  'test ! -e /data/phobos-v0.15.0 && cat > /data/phobos-v0.15.0.new && chmod 755 /data/phobos-v0.15.0.new && mv /data/phobos-v0.15.0.new /data/phobos-v0.15.0'
+cat phobos-v0.15.1-arm-linux-musleabihf | ssh root@192.168.0.150 \
+  'test ! -e /data/phobos-v0.15.1 && cat > /data/phobos-v0.15.1.new && chmod 755 /data/phobos-v0.15.1.new && mv /data/phobos-v0.15.1.new /data/phobos-v0.15.1'
 ```
 
 Wait until printing and calibration have finished and the heater targets are zero. Then stop the
@@ -197,7 +197,7 @@ Never run two servers on this database.
 Start phobos from an SSH session on the printer:
 
 ```sh
-chroot /data/.mod/.forge-x /data/phobos-v0.15.0 \
+chroot /data/.mod/.forge-x /data/phobos-v0.15.1 \
   --compat forge-x -d /root/printer_data
 ```
 
@@ -211,7 +211,7 @@ This command runs phobos in the foreground of your SSH session. Some installatio
 
 ```sh
 #!/bin/sh
-exec /data/phobos-v0.15.0 --compat forge-x -d /root/printer_data >> /data/logFiles/phobos.log 2>&1
+exec /data/phobos-v0.15.1 --compat forge-x -d /root/printer_data >> /data/logFiles/phobos.log 2>&1
 ```
 
 To use it, stop the phobos that runs in the foreground, then start the launcher with
@@ -240,7 +240,7 @@ service script that is already there. Set `DAEMON` to your executable.
 ```sh
 #!/bin/sh
 PID_FILE=/run/phobos.pid
-DAEMON=/data/phobos-v0.15.0
+DAEMON=/data/phobos-v0.15.1
 
 case "$1" in
   start)
@@ -311,10 +311,10 @@ Do the [download and checksum step](#download-the-ad5m-binary) first. Then go to
 the verified file and copy it with this command:
 
 ```sh
-cat phobos-v0.15.0-arm-linux-musleabihf | ssh root@192.168.0.150 '
+cat phobos-v0.15.1-arm-linux-musleabihf | ssh root@192.168.0.150 '
   set -eu
   case "$(uname -m)" in armv7l) ;; *) echo "AD5M ARMv7 required" >&2; exit 1 ;; esac
-  trial=/data/.mod/.zmod/root/phobos-trial-v0.15.0
+  trial=/data/.mod/.zmod/root/phobos-trial-v0.15.1
   test -x /data/.mod/.zmod/bin/sh
   test ! -e "$trial"
   mkdir -m 700 "$trial"
@@ -330,7 +330,7 @@ trial in the foreground:
 
 ```sh
 zmod_root=/data/.mod/.zmod
-trial=/root/phobos-trial-v0.15.0
+trial=/root/phobos-trial-v0.15.1
 cat > "$zmod_root$trial/probe.cfg" <<'CFG'
 [server]
 host: 127.0.0.1
@@ -344,7 +344,7 @@ file_system_observer: none
 trusted_clients: 127.0.0.1
 
 [database]
-path: /root/phobos-trial-v0.15.0/database/moonraker-sql.db
+path: /root/phobos-trial-v0.15.1/database/moonraker-sql.db
 CFG
 chroot "$zmod_root" "$trial/phobos" --compat moonraker \
   -c "$trial/probe.cfg" -d "$trial"
@@ -380,7 +380,7 @@ scripts/build-release.sh --output .scratch/ad5x-build ad5x-mipsel
 scripts/build-release.sh --verify-only --output .scratch/ad5x-build ad5x-mipsel
 ```
 
-The result is `.scratch/ad5x-build/phobos-v0.15.0-mipsel-linux-musleabihf`, with `SHA256SUMS` and
+The result is `.scratch/ad5x-build/phobos-v0.15.1-mipsel-linux-musleabihf`, with `SHA256SUMS` and
 `profiles.tsv`. Releases contain this profile too, as a binary and as a Moonraker ZIP package. The
 [build guide](docs/BUILDS.md#ad5x-mips) has a direct Zig command and says what was verified.
 

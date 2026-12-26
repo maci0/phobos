@@ -73,8 +73,9 @@ Release notes: [v0.1.0](docs/releases/v0.1.0.md),
 [v0.14.5](docs/releases/v0.14.5.md) (unpublished),
 [v0.14.6](docs/releases/v0.14.6.md) (unpublished),
 [v0.14.7](docs/releases/v0.14.7.md),
-[v0.14.8](docs/releases/v0.14.8.md), and
-[v0.15.0](docs/releases/v0.15.0.md).
+[v0.14.8](docs/releases/v0.14.8.md),
+[v0.15.0](docs/releases/v0.15.0.md), and
+[v0.15.1](docs/releases/v0.15.1.md).
 
 Measurements of memory and load, each with its version, for a PC and for the printer, are in
 [MEMORY.md](docs/MEMORY.md) and [PERFORMANCE.md](docs/PERFORMANCE.md). The

@@ -4063,3 +4063,8 @@ Decision: maintainer, who wants the check kept and this user's setup to work wit
 `fluidd.lan` and `moonraker.lan` unrelated websites, so `Sec-Fetch-Site` does not help there. With a wildcard in
 `cors_domains`, phobos now lets pages change things whose name ends in `.lan`, `.local`, `.home`, `.home.arpa`,
 `.internal` or `.localdomain`. No public website can have such a name. Without the wildcard nothing changes.
+
+## 2026-12-26: release 0.15.1
+
+Decision: maintainer, so that users behind a reverse proxy get the fix. The tag follows once the whole CI has passed
+on this commit and its x86-64 file has been tried behind Caddy with a browser.
