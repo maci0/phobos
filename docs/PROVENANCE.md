@@ -4090,3 +4090,9 @@ program and the database are in `/data/phobos-backup-20261226-135108`.
 
 The WebSocket was to follow the same rule in a later version. The maintainer dropped that: Chromium 159 sends no
 `Sec-Fetch-Site` for a WebSocket, so proxies that work today could have lost their connection.
+
+## 2026-12-26: a user printed with v0.14.7
+
+Source: the maintainer passed on the report of a user. The printer model, the file and the length of the print are not
+known, and there is no log. The notes of v0.14.8, v0.15.0 and v0.15.1 say that no version after v0.13.2 has printed.
+That holds only for our own AD5M. The published notes were not changed.

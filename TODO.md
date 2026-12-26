@@ -135,7 +135,8 @@ tests cover. They are not a new test on a physical printer.
   without its URLs, a sensor without a topic, and unknown option names.
 - `notify_sudo_alert` and `notify_cpu_throttled` are never sent. The
   [API table](docs/api/API_COVERAGE.md) gives the reasons.
-- v0.15.0 runs on an AD5M. No version after v0.13.2 has printed there. Updates from Feather's screen and a long print with heat are not tested.
+- v0.15.1 runs on our AD5M, where no version after v0.13.2 has printed. A user reported a real print with v0.14.7.
+  Updates from Feather's screen and a long print with heat are not tested by us.
 - Failed requests give Moonraker's status and text, with these exceptions:
   - Numbers and lists are refused where Moonraker turns them into text.
   - `printer.*` answers 503 instead of 404 before Klipper connects.
