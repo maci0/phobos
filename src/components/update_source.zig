@@ -225,7 +225,9 @@ fn clientSource(arena: std.mem.Allocator, cfg: *const config_helper.ConfigParser
                 if (!std.mem.eql(u8, service, name) and !std.mem.eql(u8, service, "klipper") and !std.mem.eql(u8, service, "moonraker")) return cfg.reject("managed_services", error.InvalidManagedService);
                 try services.append(arena, try arena.dupe(u8, service));
             }
-        } else if (try booleanOption(cfg, sect, "is_system_service", true) and @import("machine.zig").isServiceAllowed(name)) {
+        } else if (try booleanOption(cfg, sect, "is_system_service", true) and
+            (@import("machine.zig").isServiceAllowed(name) or (stype == .zip and std.mem.eql(u8, name, "phobos"))))
+        {
             try services.append(arena, try arena.dupe(u8, name));
         }
     }

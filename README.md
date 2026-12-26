@@ -170,15 +170,58 @@ Forge-X runs executable `S*` scripts in the chroot's `/etc/init.d`. Outside the 
 #!/bin/sh
 PID_FILE=/run/phobos.pid
 DAEMON=/data/phobos-v0.16.0
+LOG_FILE=/data/logFiles/phobos.log
+
+should_start() {
+  cfg=/opt/config/mod/.shell/commands/zconf.sh
+  vars=/opt/config/mod_data/variables.cfg
+  [ -x "$cfg" ] && [ -f "$vars" ] || return 0
+  if grep -q '"moonraker_api"' /opt/config/mod/mod_params.json 2>/dev/null; then
+    mode=$("$cfg" "$vars" --get moonraker_api __MISSING 2>/dev/null || echo __MISSING)
+    case "$mode" in
+      USER_DEFINED|DISABLED) return 0 ;;
+      __MISSING)
+        [ "$("$cfg" "$vars" --get disable_moonraker 0 2>/dev/null || echo 0)" = 1 ]
+        return $?
+        ;;
+      *) return 1 ;;
+    esac
+  fi
+  [ "$("$cfg" "$vars" --get disable_moonraker 0 2>/dev/null || echo 0)" = 1 ]
+}
+
+rotate_log() {
+  if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -ge 2097152 ]; then
+    mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
+  fi
+}
+
+start_daemon() {
+  rotate_log
+  /usr/sbin/start-stop-daemon -S -o -b -m -p "$PID_FILE" -x "$DAEMON" \
+    -O "$LOG_FILE" -- --compat forge-x -d /root/printer_data
+}
+
+stop_daemon() {
+  [ -f "$PID_FILE" ] || return 0
+  /usr/sbin/start-stop-daemon -K -o -p "$PID_FILE" -x "$DAEMON" || return 1
+  i=0
+  while [ "$i" -lt 30 ] && /usr/sbin/start-stop-daemon -K -t -q -p "$PID_FILE" -x "$DAEMON" 2>/dev/null; do
+    sleep 1
+    i=$((i + 1))
+  done
+  rm -f "$PID_FILE"
+}
 
 case "$1" in
-  start)
-    /usr/sbin/start-stop-daemon -S -o -b -m -p "$PID_FILE" -x "$DAEMON" \
-      -O /data/logFiles/phobos.log -- --compat forge-x -d /root/printer_data
-    ;;
-  stop)
-    /usr/sbin/start-stop-daemon -K -o -p "$PID_FILE" -x "$DAEMON" || exit 1
-    rm -f "$PID_FILE"
+  start) should_start || exit 0; start_daemon ;;
+  force-start) start_daemon ;;
+  stop) stop_daemon ;;
+  restart) stop_daemon; should_start || exit 0; start_daemon ;;
+  try-restart)
+    if [ -f "$PID_FILE" ] && /usr/sbin/start-stop-daemon -K -t -q -p "$PID_FILE" -x "$DAEMON" 2>/dev/null; then
+      stop_daemon; should_start || exit 0; start_daemon
+    fi
     ;;
   *) exit 1 ;;
 esac
@@ -191,7 +234,18 @@ chmod 755 /data/.mod/.forge-x/etc/init.d/S90phobos
 chroot /data/.mod/.forge-x /etc/init.d/S90phobos start
 ```
 
-Update `DAEMON` in `S90phobos` (and any custom launcher) on every upgrade. `stop` returns before exit and `start` is a no-op while running, so pause between them; shutdown saves the active job (<1 s, plus up to 5 s per stalled reader).
+Update `DAEMON` in `S90phobos` (and any custom launcher) on every upgrade. `start` skips launch if Forge-X is set to `MOONRAKER` (use `force-start` to bypass before updating Forge-X settings) and rotates `phobos.log` to `phobos.log.1` at 2 MiB; `stop` waits up to 30 s for exit (shutdown saves the active job in <1 s, plus up to 5 s per stalled reader).
+
+With versions after v0.16.0, for one-click Fluidd/Mainsail updates on ZIP-installed phobos (including the installer's `/data/phobos/phobos` layout), add to `moonraker.conf`:
+
+```ini
+[update_manager phobos]
+type: zip
+repo: maci0/phobos
+path: /data/phobos
+```
+
+`[update_manager phobos]` defaults `managed_services` to `phobos` (disable with `is_system_service: false`) and self-restarts in place (`std.process.replace`, keeping its PID) once the update finishes.
 
 #### Roll back
 

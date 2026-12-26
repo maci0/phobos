@@ -4138,3 +4138,16 @@ Verification: with comments removed, code is identical before and after. No beha
 Decision: maintainer asked to drop old, useless documents. Removed `docs/TEST_COVERAGE.md` and `docs/TEST_RUN_FINDINGS.md` (one run of Moonraker's own test suite; its result is now in `docs/api/API_SURFACE.md`) and the raw benchmark data from before v0.2.3 in `docs/perf/`: `history-memory-20261021/`, `history-tuning-20261021/`, `host-v0.2.1/`, `optimization-20261022/`, `optimization-20261022-2/`, `v0.2.2/`, `printer-v0.2.1*`, and `temperature-memory-20261021.json`. Also removed the retired `tools/coverage_heatmap.py`; `tools/heatmap_png.py` replaced it.
 
 Every removed file is in tag `v0.16.0`; paths and links to them in older entries refer to that tag. Links in current documents were changed to it. Release notes and the captures of 2026-10-23 and later stay.
+
+## 2026-12-26: Forge-X init hardening and ZIP self-restart
+
+Requested by the user after checking Forge-X (`DrA1ex/ff5m` `main` `ef6988b861` / `63e9dee312` `moonraker_api=USER_DEFINED`): implement all four Forge-X integration improvements.
+
+Changes:
+- `site/install.sh`, `README.md`, `site/install.html`: upgraded `S90phobos` to gate `start` on Forge-X `moonraker_api` (`USER_DEFINED`/`DISABLED`, falling back to legacy `disable_moonraker=1`), add `force-start`/`restart`/`try-restart`, wait up to 30 s via `start-stop-daemon -K -t -q` before removing `/run/phobos.pid`, and rotate `/data/logFiles/phobos.log` -> `phobos.log.1` at 2 MiB. `install.sh` uses `force-start` during first install before `choose_at_boot phobos` updates `variables.cfg`.
+- `src/components/update_source.zig`, `src/components/update_manager.zig`, `src/components/server_misc.zig`, `src/app.zig`: `[update_manager phobos]` (`type: zip`) defaults `managed_services` to `phobos` unless `is_system_service: false` and routes `"phobos"` restarts through `ServerMiscCtx.scheduleRestartForUpdate` (delayed `std.process.replace` bypassing `update_busy`, respecting active prints, deferred until all sources finish in full updates).
+- `docs/UPDATES.md`, `docs/api/FORGE_X.md`: documented the 2026-12-26 Forge-X check, `S90phobos` contract, and `[update_manager phobos]` self-restart.
+
+Verification:
+- Live read-only AD5M (`192.168.0.150`, Forge-X `1.4.2-16-gef6988b8`, `moonraker_api = 'DISABLED'`, BusyBox v1.37.0 chroot): verified `/server/info` (`klippy_state: "ready"`, no failed components/warnings), `/server/webcams/list` (`4gx_camera`), `/machine/timelapse/lastframeinfo`, `/machine/update/status`, `/opt/config/mod/mod_params.json`, `zconf.sh` output, `wc -c`, and `start-stop-daemon -K -t -q` flags. No production files were modified; no motion, heat, restart, or print occurred.
+- Automated suites: full Debug Zig tests (`scripts/test.sh Debug`), `tools/coverage.sh` (upstream + Forge-X 100%), `shellcheck site/install.sh`, `biome lint --error-on-warnings site`, `mark.py --check`, `ruff`/`black`, and `pytest` (`tools/site/tests`, `tools/release/tests`, including mock-root `S90phobos` mode-gate/rotation/exit-wait test). Live ZIP self-update and reboot-mode switching on hardware were not executed.

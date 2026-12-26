@@ -824,7 +824,7 @@ pub const App = struct {
 
         // --- Server misc context (restart + logs/rollover) ---
         const server_misc_ctx = &bundle.server_misc_ctx;
-        server_misc_ctx.* = .{ .io = aio };
+        server_misc_ctx.* = .{ .io = aio, .core = core };
 
         // --- Notifier context (notifiers/list) ---
         const notifier_ctx = &bundle.notifier_ctx;
@@ -919,6 +919,8 @@ pub const App = struct {
             .restart_service = restartUpdatedService,
             .verify_service = verifyUpdatedService,
             .service_ctx = machine_ctx,
+            .self_restart = ServerMiscCtx.scheduleRestartForUpdateErased,
+            .self_restart_ctx = server_misc_ctx,
         };
 
         // --- Power device context (machine.device_power.*) ---

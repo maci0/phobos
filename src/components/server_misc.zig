@@ -6,6 +6,7 @@
 //!   (both fail with Moonraker's text since phobos has no log file/Klipper unit).
 
 const std = @import("std");
+const Core = @import("../server/core.zig").Core;
 const registry = @import("../server/registry.zig");
 const jv = @import("../json/value.zig");
 const error_text = @import("../util/error_text.zig");
@@ -20,6 +21,7 @@ const restart_delay: std.Io.Duration = .fromMilliseconds(100);
 
 pub const ServerMiscCtx = struct {
     io: std.Io,
+    core: ?*Core = null,
     printing_check: ?*const fn (*anyopaque) bool = null,
     printing_ctx: ?*anyopaque = null,
     /// True while the update manager works.
@@ -32,6 +34,22 @@ pub const ServerMiscCtx = struct {
     pub fn deinit(self: *ServerMiscCtx) void {
         if (self.restart_task) |*task| task.cancel(self.io);
         self.restart_task = null;
+    }
+
+    /// Schedule delayed in-place self-restart from off-Core `update_manager`
+    /// after phobos updates/recovers/rolls back its own install dir. Acquires
+    /// Core if wired; skips `update_busy` since the caller is the finishing update.
+    pub fn scheduleRestartForUpdate(self: *ServerMiscCtx) !void {
+        if (self.core) |core| core.lock(self.io);
+        defer if (self.core) |core| core.unlock(self.io);
+        if (self.printing_check) |isPrinting| if (isPrinting(self.printing_ctx.?)) return error.PrinterBusy;
+        if (self.on_restart == null) return error.ServiceUnavailable;
+        if (self.restart_task == null) self.restart_task = try self.io.concurrent(ServerMiscCtx.restartTask, .{self});
+    }
+
+    pub fn scheduleRestartForUpdateErased(ctx: *anyopaque) anyerror!void {
+        const self: *ServerMiscCtx = @ptrCast(@alignCast(ctx));
+        return self.scheduleRestartForUpdate();
     }
 
     fn restartTask(self: *ServerMiscCtx) void {
@@ -152,6 +170,57 @@ test "handleRestart: refused during a print, during an update and without a daem
     busy.store(false, .release);
     try testing.expectError(error.ServiceUnavailable, handleRestart(&ctx, .null, testing.allocator));
     try testing.expect(ctx.restart_task == null);
+}
+
+test "scheduleRestartForUpdate: bypasses update_busy, respects printing and daemon hook" {
+    RestartProbe.reset();
+    var core: Core = .{};
+    var printing = true;
+    var busy: std.atomic.Value(bool) = .init(true);
+    var ctx: ServerMiscCtx = .{
+        .io = testing.io,
+        .core = &core,
+        .printing_check = RestartProbe.isPrinting,
+        .printing_ctx = &printing,
+        .update_busy = &busy,
+        .on_restart = RestartProbe.restart,
+    };
+    defer ctx.deinit();
+    try testing.expectError(error.PrinterBusy, ServerMiscCtx.scheduleRestartForUpdateErased(&ctx));
+    printing = false;
+    try ServerMiscCtx.scheduleRestartForUpdateErased(&ctx);
+    try RestartProbe.restarted.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    ctx.restart_task.?.await(testing.io);
+    try testing.expectEqual(@as(u32, 1), RestartProbe.count.load(.monotonic));
+}
+
+test "fuzz scheduleRestartForUpdate: enforces printing and on_restart invariants" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var core: Core = .{};
+            var printing = smith.valueWithHash(bool, 0);
+            var busy: std.atomic.Value(bool) = .init(smith.valueWithHash(bool, 1));
+            const has_hook = smith.valueWithHash(bool, 2);
+            var ctx: ServerMiscCtx = .{
+                .io = testing.io,
+                .core = &core,
+                .printing_check = RestartProbe.isPrinting,
+                .printing_ctx = &printing,
+                .update_busy = &busy,
+                .on_restart = if (has_hook) RestartProbe.restart else null,
+            };
+            defer ctx.deinit();
+            const res = ctx.scheduleRestartForUpdate();
+            if (printing) {
+                try testing.expectError(error.PrinterBusy, res);
+            } else if (!has_hook) {
+                try testing.expectError(error.ServiceUnavailable, res);
+            } else {
+                try res;
+                try testing.expect(ctx.restart_task != null);
+            }
+        }
+    }.run, .{});
 }
 
 test "handleLogsRollover: no param puts both apps in failed, none in rolled_over" {

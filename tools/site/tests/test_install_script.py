@@ -46,7 +46,7 @@ case "$1 $2" in
            */gcode/script) echo "${set#* VALUE=}" > "$S/setting.${set%% *}" ;;
          esac ;;
     esac ;;
-  */S90phobos\\ start)
+  */S90phobos\\ start|*/S90phobos\\ force-start)
     if [ -f "$S/broken" ] && ! grep -q old "$D/phobos/phobos"; then exit 0; fi
     start phobos ;;
   */S90phobos\\ stop) stop phobos ;;
@@ -270,3 +270,82 @@ def test_random_options_are_refused(printer: Printer) -> None:
             continue
         assert printer.run(option).returncode == 1, option
     assert not (printer.state / "calls").exists()
+
+
+def test_generated_service_script_checks_mode_waits_and_rotates(
+    printer: Printer, tmp_path: Path
+) -> None:
+    printer.start("moonraker")
+    assert printer.run().returncode == 0
+    script = printer.service.read_text()
+    assert "should_start()" in script
+    assert "rotate_log()" in script
+    assert "force-start)" in script
+    assert "try-restart)" in script
+
+    # Exercise the generated S90phobos logic directly against a mock root.
+    root = tmp_path / "svc"
+    (root / "usr/sbin").mkdir(parents=True)
+    (root / "opt/config/mod/.shell/commands").mkdir(parents=True)
+    (root / "opt/config/mod_data").mkdir(parents=True)
+    (root / "data/logFiles").mkdir(parents=True)
+    (root / "run").mkdir(parents=True)
+    (root / "opt/config/mod/mod_params.json").write_text('{"moonraker_api":{}}')
+    vars_cfg = root / "opt/config/mod_data/variables.cfg"
+    vars_cfg.write_text("moonraker_api = MOONRAKER\n")
+    zconf = root / "opt/config/mod/.shell/commands/zconf.sh"
+    zconf.write_text(
+        "#!/bin/sh\n"
+        'val=$(awk -v k="$3" -F" *= *" \'$1 == k {print $2}\' "$1")\n'
+        'if [ -n "$val" ]; then echo "$val"; else echo "${4:-}"; fi\n'
+    )
+    zconf.chmod(0o755)
+    ssd = root / "usr/sbin/start-stop-daemon"
+    ssd.write_text(
+        "#!/bin/sh\n"
+        'echo "$*" >> "' + str(root / "ssd.log") + '"\n'
+        'case "$1" in\n'
+        '  -S) echo 4242 > "' + str(root / "run/phobos.pid") + '" ;;\n'
+        "  -K)\n"
+        '    if [ "$2" = "-t" ]; then\n'
+        '      c=$(cat "' + str(root / "alive") + '" 2>/dev/null || echo 0)\n'
+        '      if [ "$c" -gt 0 ]; then echo $((c - 1)) > "'
+        + str(root / "alive")
+        + '"; exit 0; fi\n'
+        "      exit 1\n"
+        "    fi ;;\n"
+        "esac\n"
+    )
+    ssd.chmod(0o755)
+    adapted = (
+        script.replace("/run/phobos.pid", str(root / "run/phobos.pid"))
+        .replace("/data/logFiles/phobos.log", str(root / "data/logFiles/phobos.log"))
+        .replace("/opt/config/mod", str(root / "opt/config/mod"))
+        .replace("/usr/sbin/start-stop-daemon", str(ssd))
+    )
+    svc = root / "S90phobos"
+    svc.write_text(adapted)
+    svc.chmod(0o755)
+    run_env = {"PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"}
+
+    # MOONRAKER mode must skip start cleanly.
+    res = subprocess.run([str(svc), "start"], env=run_env, check=True)
+    assert res.returncode == 0
+    assert not (root / "ssd.log").exists()
+
+    # USER_DEFINED mode rotates a >=2 MiB log and starts.
+    (root / "opt/config/mod_data/variables.cfg").write_text(
+        "moonraker_api = USER_DEFINED\n"
+    )
+    log_path = root / "data/logFiles/phobos.log"
+    log_path.write_bytes(b"x" * (2 * 1024 * 1024))
+    subprocess.run([str(svc), "start"], env=run_env, check=True)
+    assert not log_path.exists()
+    assert (root / "data/logFiles/phobos.log.1").stat().st_size == 2 * 1024 * 1024
+    assert (root / "run/phobos.pid").exists()
+
+    # stop waits until start-stop-daemon -K -t reports exit before removing PID.
+    (root / "alive").write_text("2\n")
+    subprocess.run([str(svc), "stop"], env=run_env, check=True)
+    assert not (root / "run/phobos.pid").exists()
+    assert (root / "alive").read_text().strip() == "0"

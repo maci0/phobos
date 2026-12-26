@@ -6,7 +6,9 @@ Refuses updates, recoveries, rollbacks, and refreshes during prints. Otherwise u
 
 ## Updating phobos itself
 
-Read [upgrade notes](../README.md#upgrading), then [download](../README.md#download-the-ad5m-binary), copy, stop old server, back up, and update `DAEMON` in boot script/launcher (keeping old binary for [rollback](../README.md#roll-back)). ZIP-installed phobos in its own directory (e.g. `/data/phobos`) can also use `[update_manager]` ([BUILDS.md#moonraker-zip-packages](BUILDS.md#moonraker-zip-packages)).
+Read [upgrade notes](../README.md#upgrading), then [download](../README.md#download-the-ad5m-binary), copy, stop old server, back up, and update `DAEMON` in boot script/launcher (keeping old binary for [rollback](../README.md#roll-back)).
+
+ZIP-installed phobos in its own directory (e.g. `/data/phobos`, as created by `install.sh`) supports one-click Fluidd/Mainsail self-updates via `[update_manager phobos]` (`type: zip`, `repo: maci0/phobos`, `path: /data/phobos`; [BUILDS.md#moonraker-zip-packages](BUILDS.md#moonraker-zip-packages)). After v0.16.0, unless `is_system_service: false` is set, `[update_manager phobos]` defaults `managed_services` to `phobos` and schedules an in-place daemon self-restart (`server.restart` / `std.process.replace`, preserving its PID) once the update, recovery, or rollback finishes (after all sources complete during a full update).
 
 ## Git sources
 
@@ -40,7 +42,7 @@ Sections missing `path` or with invalid options (e.g. malformed `pinned_commit`)
 
 ## Managed services
 
-Git/ZIP sources read `managed_services` (accepts own name, `klipper`, `moonraker`; defaults to own service if allowed unless `is_system_service: false`). Web clients have no services. Successful Git/ZIP changes, recoveries, or rollbacks restart managed services via machine provider (no-op Git updates skip restarts; provider failure returns error).
+Git/ZIP sources read `managed_services` (accepts own name, `klipper`, `moonraker`; defaults to own service if allowed unless `is_system_service: false`, including `phobos` for `[update_manager phobos]` ZIP sources). Web clients have no services. Successful Git/ZIP changes, recoveries, or rollbacks restart managed services via machine provider (no-op Git updates skip restarts; provider failure returns error). When `"phobos"` is in `managed_services`, phobos routes that restart through its own delayed in-place `server.restart` (`std.process.replace`) instead of the external service provider, running it after all other sources finish in full updates so the final completion notification and HTTP response flush first.
 
 ## Forge-X paths and service verification
 

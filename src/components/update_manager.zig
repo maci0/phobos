@@ -107,6 +107,10 @@ pub const UpdateCtx = struct {
     restart_service: ?*const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror!void = null,
     verify_service: ?*const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror!void = null,
     service_ctx: ?*anyopaque = null,
+    /// Schedules in-place daemon self-restart after `[update_manager phobos]`
+    /// updates/recovers/rolls back phobos (`managed_services: phobos`).
+    self_restart: ?*const fn (*anyopaque) anyerror!void = null,
+    self_restart_ctx: ?*anyopaque = null,
     response_handler: ?*const fn (*anyopaque, std.mem.Allocator, std.json.Value) anyerror!void = null,
     response_ctx: ?*anyopaque = null,
     git_failure: ?[]u8 = null,
@@ -1241,7 +1245,11 @@ fn runUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8) anyerro
     defer ctx.endMutation();
 
     notifyLine(ctx, alloc, app, proc_id, false, "Updating {s}...", .{app});
-    updateSource(ctx, alloc, src) catch |err| {
+    const need_self_restart = updateSource(ctx, alloc, src) catch |err| {
+        notifyLine(ctx, alloc, app, proc_id, true, "Error updating {s}: {s}", .{ app, failureText(ctx, alloc, err) });
+        return err;
+    };
+    if (need_self_restart) triggerSelfRestart(ctx) catch |err| {
         notifyLine(ctx, alloc, app, proc_id, true, "Error updating {s}: {s}", .{ app, failureText(ctx, alloc, err) });
         return err;
     };
@@ -1249,8 +1257,9 @@ fn runUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8) anyerro
     return .{ .string = "ok" };
 }
 
-/// The commands of one single-target update (see `runUpdate`).
-fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
+/// The commands of one single-target update (see `runUpdate`). Returns true
+/// when a deferred daemon self-restart (`phobos`) is pending.
+fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !bool {
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
     if (ctx.compatibility == .forge_x and src.type == .git_repo and src.managed_services.len > 0) {
         const verify = ctx.verify_service orelse return error.ServiceUnavailable;
@@ -1281,7 +1290,8 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
         }
         try updatePackages(ctx, alloc, src);
     }
-    if (changed) try restartServices(ctx, alloc, src);
+    if (changed) return try restartServices(ctx, alloc, src);
+    return false;
 }
 
 const invalid_repo = "Update aborted, repo not valid";
@@ -1463,14 +1473,27 @@ fn refreshNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
     try saveNetCache(ctx, alloc, src, release, current.version);
 }
 
-fn restartServices(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
-    if (src.managed_services.len == 0) return;
-    const restart = ctx.restart_service orelse return error.ServiceUnavailable;
-    const service_ctx = ctx.service_ctx orelse return error.ServiceUnavailable;
+fn restartServices(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !bool {
+    if (src.managed_services.len == 0) return false;
+    var need_self_restart = false;
     for (src.managed_services) |service| {
+        if (std.mem.eql(u8, service, "phobos") and ctx.self_restart != null) {
+            notifyLine(ctx, alloc, src.name, 0, false, "Restarting service {s}", .{service});
+            need_self_restart = true;
+            continue;
+        }
+        const restart = ctx.restart_service orelse return error.ServiceUnavailable;
+        const service_ctx = ctx.service_ctx orelse return error.ServiceUnavailable;
         notifyLine(ctx, alloc, src.name, 0, false, "Restarting service {s}", .{service});
         try restart(service_ctx, alloc, service);
     }
+    return need_self_restart;
+}
+
+fn triggerSelfRestart(ctx: *UpdateCtx) !void {
+    const restart = ctx.self_restart orelse return error.ServiceUnavailable;
+    const restart_ctx = ctx.self_restart_ctx orelse return error.ServiceUnavailable;
+    try restart(restart_ctx);
 }
 
 /// Run one git step of an update, storing its output as the failure text when it
@@ -1604,14 +1627,20 @@ fn runFullUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator) anyerror!std.json.Va
     defer ctx.endMutation();
 
     notifyLine(ctx, alloc, "full", proc_id, false, "Preparing full software update...", .{});
+    var need_self_restart = false;
     for (ctx.sources) |src| {
         if (src.undetected()) continue;
         notifyLine(ctx, alloc, "full", proc_id, false, "Updating {s}...", .{src.name});
-        updateSource(ctx, alloc, src) catch |err| {
+        const wants_self = updateSource(ctx, alloc, src) catch |err| {
             notifyLine(ctx, alloc, "full", proc_id, true, "Error updating {s}: {s}", .{ src.name, failureText(ctx, alloc, err) });
             return err;
         };
+        if (wants_self) need_self_restart = true;
     }
+    if (need_self_restart) triggerSelfRestart(ctx) catch |err| {
+        notifyLine(ctx, alloc, "full", proc_id, true, "Error updating phobos: {s}", .{failureText(ctx, alloc, err)});
+        return err;
+    };
     notifyLine(ctx, alloc, "full", proc_id, true, "Full Update Complete", .{});
     return .{ .string = "ok" };
 }
@@ -1642,13 +1671,19 @@ pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
 
     notifyLine(ctx, alloc, app, proc_id, false, "Recovering {s}...", .{app});
     // Git runs only when io and a repo path are set. Unit tests leave io null.
+    var need_self_restart = false;
     if (ctx.io != null) {
-        if (src.repo_path.len > 0) (if (net) recoverNet(ctx, alloc, src) else recoverRepo(ctx, alloc, src, hard)) catch |err| {
+        if (src.repo_path.len > 0) need_self_restart = (if (net) recoverNet(ctx, alloc, src) else recoverRepo(ctx, alloc, src, hard)) catch |err| {
             notifyLine(ctx, alloc, app, proc_id, false, "Error Recovering {s}", .{app});
             notifyLine(ctx, alloc, app, proc_id, true, "{s}", .{failureText(ctx, alloc, err)});
             return err;
         };
     }
+    if (need_self_restart) triggerSelfRestart(ctx) catch |err| {
+        notifyLine(ctx, alloc, app, proc_id, false, "Error Recovering {s}", .{app});
+        notifyLine(ctx, alloc, app, proc_id, true, "{s}", .{failureText(ctx, alloc, err)});
+        return err;
+    };
     notifyLine(ctx, alloc, app, proc_id, true, "{s} recovery finished", .{app});
     return .{ .string = "ok" };
 }
@@ -1656,7 +1691,7 @@ pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
 /// Forge-X `ZipDeploy.recover`: reinstall the configured repository's latest
 /// release, ignoring the cached release and the broken install's metadata,
 /// then restart the source's services.
-fn recoverNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
+fn recoverNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !bool {
     const io = ctx.io orelse return error.IoUnavailable;
     var rate: http_get.RateLimit = .{};
     defer storeRateLimit(ctx, rate);
@@ -1670,11 +1705,11 @@ fn recoverNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
         _ = try net_update.install(alloc, io, target, src, release, true);
         saveInstalled(ctx, alloc, src, release);
     }
-    try restartServices(ctx, alloc, src);
+    return try restartServices(ctx, alloc, src);
 }
 
-fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: bool) !void {
-    const io = ctx.io orelse return;
+fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: bool) !bool {
+    const io = ctx.io orelse return false;
     {
         try ctx.commands.lock(ctx.clock_io);
         defer ctx.commands.unlock(ctx.clock_io);
@@ -1700,10 +1735,12 @@ fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: boo
                 if (gitOutput(io, alloc, path, &describe_head, ctx)) |version|
                     saveRollback(ctx, alloc, src.name, .{ .commit = commit, .branch = branch, .version = version });
     }
-    try restartServices(ctx, alloc, src);
+    return try restartServices(ctx, alloc, src);
 }
 
 // --- POST /machine/update/rollback → machine.update.rollback ---
+
+const RollbackOutcome = enum { none, done, done_self_restart };
 
 /// Roll back source (`_handle_rollback`): previous web/zip install or
 /// `rollbackRepo` for git; emits `"Rollback not performed"` if unavailable, or
@@ -1720,24 +1757,29 @@ pub fn handleRollback(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     defer ctx.endMutation();
 
     notifyLine(ctx, alloc, app, proc_id, false, "Rolling Back {s}...", .{app});
-    const done = rollbackSource(ctx, alloc, src) catch |err| {
+    const outcome = rollbackSource(ctx, alloc, src) catch |err| {
         notifyLine(ctx, alloc, app, proc_id, false, "Error Rolling Back {s}", .{app});
         notifyLine(ctx, alloc, app, proc_id, true, "{s}", .{failureText(ctx, alloc, err)});
         return err;
     };
-    if (done) {
+    if (outcome == .done_self_restart) triggerSelfRestart(ctx) catch |err| {
+        notifyLine(ctx, alloc, app, proc_id, false, "Error Rolling Back {s}", .{app});
+        notifyLine(ctx, alloc, app, proc_id, true, "{s}", .{failureText(ctx, alloc, err)});
+        return err;
+    };
+    if (outcome != .none) {
         notifyLine(ctx, alloc, app, proc_id, true, "{s} rollback finished", .{app});
     } else notifyLine(ctx, alloc, app, proc_id, true, "Rollback not performed", .{});
     return .{ .string = "ok" };
 }
 
-fn rollbackSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !bool {
+fn rollbackSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !RollbackOutcome {
     {
         try ctx.commands.lock(ctx.clock_io);
         defer ctx.commands.unlock(ctx.clock_io);
         if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
         if (src.type == .git_repo) {
-            if (!try rollbackRepo(ctx, alloc, src)) return false;
+            if (!try rollbackRepo(ctx, alloc, src)) return .none;
         } else {
             const io = ctx.io orelse return error.IoUnavailable;
             const target = try net_update.Target.open(alloc, io, src.repo_path, ctx.gitEnvironment());
@@ -1745,8 +1787,7 @@ fn rollbackSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !bool 
             try net_update.rollback(alloc, io, target, src);
         }
     }
-    try restartServices(ctx, alloc, src);
-    return true;
+    return if (try restartServices(ctx, alloc, src)) .done_self_restart else .done;
 }
 
 /// GitRepo.rollback: check out the recorded branch and hard-reset it to the
@@ -3870,7 +3911,94 @@ test "fuzz service restart callbacks propagate failures without a command lock" 
             const source: Source = .{ .name = "fixture", .type = .git_repo, .managed_services = &.{"klipper"} };
             if (runner.fail) {
                 try testing.expectError(error.ServiceFailed, restartServices(&ctx, testing.allocator, source));
-            } else try restartServices(&ctx, testing.allocator, source);
+            } else try testing.expect(!try restartServices(&ctx, testing.allocator, source));
+        }
+    }.check, .{});
+}
+
+test "phobos ZIP updater defaults managed_services and uses self_restart" {
+    var cfg = config_helper.ConfigParser.init(testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString(
+        \\[update_manager phobos]
+        \\type: zip
+        \\repo: maci0/phobos
+        \\path: /data/phobos
+        \\[update_manager phobos_no_restart]
+        \\type: zip
+        \\repo: maci0/phobos
+        \\path: /data/phobos2
+        \\is_system_service: false
+    );
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const sources = try update_source.sourcesFromConfig(arena.allocator(), &cfg, null);
+    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = sources, .bus = null };
+    defer ctx.deinit();
+    const phobos_src = ctx.findSource("phobos").?;
+    try testing.expectEqual(@as(usize, 1), phobos_src.managed_services.len);
+    try testing.expectEqualStrings("phobos", phobos_src.managed_services[0]);
+    try testing.expectEqual(@as(usize, 0), ctx.findSource("phobos_no_restart").?.managed_services.len);
+
+    const SelfProbe = struct {
+        called: usize = 0,
+        fail: bool = false,
+        fn run(raw: *anyopaque) anyerror!void {
+            const p: *@This() = @ptrCast(@alignCast(raw));
+            p.called += 1;
+            if (p.fail) return error.ServiceUnavailable;
+        }
+    };
+    var probe: SelfProbe = .{};
+    ctx.self_restart = SelfProbe.run;
+    ctx.self_restart_ctx = &probe;
+    try testing.expect(try restartServices(&ctx, testing.allocator, phobos_src));
+    try testing.expectEqual(@as(usize, 0), probe.called);
+    try triggerSelfRestart(&ctx);
+    try testing.expectEqual(@as(usize, 1), probe.called);
+    probe.fail = true;
+    try testing.expectError(error.ServiceUnavailable, triggerSelfRestart(&ctx));
+}
+
+test "fuzz restartServices: phobos service routes to self_restart when wired" {
+    try std.testing.fuzz({}, struct {
+        fn check(_: void, smith: *std.testing.Smith) anyerror!void {
+            const Probe = struct {
+                svc_calls: usize = 0,
+                self_calls: usize = 0,
+                fn svc(raw: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!void {
+                    @as(*@This(), @ptrCast(@alignCast(raw))).svc_calls += 1;
+                }
+                fn self(raw: *anyopaque) anyerror!void {
+                    @as(*@This(), @ptrCast(@alignCast(raw))).self_calls += 1;
+                }
+            };
+            var probe: Probe = .{};
+            const is_phobos = smith.valueWithHash(bool, 0);
+            const has_self = smith.valueWithHash(bool, 1);
+            var ctx: UpdateCtx = .{
+                .clock_io = testing.io,
+                .gpa = testing.allocator,
+                .sources = &.{},
+                .bus = null,
+                .restart_service = Probe.svc,
+                .service_ctx = &probe,
+                .self_restart = if (has_self) Probe.self else null,
+                .self_restart_ctx = if (has_self) &probe else null,
+            };
+            defer ctx.deinit();
+            const src: Source = .{
+                .name = if (is_phobos) "phobos" else "fixture",
+                .type = .zip,
+                .managed_services = if (is_phobos) &.{"phobos"} else &.{"klipper"},
+            };
+            const wants_self = try restartServices(&ctx, testing.allocator, src);
+            try testing.expectEqual(is_phobos and has_self, wants_self);
+            try testing.expectEqual(@as(usize, if (is_phobos and has_self) 0 else 1), probe.svc_calls);
+            if (wants_self) {
+                try triggerSelfRestart(&ctx);
+                try testing.expectEqual(@as(usize, 1), probe.self_calls);
+            }
         }
     }.check, .{});
 }

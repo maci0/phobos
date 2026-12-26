@@ -101,15 +101,71 @@ write_service() {
 #!/bin/sh
 PID_FILE=/run/phobos.pid
 DAEMON=$DATA/phobos/phobos
+LOG_FILE=/data/logFiles/phobos.log
+
+should_start() {
+  cfg=/opt/config/mod/.shell/commands/zconf.sh
+  vars=/opt/config/mod_data/variables.cfg
+  [ -x "\$cfg" ] && [ -f "\$vars" ] || return 0
+  if grep -q '"moonraker_api"' /opt/config/mod/mod_params.json 2>/dev/null; then
+    mode=\$("\$cfg" "\$vars" --get moonraker_api __MISSING 2>/dev/null || echo __MISSING)
+    case "\$mode" in
+      USER_DEFINED|DISABLED) return 0 ;;
+      __MISSING)
+        [ "\$("\$cfg" "\$vars" --get disable_moonraker 0 2>/dev/null || echo 0)" = 1 ]
+        return \$?
+        ;;
+      *) return 1 ;;
+    esac
+  fi
+  [ "\$("\$cfg" "\$vars" --get disable_moonraker 0 2>/dev/null || echo 0)" = 1 ]
+}
+
+rotate_log() {
+  if [ -f "\$LOG_FILE" ] && [ "\$(wc -c < "\$LOG_FILE" 2>/dev/null || echo 0)" -ge 2097152 ]; then
+    mv -f "\$LOG_FILE" "\$LOG_FILE.1" 2>/dev/null || true
+  fi
+}
+
+start_daemon() {
+  rotate_log
+  /usr/sbin/start-stop-daemon -S -o -b -m -p "\$PID_FILE" -x "\$DAEMON" \\
+    -O "\$LOG_FILE" -- --compat forge-x -d /root/printer_data
+}
+
+stop_daemon() {
+  [ -f "\$PID_FILE" ] || return 0
+  /usr/sbin/start-stop-daemon -K -o -p "\$PID_FILE" -x "\$DAEMON" || return 1
+  i=0
+  while [ "\$i" -lt 30 ] && /usr/sbin/start-stop-daemon -K -t -q -p "\$PID_FILE" -x "\$DAEMON" 2>/dev/null; do
+    sleep 1
+    i=\$((i + 1))
+  done
+  rm -f "\$PID_FILE"
+}
 
 case "\$1" in
   start)
-    /usr/sbin/start-stop-daemon -S -o -b -m -p "\$PID_FILE" -x "\$DAEMON" \\
-      -O /data/logFiles/phobos.log -- --compat forge-x -d /root/printer_data
+    should_start || exit 0
+    start_daemon
+    ;;
+  force-start)
+    start_daemon
     ;;
   stop)
-    /usr/sbin/start-stop-daemon -K -o -p "\$PID_FILE" -x "\$DAEMON" || exit 1
-    rm -f "\$PID_FILE"
+    stop_daemon
+    ;;
+  restart)
+    stop_daemon
+    should_start || exit 0
+    start_daemon
+    ;;
+  try-restart)
+    if [ -f "\$PID_FILE" ] && /usr/sbin/start-stop-daemon -K -t -q -p "\$PID_FILE" -x "\$DAEMON" 2>/dev/null; then
+      stop_daemon
+      should_start || exit 0
+      start_daemon
+    fi
     ;;
   *) exit 1 ;;
 esac
@@ -179,7 +235,11 @@ install() {
     done
     write_service
     say "starting phobos"
-    service phobos start >/dev/null
+    if grep -q 'force-start)' "$SERVICE" 2>/dev/null; then
+        service phobos force-start >/dev/null
+    else
+        service phobos start >/dev/null
+    fi
     wait_for_answer || fail "phobos does not answer"
     undo=
 
