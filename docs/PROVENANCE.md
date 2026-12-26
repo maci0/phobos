@@ -4079,3 +4079,14 @@ With `cors_domains: *` and every address trusted, the same website could open th
 send G-code (which failed only because no Klipper was connected). Moonraker allows this too. The entry above and the
 notes of v0.14.8, "Websites on other hosts still cannot change anything", hold only for HTTP requests. README and the
 notes of v0.15.1 now say so.
+
+## 2026-12-26: v0.15.1 published and installed on the printer
+
+Decision: maintainer. The release has 21 files, their checksums match and all eight programs have an attestation. The
+command from the website updated the AD5M from v0.15.0: Klipper ready, no failed component, no warning, standby,
+targets zero. With the headers that Caddy passes on, an upload from `fluidd.example.com` to `moonraker.example.com` and
+its deletion worked there, and an upload from a foreign website got 403. The test file was removed. The previous
+program and the database are in `/data/phobos-backup-20261226-135108`.
+
+The WebSocket was to follow the same rule in a later version. The maintainer dropped that: Chromium 159 sends no
+`Sec-Fetch-Site` for a WebSocket, so proxies that work today could have lost their connection.
