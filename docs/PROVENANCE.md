@@ -3961,3 +3961,11 @@ Such a pattern now also admits POST, PUT, DELETE and PATCH from a page on the ho
 request, whatever the ports. Without `cors_domains`, and for websites on other hosts, nothing
 changed. A website that points its own host name at the printer passes the check, as it did before
 from the port of phobos. [THREAT_MODEL.md](THREAT_MODEL.md#t7-requests-from-other-websites) says so.
+
+## 2026-12-26: release 0.14.8
+
+Decision: maintainer. The ARM build of the release branch ran on the AD5M on loopback port 7126 with
+folders of its own, `trusted_clients: 0.0.0.0/0`, `cors_domains: *` and no Klipper. Uploads to
+`mod_data` from `http://kunos.local`, `http://kunos` and `http://192.168.0.150` answered 201, a
+deletion from `http://kunos.local` 200, and an upload from `http://evil.example` 403. The trial was
+removed afterwards, and the installed v0.13.2 kept running. Printing was not tested.
