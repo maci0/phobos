@@ -1,11 +1,7 @@
-"""Reproduce the old API coverage heatmap. This tool is retired.
+"""Retired coverage heatmap generator (replaced by tools/heatmap_png.py).
 
-The current picture comes from tools/heatmap_png.py.
-
-This script reads the Moonraker baseline and the output of phobos --dump-api,
-groups the endpoints and methods by component, and prints a Markdown table. The
-depth column was set by hand and does not describe the current code. See
-docs/api/COVERAGE_HEATMAP.md.
+Kept only to reproduce historical reports; hand-assigned depth scores do not
+reflect current code (see docs/api/COVERAGE_HEATMAP.md).
 """
 
 from __future__ import annotations
@@ -15,9 +11,7 @@ import sys
 from collections import defaultdict
 from typing import Any
 
-# The depth of each component (0.0-1.0), set by hand, with the notes of that
-# time. They stay as they were, so that old reports can be reproduced. Do not
-# update them and do not cite them.
+# Frozen historical hand-assigned depth scores (0.0-1.0); do not update or cite.
 DEPTH_SCORES: dict[str, float] = {
     # Fully implemented: real internals, production-ready
     "authorization": 0.95,

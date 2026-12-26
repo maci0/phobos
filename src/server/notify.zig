@@ -106,10 +106,8 @@ pub const NotifyBus = struct {
         return self.emitLocked(io, method, params);
     }
 
-    /// Like `emit`, but assumes the caller ALREADY holds the `Core` lock (e.g.
-    /// an API handler invoked through `Core.run`). Emitting via plain `emit`
-    /// from such a context would deadlock on the non-reentrant Core mutex, so
-    /// handlers that mutate state under the lock must use this variant.
+    /// Like `emit`, assuming `Core` is already held (avoids non-reentrant
+    /// Core deadlock from handlers running inside `Core.run`).
     pub fn emitLocked(self: *NotifyBus, io: Io, method: []const u8, params: std.json.Value) !void {
         if (self.conns.count(io) == 0) return;
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);

@@ -70,20 +70,15 @@ pub const DbCtx = struct {
     backup_dir: ?[]const u8 = null,
     printing_check: ?*const fn (*anyopaque) bool = null,
     printing_ctx: ?*anyopaque = null,
-    /// `[database] enable_database_debug` (default false, as `server.config`
-    /// reports). While false every `/debug/database/*` handler refuses, so
-    /// the namespace guards public routes enforce cannot be skipped by
-    /// calling the debug twin: an authenticated principal (incl. the
-    /// shared API key / trusted-IP user) otherwise reaches `authorized_users`
-    /// credential material the public API forbids. Set from config before
-    /// serving; registration stays unconditional for API reflection.
+    /// `[database] enable_database_debug` (default false, matching `server.config`).
+    /// While false, `/debug/database/*` refuses so authenticated callers (including
+    /// shared API key / trusted-IP) cannot bypass public namespace guards to reach
+    /// `authorized_users`. Set from config before serving; routes stay registered
+    /// for API reflection.
     enable_database_debug: bool = false,
-    /// Serialize backup/compact/restore/delete-backup. These run off Core, so
-    /// without this a retry or double-click races the first call: a duplicate
-    /// restore's prune can delete the backup another restore is reading, or a
-    /// delete removes it mid-restore. Held via tryLock (see lockMaintenance):
-    /// a concurrent duplicate refuses with Conflict and may retry after the
-    /// first operation finishes, instead of interleaving steps.
+    /// Serializes off-Core backup/compact/restore/delete-backup via `tryLock`
+    /// (`lockMaintenance`) so retries/double-clicks return Conflict instead of
+    /// interleaving (e.g., pruning or deleting a backup mid-restore).
     maintenance_mutex: std.Io.Mutex = .init,
     /// Owning allocator for cached `forbidden_namespaces` / `protected_namespaces`
     /// lists. When null (e.g. unit tests that omit `.gpa`), caching is disabled
@@ -146,10 +141,9 @@ fn dupPolicyList(gpa: std.mem.Allocator, val: ?std.json.Value) ![][]const u8 {
     return list.toOwnedSlice(gpa);
 }
 
-/// Ensure cached policy lists match `c.store.policyGeneration()`. When caching
-/// is active, returns the `std.Io` handle and leaves `policy_mutex` locked for
-/// the caller to unlock via `c.policy_mutex.unlock(io)`. Returns null when
-/// caching is unavailable (no `gpa`, no `io`, or backend lacks the hook).
+/// Sync cached policy lists with `c.store.policyGeneration()`. Returns `std.Io`
+/// with `policy_mutex` held (caller unlocks via `c.policy_mutex.unlock(io)`),
+/// or null if caching is unavailable (no `gpa`/`io` or backend hook).
 fn ensurePolicyCache(c: *DbCtx, alloc: std.mem.Allocator) !?std.Io {
     const gpa = c.gpa orelse return null;
     const io = c.io orelse return null;
@@ -243,11 +237,10 @@ fn buildItemResponse(
     return .{ .object = obj };
 }
 
-/// Debug routes are registered unconditionally (API reflection parity) but
-/// refuse while `[database] enable_database_debug` is off, the default
-/// `server.config` reports. They bypass the forbidden and protected namespace
-/// guards, so an identified caller must also be privileged. An absent identity
-/// is an internal caller, as in `requirePrivileged`.
+/// Debug routes stay registered for API reflection but refuse while
+/// `[database] enable_database_debug` is false. Because they bypass namespace
+/// guards, identified callers must be privileged; absent identity means an
+/// internal caller (as in `requirePrivileged`).
 fn requireDebugAccess(c: *DbCtx, params: std.json.Value) !void {
     if (!c.enable_database_debug) return error.Forbidden;
     return requirePrivileged(params);
@@ -493,13 +486,9 @@ fn ensureBackupDir(io: std.Io, dir: []const u8) !void {
         return err;
     };
     defer d.close(io);
-    // Fsync the leaf and its ancestors: createDirPathOpen may have just
-    // created `backup/` and/or `backup/database/`; without syncing the
-    // parents, a power loss between the first backup publish and its
-    // directory fsync (which syncs only the leaf) can lose the whole
-    // freshly created chain, silently taking the published backup with
-    // it. Best-effort per level: a sync failure here must not fail a
-    // backup whose publish already syncs the leaf, but log it.
+    // Fsync leaf and newly created ancestors (`backup/`, `backup/database/`)
+    // so power loss after publish cannot drop the new directory chain.
+    // Best-effort per level: log failures without failing a published backup.
     var cur: []const u8 = dir;
     // Bounded walk (paths are short); dirname returns null at the root.
     var depth: usize = 0;
@@ -560,21 +549,13 @@ fn printingRefusal(c: *DbCtx, alloc: std.mem.Allocator, params: std.json.Value, 
 
 // --- /server/database/compact (POST) ---
 
-/// Destructive database-lifecycle operations (delete backup, restore,
-/// compact) require a privileged principal (shared API key or trusted-IP
-/// identity), the same set that administers accounts and the API key
-/// (`authorization.isPrivilegedUser`). Any other authenticated user is
-/// refused: a stolen low-privilege credential must not be able to delete
-/// every backup or replace `authorized_users` wholesale via restore
-/// (see docs/BACKUP_RESTORE.md "Same credentials" and THREAT_MODEL T13).
-/// An absent identity is an internal caller (transports guarantee
-/// authentication before dispatch and inject identity for these methods;
-/// direct in-process/unit callers carry none) and stays allowed, matching
-/// the account-admin handlers. Backup *creation* is likewise
-/// privileged-only: the file is a plaintext copy of every secret in the
-/// store (password hashes, API key, JWT seeds), so letting any
-/// authenticated user mint one is a secret-exfiltration path equivalent
-/// to reading `authorized_users` directly (THREAT_MODEL T13/A7).
+/// Lifecycle ops (backup, delete backup, restore, compact) require a privileged
+/// principal (shared API key or trusted-IP, `authorization.isPrivilegedUser`);
+/// absent identity is an allowed internal caller (transports inject identity).
+/// Low-privilege users are refused: delete/restore can wipe backups or replace
+/// `authorized_users`, and backups contain plaintext secrets (password hashes,
+/// API key, JWT seeds; see docs/BACKUP_RESTORE.md "Same credentials" and
+/// THREAT_MODEL T13/A7).
 fn requirePrivileged(params: std.json.Value) !void {
     if (authorization.currentUser(params)) |cur| {
         if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
@@ -612,13 +593,10 @@ fn defaultBackupFilename(io: std.Io, alloc: std.mem.Allocator) ![]const u8 {
     return alloc.print("backup_{s}", .{timebuf[0..n]});
 }
 
-/// A backup name must address one file in the backup directory and
-/// must not collide with publish staging: `listBackups` hides every
-/// staging-suffixed entry and the retention prune reclaims them as
-/// orphans, so a backup so named would be acknowledged, never
-/// listed, and deleted by a later prune - silent loss of the only
-/// copy. SQLite staging appends the same suffix, so warn operators
-/// off it here.
+/// Must address one file in the backup dir and not collide with the publish
+/// staging suffix (used by both backends): `listBackups` hides staging files
+/// and retention pruning reclaims them as orphans, which would silently lose
+/// such a backup.
 fn backupFilenameValid(filename: []const u8) bool {
     if (filename.len == 0) return false;
     if (std.mem.findScalar(u8, filename, '/') != null) return false;
@@ -654,11 +632,8 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     try ensureBackupDir(io, dir_path);
     const filename = (try webreq.optional([]const u8, params, "filename")) orelse try defaultBackupFilename(io, alloc);
     if (!backupFilenameValid(filename)) return error_text.fail(error.InvalidParams, "Invalid name {s}.", .{filename});
-    // Refuse to overwrite an existing backup by name: both backends
-    // publish by atomic replace, so a repeated name (double-clicked
-    // scheduled backup, client retry, fat-fingered `filename`) would
-    // silently destroy the only copy of that restore point. A
-    // deliberate rotation must name a new file or delete the old one.
+    // Refuse overwriting an existing backup: atomic replace would silently
+    // destroy that restore point on retry or typo; require a new name or delete.
     if (try backupExists(io, alloc, dir_path, filename)) return error_text.fail(error.InvalidParams, "Backup file {s} already exists", .{filename});
     // Moonraker appends source name only in its own listing confusion; we keep
     // filename verbatim so restore/delete address the same path.
@@ -689,22 +664,13 @@ fn putPruned(alloc: std.mem.Allocator, obj: *std.json.ObjectMap, outcome: PruneO
     if (outcome.failed.len != 0) try obj.put(alloc, "prune_failed", .{ .string = outcome.failed });
 }
 
-/// Delete oldest backups beyond `max_backups` (newest kept). Best-effort:
-/// a failed prune never fails the backup that just succeeded, but the
-/// just-written file is always retained. Ordering is by file mtime, then
-/// name: default timestamped names sort chronologically, and the name
-/// tiebreak makes same-second bursts deterministic; explicitly named
-/// backups still bound total count. A crash-interrupted `<name>.tmp`
-/// staging file is past its publish/abort window once the fresh backup
-/// exists, so the prune reclaims it too (a later backup for the same
-/// name would overwrite it anyway; see backupDatabase).
-/// `retain` names the just-written backup and `protect` names the backup a
-/// pending restore is about to read: neither is ever pruned, even when its
-/// mtime ties with (or the filesystem reports it older than) seeded files
-/// created moments earlier. mtime alone cannot guarantee that. Without
-/// `protect`, pruning the pre-restore snapshot could delete the oldest
-/// backup, often the very one being restored.
-/// `alloc` is the request arena; the outcome borrows from it.
+/// Prune oldest backups beyond `max_backups` (best-effort; never fails the
+/// completed backup). Sorts by mtime then name (deterministic for same-second
+/// bursts; bounds named backups too). Also reclaims idle `<name>.tmp` staging
+/// orphans from interrupted publishes.
+/// Never prunes `retain` (just-written backup) or `protect` (pending restore
+/// source), even on mtime ties/skew, preventing deletion of the restore target.
+/// `alloc` is the request arena; outcome borrows from it.
 fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: []const u8, protect: ?[]const u8) PruneOutcome {
     const io = c.io orelse return .{};
     const dir_path = backupDir(c, alloc) catch |err| {
@@ -797,12 +763,10 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: []const u8, p
     return .{ .pruned = pruned.items, .failed = failed orelse "" };
 }
 
-/// Snapshot of the live database taken immediately before a restore, so a
-/// bad restore target (wrong backup, corrupted store) can be undone.
-/// Returns the snapshot filename. Restore refuses to proceed when this
-/// fails. Retention pruning is deferred to after a successful restore
-/// (see handleRestore): pruning here would delete the oldest backups
-/// even when the restore target then proves corrupt and nothing changed.
+/// Snapshot the live DB before restore so bad targets can be undone; returns
+/// filename and blocks restore on failure. Retention pruning runs only after
+/// restore succeeds (see `handleRestore`) so a corrupt target never triggers
+/// deletion of older backups.
 fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
     const io = c.io orelse return error.BackendError;
     const dir_path = try backupDir(c, alloc);
@@ -863,12 +827,9 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
         return error_text.fail(error.InvalidParams, "Restoration File {s} does not exist", .{filename});
     const src = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const src_z = try alloc.dupeSentinel(u8, src, 0);
-    // Undoable restore: snapshot current state first and refuse to
-    // overwrite it if the snapshot cannot be taken. Retention pruning
-    // runs only after the restore succeeds (retaining the snapshot and
-    // protecting the restore source): pruning before it would delete
-    // the oldest backups on a restore that then fails validation,
-    // destroying restore points while changing nothing.
+    // Snapshot live state first (abort if it fails). Prune only after restore
+    // succeeds (retaining snapshot, protecting source) so a failed validation
+    // cannot delete existing restore points.
     const snapshot = try snapshotBeforeRestore(c, alloc);
     const info = (try c.store.restoreDatabase(alloc, src_z)) orelse return error.BackendError;
     const prune = pruneBackupsRetain(c, alloc, snapshot, filename);
@@ -885,19 +846,10 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
 }
 
 // --- Registration ---
-//
-// JSON-RPC naming strategy for /server/database/item:
-//
-//   Moonraker's RequestType.all() registration verb-prefixes the three methods:
-//   server.database.get_item / post_item / delete_item (Mainsail/Fluidd call
-//   these over WS on init). phobos matches this by registering each verb with
-//   `multi_verb = true` below, so `deriveMethodName` emits the prefixed names.
-//   Same for /debug/database/item → debug.database.get_item / … .
-//
-//   For /server/database/backup (POST + DELETE), the baseline has two separate
-//   JSON-RPC names: server.database.post_backup and server.database.delete_backup.
-//   That is the multi-verb naming, so it is registered with both verbs in one
-//   call (multi=true → prefixed names).
+// Multi-verb routes (`multi_verb = true`) emit verb-prefixed JSON-RPC names via
+// `deriveMethodName`, matching Moonraker:
+// - `/server/database/item`, `/debug/database/item` → `{get,post,delete}_item`
+// - `/server/database/backup` (POST+DELETE) → `server.database.{post,delete}_backup`
 
 pub fn registerDatabase(reg: *Registry, ctx: *DbCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
@@ -1378,12 +1330,8 @@ test "handleCompact: response shape has previous_size/new_size" {
     probe.install();
     const result = try handleCompact(@ptrCast(&ctx), .null, a);
     try probe.expectPassed(1);
-    // Exact values, not >=0 (which a swapped-field bug would pass):
-    // a fresh in-memory DB holds the namespace_store table plus its
-    // PK autoindex and the history-order index open() adds
-    // (idx_namespace_store_ns_lenkey): 4 pages x 4096 = 16384 bytes
-    // before and after VACUUM (nothing to reclaim), from
-    // page_count*page_size.
+    // Pin exact page_count*page_size (catches swapped fields): fresh in-memory DB
+    // has namespace_store + PK autoindex + idx_namespace_store_ns_lenkey = 4*4096 = 16384 B.
     try testing.expectEqual(@as(i64, 16384), result.object.get("previous_size").?.integer);
     try testing.expectEqual(@as(i64, 16384), result.object.get("new_size").?.integer);
     try testing.expect(result.object.get("old_size") == null);
@@ -1460,11 +1408,8 @@ test "destructive backup lifecycle requires a privileged principal" {
     defer sqlite.deinit();
     try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 42 });
     var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir };
-    // Backup creation writes a plaintext copy of every secret in the
-    // store, so it is privileged-only like delete/restore/compact: a
-    // regular user's stolen JWT must not mint an exfiltratable copy.
-    // Seed past the cap first; alice's create is refused outright, and
-    // a privileged create still prunes.
+    // Backup creation is privileged-only (plaintext secrets): seed past cap,
+    // verify non-privileged alice is refused, and privileged create prunes.
     try ensureBackupDir(testing.io, bdir);
     var seed_dir = try std.Io.Dir.cwd().openDir(testing.io, bdir, .{});
     defer seed_dir.close(testing.io);
@@ -1593,13 +1538,8 @@ test "handleBackup: retention keeps newest backups and hides staging files" {
         has_fresh = true;
     };
     try testing.expect(has_fresh);
-    // The seeded staging file was this backup's own orphan pattern: the
-    // prune reclaims `*.tmp` files that are not another backup's live
-    // staging name, so a power loss mid-publish cannot leak storage.
-    // (`orphan.tmp` is not `fresh.tmp`, so it survives only while fresh;
-    // a second backup with a different retain name makes it reclaimable
-    // once idle. Here it is deleted because the prune ran and the file
-    // was already present before the publish.)
+    // Pre-existing idle `*.tmp` staging orphans are reclaimed by prune
+    // (avoiding storage leaks after mid-publish power loss).
     _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"fresh2\",\"_method\":\"POST\"}"), a);
     const orphan_stat = bdir_handle.statFile(testing.io, "orphan.tmp", .{ .follow_symlinks = false });
     if (orphan_stat) |_| {
@@ -1665,11 +1605,8 @@ test "handleRestore: failed restore does not prune retention" {
     defer sqlite.deinit();
     try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 7 });
     var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir };
-    // Corrupt restore target: present (passes the exists check and the
-    // pre-restore snapshot) but not a readable backup, so the restore
-    // itself fails. At the cap, the old order (snapshot + prune first)
-    // would delete the oldest seed before failing; the deferred prune
-    // must leave every existing backup untouched.
+    // Corrupt target passes exists + pre-restore snapshot, then fails restore;
+    // deferred prune must leave all existing backups at cap untouched.
     try ensureBackupDir(testing.io, bdir);
     var bdir_handle = try std.Io.Dir.cwd().openDir(testing.io, bdir, .{});
     defer bdir_handle.close(testing.io);
@@ -1729,11 +1666,8 @@ test "backup/restore/compact/delete: concurrent duplicate is refused, not interl
     try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 7 });
     var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir };
     _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\"}"), a);
-    // Simulate an in-flight operation (a retry/double-click racing the first
-    // call): the operation mutex is held, so every duplicate must refuse
-    // with Conflict instead of interleaving prune/delete/restore steps.
-    // Fresh ctx: a failed tryLock is a bug here, not a skip: returning
-    // SkipZigTest would silently drop the Conflict coverage below.
+    // Hold op mutex to simulate an in-flight call: concurrent duplicates must
+    // return Conflict. Fresh ctx: tryLock failure here is a bug, not a skip.
     try testing.expect(ctx.maintenance_mutex.tryLock());
     defer ctx.maintenance_mutex.unlock(testing.io);
     try testing.expectError(error.Conflict, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\"}"), a));
@@ -1757,10 +1691,8 @@ test "ensureBackupDir: creates the nested backup chain and is idempotent" {
     defer std.testing.allocator.free(root);
     const nested = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "backup", "database" });
     defer std.testing.allocator.free(nested);
-    // First call creates backup/database/ (and fsyncs each level);
-    // a second call over the existing chain succeeds too.
-    // Stat both levels: openDir(nested) alone would pass if only the leaf
-    // existed as a file or the parent chain were missing-but-recreated on open.
+    // First call creates+fsyncs backup/database/; second succeeds over existing chain.
+    // Stat both levels to verify parent chain exists (not recreated on open).
     try ensureBackupDir(io, nested);
     try ensureBackupDir(io, nested);
     var d = try std.Io.Dir.cwd().openDir(io, nested, .{});

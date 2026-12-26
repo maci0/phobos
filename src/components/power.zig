@@ -38,11 +38,9 @@ const Config = @import("../config/confighelper.zig").ConfigParser;
 
 const Registry = registry.Registry;
 
-/// Bounded replay ledger for `toggle` under an HTTP `Idempotency-Key`
-/// (transport-injected `_idempotency_key`): a lost-response retry must not
-/// flip the device back. Only the newest `capacity` operations are kept; a
-/// replay after that toggles again (same ceiling as the job_queue and api_key
-/// ledgers). Used under Core. Also serves WLED strips.
+/// Bounded FIFO replay ledger for `toggle` under HTTP `Idempotency-Key`
+/// (`_idempotency_key`; used under Core; shared with WLED). Keeps newest
+/// `capacity` ops so lost-response retries don't double-toggle.
 pub const ToggleLedger = struct {
     const Sha256 = std.crypto.hash.sha2.Sha256;
     const Id = [Sha256.digest_length]u8;
@@ -104,14 +102,11 @@ pub const max_devices: usize = 256;
 /// Devices whose scheduled work runs at the same time.
 const max_running = 16;
 
-/// Whether re-sending after `err` cannot deliver the request twice.
-/// A timeout, a closed connection or a truncated body is ambiguous: the
-/// device may already have acted on a request whose reply was lost, so only
-/// idempotent methods (GET/HEAD/PUT/DELETE/OPTIONS/TRACE) may be retried.
-/// `error.HttpStatusBeforeEffect` proves the device answered with a final
-/// status before applying any success effect (see `HttpStatus`), `error.HttpStatus`
-/// is ambiguous (a 5xx may follow the effect), and connect refusals never
-/// reached it, so only the former two are retryable for every method.
+/// True if retrying after `err` cannot double-execute: connect refusals and
+/// `HttpStatusBeforeEffect` (4xx before side effects) are always retryable;
+/// timeouts, disconnects, truncated bodies, and 5xx (`HttpStatus`) are
+/// ambiguous and retryable only for idempotent methods (GET/HEAD/PUT/DELETE/
+/// OPTIONS/TRACE).
 fn genericRequestRetryable(method: std.http.Method, err: anyerror) bool {
     if (err == error.Canceled) return false;
     const idempotent = switch (method) {
@@ -801,12 +796,9 @@ pub const PowerCtx = struct {
         return self.processDeviceKeyed(name, action, force, alloc, null);
     }
 
-    /// processDevice with a bounded `toggle` replay ledger: when `idem_key`
-    /// is set (HTTP Idempotency-Key for a toggle), a repeat returns the
-    /// recorded result without flipping again. The device stays claimed from
-    /// the check to the record, so concurrent duplicates cannot both proceed.
-    /// Keyless calls are unguarded. Only successful toggles are recorded; a
-    /// failed request may be retried.
+    /// `processDevice` with bounded `toggle` replay ledger (`idem_key`): replays
+    /// cached result without double-toggling; device stays claimed across check-
+    /// to-record so concurrent duplicates serialize. Only successes are recorded.
     pub fn processDeviceKeyed(self: *PowerCtx, name: []const u8, action: []const u8, force: bool, alloc: std.mem.Allocator, idem_key: ?[]const u8) ![:0]const u8 {
         const dev_name = try alloc.dupe(u8, name);
         defer alloc.free(dev_name);
@@ -819,12 +811,9 @@ pub const PowerCtx = struct {
         return state;
     }
 
-    /// Set the boot baseline (Moonraker `_set_initial_state`). Runtime callers
-    /// hold Core after validating bound services. GPIO lines are driven here,
-    /// off when no `initial_state` is configured, so a reported "off" is the
-    /// level on the pin. Other devices are left to the timer worker: their
-    /// transport may be down and must not delay startup. A failed device is
-    /// left in "error". Devices are driven in name order.
+    /// Apply boot baseline (`_set_initial_state`; Core held, name order). Drives
+    /// GPIO synchronously (defaulting to off); defers network devices to the
+    /// timer worker so offline hosts don't delay startup. Failures set `"error"`.
     pub fn applyInitialStates(self: *PowerCtx) void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
@@ -869,10 +858,8 @@ pub const PowerCtx = struct {
         try g.setValue(pin, on != dev.gpio_active_low);
     }
 
-    /// HTTP GET `url` (borrowed from `alloc`, not from a device) with Core
-    /// released. Returns the body in `alloc`, or null when io is not wired.
-    /// A `status` query is sent once: the timer worker repeats it, and retrying
-    /// here would keep the device claimed for longer.
+    /// HTTP GET `url` (borrowed from `alloc`, not device) off Core; returns body
+    /// in `alloc` or null without `io`. Single attempt (timer worker polls).
     fn deviceGet(self: *PowerCtx, alloc: std.mem.Allocator, url: []const u8, authorization: ?[]const u8, status: bool) !?[]u8 {
         const io = self.io orelse return null;
         const body = try alloc.alloc(u8, max_response_bytes);
@@ -898,12 +885,9 @@ pub const PowerCtx = struct {
         return driver.run(links, io, alloc, on);
     }
 
-    /// Switch device `name` on or off: drive its GPIO line or send its on/off
-    /// URL, then record the new state. On a device failure the state becomes
-    /// "error" and `error.DeviceRequestFailed` is returned. `name` must not
-    /// borrow from a device: Core is released during HTTP. The caller has
-    /// checked the printing lock; a print that starts during the request does
-    /// not undo the switch, so the result is recorded regardless.
+    /// Drive `name` (GPIO/HTTP; `name` must not borrow from device since Core is
+    /// released) and record state (`"error"` + `DeviceRequestFailed` on failure).
+    /// Caller checked printing lock; a print starting mid-request still records.
     fn setPower(self: *PowerCtx, alloc: std.mem.Allocator, name: []const u8, on: bool) !void {
         const dev = self.findDevice(name) orelse return error.NotFound;
         if (dev.disabled) return error.DeviceRequestFailed;
@@ -1005,10 +989,8 @@ pub const PowerCtx = struct {
         return self.devices.getPtr(name);
     }
 
-    /// Update a device's state in-place. `force` admits the move past the
-    /// `locked_while_printing` rule on either driven-state move: internal
-    /// drivers that already checked the lock (or were trusted to skip it)
-    /// pass true; the public `setState` below never does.
+    /// Update state in-place; `force` bypasses `locked_while_printing` for
+    /// internal callers that already checked/trusted it (`setState` passes false).
     fn setStateForced(self: *PowerCtx, name: []const u8, new_state: []const u8, force: bool) !void {
         const dev = self.devices.getPtr(name) orelse return error.NotFound;
         const state = canonicalState(new_state) orelse return error.InvalidParams;
@@ -1019,14 +1001,9 @@ pub const PowerCtx = struct {
         if (drives) dev.awaiting_status = false;
     }
 
-    /// Update a device's state in-place, enforcing the
-    /// `locked_while_printing` rule for moves between the driven states
-    /// ("on"/"off"): a locked device mid-print cannot be recorded as
-    /// switched through this entry point. Moves into the reported states
-    /// ("init"/"error") and same-state writes stay unrestricted: they
-    /// record what the device reported and never drive it. Callers that
-    /// already enforced the lock inside a driven operation keep using
-    /// `setStateForced` so a trusted `force` request is not re-rejected.
+    /// Update state in-place, enforcing `locked_while_printing` on `"on"`/`"off"`
+    /// transitions. Reported states (`"init"`/`"error"`) and no-op writes stay
+    /// unrestricted; trusted `force` paths use `setStateForced`.
     pub fn setState(self: *PowerCtx, name: []const u8, new_state: []const u8) !void {
         return self.setStateForced(name, new_state, false);
     }
@@ -1039,14 +1016,10 @@ pub const PowerCtx = struct {
         if (check(self.printing_ctx orelse return)) return error.PrinterLocked;
     }
 
-    /// Add or replace a device, copying all configuration strings.
-    /// `opts.state` must satisfy the same rule as `setState`, and
-    /// `opts.initial_state` must be on/off when set (the only values
-    /// `applyInitialStates` acts on); a rejected replacement leaves the
-    /// existing device untouched. Timer fields obey the same rules
-    /// `configure` enforces via `configFloat`: finite, shutdown delay
-    /// >= 0, restart delay and timer > 0. Otherwise scheduled
-    /// off/restart deadlines fire at once, never, or never compare.
+    /// Add or replace a device (copies config strings; rejected replacements
+    /// leave existing device untouched). Enforces `setState` rules on `opts.state`,
+    /// on/off on `initial_state`, and `configFloat` bounds on timers (finite,
+    /// shutdown delay >= 0, restart delay/timer > 0).
     pub fn addDevice(self: *PowerCtx, opts: Device) !void {
         if (canonicalState(opts.state) == null) return error.InvalidParams;
         if (opts.initial_state) |initial| if (!isDriven(initial)) return error.InvalidParams;
@@ -1117,10 +1090,8 @@ const GenericRequest = struct {
         self.response.body = try self.alloc.dupe(u8, self.response.body);
     }
 
-    /// Free a setter-owned url, sparing the borrowed default url (initial
-    /// value / reset target). In production self.alloc is a fixed buffer
-    /// (genericRequest) whose free is a no-op; in tests the same alloc
-    /// owns the slice and needs the free on replacement.
+    /// Free setter-owned URL, sparing borrowed default (no-op on production
+    /// fixed-buffer `genericRequest`; needed in tests).
     fn freeOwnedUrl(self: *GenericRequest) void {
         if (self.url.ptr != self.default_url.ptr) self.alloc.free(self.url);
     }
@@ -1429,12 +1400,8 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
         if (!std.mem.eql(u8, before, current.state)) try ctx.processChanged(name, alloc, externalActions(current, before));
         return (ctx.findDevice(name) orelse return error.NotFound).state;
     }
-    // Resolve "toggle" to the opposite of the current state. A device in
-    // "init"/"error" was never confirmed on or off, so it has no opposite
-    // to toggle to: reject rather than silently reporting a state that
-    // was never driven (the old else-branch resolved toggle of an
-    // unknown-state device to "off", matching no action and succeeding
-    // as a no-op). Status queries remain the way to re-read such a device.
+    // Reject toggle from `"init"`/`"error"` (no confirmed opposite state);
+    // callers must query `status` first rather than silently reporting `"off"`.
     const action: []const u8 = blk: {
         if (!std.mem.eql(u8, req, "toggle")) break :blk req;
         if (std.mem.eql(u8, current.state, "off")) break :blk "on";
@@ -1520,12 +1487,9 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
         break :blk canonicalAction(requested, &.{ "on", "off", "toggle" }) orelse return invalidAction(alloc, requested);
     } else "status";
 
-    // `toggle` is relative, not absolute: a lost-response retry with the
-    // same HTTP Idempotency-Key would flip the device back. The key is
-    // checked and recorded inside processDeviceKeyed while the device stays
-    // claimed, so concurrent duplicates serialize.
-    // Keyless calls keep Moonraker toggle-each-time behavior. `on`/`off`
-    // are absolute and need no ledger.
+    // Keyed `toggle` retries use `processDeviceKeyed` while device stays
+    // claimed (serializing concurrent duplicates). Keyless `toggle` and
+    // absolute `on`/`off` need no ledger.
     const idem: ?[]const u8 = if (std.mem.eql(u8, action, "toggle"))
         (webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null)
     else
@@ -1553,11 +1517,9 @@ fn requestFailure(ctx: *PowerCtx, params: std.json.Value, name: []const u8, acti
 // POST /machine/device_power/off      → batch off
 // ---------------------------------------------------------------------------
 
-/// Batch handler: each param key is a device name (values are ignored by
-/// Moonraker); keys starting with `_` are transport-injected and skipped.
-/// Returns `{ "<device>": "<state>" | "device_not_found" }`. As in Moonraker,
-/// the first device that cannot be switched fails the request and the devices
-/// after it are left alone.
+/// Batch handler (param keys are device names, values ignored, `_`-prefixed
+/// skipped). Returns `{ "<device>": "<state>" | "device_not_found" }`; aborts
+/// on first switch failure, leaving later devices untouched (Moonraker parity).
 fn handleBatch(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator, action: []const u8) anyerror!std.json.Value {
     const ctx: *PowerCtx = @ptrCast(@alignCast(ctx_ptr));
     var out: std.json.ObjectMap = .empty;

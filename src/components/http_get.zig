@@ -1,13 +1,7 @@
-//! Conditional HTTP GET helper built on the lower-level `std.http.Client.request`
-//! API so response headers (notably `ETag`) are observable; `Client.fetch`
-//! returns only the status. Announcements (RSS) use it for `If-None-Match`
-//! conditional fetches that skip unchanged downloads (304).
-//!
-//! Requests ask for `identity` encoding: `Response.reader` returns encoded
-//! bytes as-is, so an encoded reply fails with `HttpContentEncodingUnsupported`
-//! instead of handing compressed data to a parser.
-//! `requestToWriter` also streams plain or JSON request responses into a
-//! caller-owned writer; callers own deadlines and cancellation.
+//! Conditional HTTP GET over `std.http.Client.request` (exposes response
+//! headers like `ETag` for RSS `If-None-Match` / 304). Requests `identity`
+//! encoding and fails with `HttpContentEncodingUnsupported` on compressed
+//! replies. `requestToWriter` streams responses; callers own deadlines/cancel.
 
 const std = @import("std");
 const http = std.http;
@@ -102,11 +96,9 @@ fn redirectKeepsTls(from: std.Uri, to: std.Uri) bool {
     return Protocol.fromUri(from) != .tls or Protocol.fromUri(to) == .tls;
 }
 
-/// `Request.receiveHead` for a bodiless request whose response will be trusted
-/// or installed: any redirect from https to http fails with `InsecureRedirect`
-/// before the plaintext host is contacted. Call it in place of `receiveHead`,
-/// after `sendBodiless`; it honors `redirect_behavior`, and `req` stays owned by
-/// the caller. `redirect_buffer` must outlive `req`, whose `uri` may point into it.
+/// `receiveHead` wrapper after `sendBodiless`: rejects https→http downgrade
+/// redirects with `InsecureRedirect` before connecting. Honors `redirect_behavior`;
+/// caller owns `req`, and `redirect_buffer` must outlive `req`.
 pub fn receiveHeadKeepingTls(req: *http.Client.Request, redirect_buffer: []u8) !http.Client.Response {
     if (req.redirect_behavior == .unhandled) return req.receiveHead(redirect_buffer);
     // Bump-allocate from `redirect_buffer` so earlier hops' slices (scheme,
@@ -205,13 +197,10 @@ pub fn downloadToFile(io: Io, alloc: std.mem.Allocator, url: []const u8, output:
 /// A caller that passes `rate_out` reads release metadata, which decides what
 /// gets installed, so its redirects must keep TLS.
 pub fn requestToWriterRate(client: *http.Client, method: http.Method, url: []const u8, payload: ?[]const u8, headers: []const http.Header, writer: *Io.Writer, rate_out: ?*RateLimit) !http.Status {
-    // Caller headers (e.g. a device-template Authorization) travel in
-    // `extra_headers`, the only tier stdlib 0.17.1 actually emits in
-    // `sendHead` (`privileged_headers` is stripped on redirect but never
-    // written). Stdlib keeps `extra_headers` across cross-domain
-    // redirects, so when headers are present, redirects are not followed:
-    // the 3xx status is returned and the headers never reach a new origin.
-    // Header-less requests (release downloads) keep auto-redirects.
+    // Caller headers (e.g. Authorization) travel in `extra_headers` (stdlib
+    // 0.17.1 never writes `privileged_headers`). Because stdlib forwards
+    // `extra_headers` across redirects, disable redirects whenever headers are
+    // set; header-less requests (release downloads) keep auto-redirects.
     const follow_redirects = payload == null and headers.len == 0;
     var req = try openRequest(client, method, try std.Uri.parse(url), .{
         .headers = identity_headers,
@@ -724,12 +713,8 @@ test "fuzz requestToWriter validates unsupported URLs without network access" {
     }.run, .{});
 }
 
-// Structure-aware response fuzz: a local evil server replies with Smith-built
-// status line, ETag and body. Existing fuzz here covers only unsupported URLs
-// and RateLimit header parsing, never the response path of `getConditional`
-// (status handling, ETag UTF-8 capture, 16 MiB body cap). Invariants: on
-// success the body never exceeds the cap, a captured ETag is valid UTF-8,
-// and a 304 reports `not_modified` with an empty body.
+// Fuzz `getConditional` response handling (status, ETag UTF-8, 16 MiB cap):
+// success obeys body <= cap, valid UTF-8 ETag, and 304 → `not_modified` + empty.
 test "fuzz getConditional response: malformed remote replies stay bounded" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
@@ -787,12 +772,8 @@ test "fuzz getConditional response: malformed remote replies stay bounded" {
     }.run, .{});
 }
 
-// Counterpart for downloadToFile (update archive fetch): no fuzz test
-// reached it, so its max_bytes cap, require_nonempty Empty path and
-// HttpStatus handling over a hostile Content-Length/chunked-like reply
-// were unverified. Cap is small in the harness so truncation is cheap;
-// invariants: success implies written bytes == returned size <= cap and
-// (nonempty required => size > 0); a TooLarge reply never reports success.
+// Fuzz `downloadToFile` (small cap, `require_nonempty`, hostile Content-Length):
+// success implies bytes == size <= cap (and > 0 if required); TooLarge never succeeds.
 test "fuzz downloadToFile response: hostile replies stay within the byte cap" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {

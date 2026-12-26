@@ -1,17 +1,8 @@
-//! HTTP transport over `std.http.Server` (driven on top of an `std.Io.net`
-//! stream).
-//!
-//! A single `Registry` + `Dispatcher` back both transports:
-//!   * REST: look up the route by (method, path), authenticate, run the
-//!     handler under the serialized `Core`, then respond, wrapping the result
-//!     as `{"result": <r>}` unless the endpoint sets `wrap_result = false`.
-//!   * JSON-RPC: `POST /server/jsonrpc` authenticates like Moonraker's
-//!     `RPCHandler` (auth optional for the request, enforced per method) and
-//!     returns the JSON-RPC envelope verbatim.
-//!   * WebSocket: `/websocket` and `/klippysocket` upgrades pass tornado's
-//!     origin check (or `cors_domains`) and authenticate at the upgrade.
-//!
-//! Unknown route -> 404 with Moonraker's `{"error":{"code","message"}}` shape.
+//! HTTP transport over `std.http.Server` + `std.Io.net`, sharing `Registry` and `Dispatcher`:
+//! - REST: route lookup -> auth -> Core-serialized handler -> `{"result": <r>}` (unless `wrap_result = false`).
+//! - JSON-RPC: `POST /server/jsonrpc` (Moonraker `RPCHandler`: optional request auth, enforced per method).
+//! - WebSocket: `/websocket` and `/klippysocket` upgrades (origin/CORS + upgrade auth).
+//! Unknown routes return 404 `{"error":{"code","message"}}`.
 
 const std = @import("std");
 const Io = std.Io;
@@ -48,22 +39,12 @@ const octoprint_upload_path = "/api/files/local";
 /// Moonraker `[server] max_websocket_connections` default.
 pub const default_max_websocket_connections = 50;
 
-/// Default absolute deadline for receiving one HTTP head (request line +
-/// headers). Tornado's idle default is 3600 s, but that lets a slow-loris
-/// client pin one of the bounded connection slots for an hour per byte-trickle;
-/// 60 s is the conventional head deadline (nginx `client_header_timeout`
-/// default) and far above any real client's head time. Operators may raise it
-/// via `[server] http_header_timeout` (seconds, 1..3600; a present-but-
-/// out-of-range value fails startup; see `App.setParsedConfig`).
+/// Default absolute HTTP head deadline (60 s vs Tornado's 3600 s to curb slowloris).
+/// Configurable via `[server] http_header_timeout` (1..3600 s; out-of-range fails startup).
 pub const default_http_header_timeout: Io.Duration = .fromSeconds(60);
 
-/// Default idle timeout for one HTTP request body read: each underlying
-/// socket read gets this long, so a steadily progressing upload is not
-/// capped total-time but a peer that stops sending cannot hold the
-/// connection forever (the head deadline is lifted once headers parse).
-/// nginx client_body_timeout semantics. Operators may raise it via
-/// [server] http_body_timeout (seconds, 1..3600; out-of-range fails
-/// startup - see App.setParsedConfig).
+/// Default per-read idle timeout for HTTP bodies (streamed uploads stay unbounded total-time).
+/// Configurable via `[server] http_body_timeout` (1..3600 s; out-of-range fails startup).
 pub const default_http_body_timeout: Io.Duration = .fromSeconds(60);
 
 fn routeHasTransport(route: *const Route, kind: TransportType) bool {
@@ -100,27 +81,20 @@ fn authenticateCached(srv: *Server, transport: TransportType, creds: HttpCreds, 
     }, auth_required);
 }
 
-/// A built HTTP response: status + JSON body. The body is owned by the caller's
-/// allocator (typically a per-request arena), or points to static/cached bytes
-/// that outlive the request and are never freed individually.
+/// Built HTTP response (`body` owned by request arena or static/cached).
 pub const Response = struct {
     status: std.http.Status,
     body: []const u8,
     /// Sent in place of the JSON and CORS headers.
     headers: ?[]const std.http.Header = null,
-    /// `Allow` header value for a 405 response (RFC 9110 §15.5.6). Null on every
-    /// other response; the transport appends it from here so the header is
-    /// derived once, in `handleParsed`, where the route is known.
+    /// `Allow` header for 405 responses (RFC 9110 §15.5.6; null otherwise).
     allow: ?[]const u8 = null,
     /// `Retry-After` header value (seconds) for a 429, arena-owned like
     /// `allow`. Null on every other response.
     retry_after: ?[]const u8 = null,
     /// `Location` header value of a stored upload, arena-owned.
     location: ?[]const u8 = null,
-    /// When set, the transport streams this file from disk in fixed-size chunks
-    /// instead of sending `body`, so large gcode downloads use constant memory
-    /// rather than buffering the whole file in the request arena. `body` is
-    /// ignored when this is non-null.
+    /// File handle to stream in fixed chunks (constant memory; ignores `body` when non-null).
     file_request: ?file_manager.Resolved = null,
     /// Authenticated username for the access log; null for anonymous or
     /// unrouted requests.
@@ -137,9 +111,7 @@ pub const Server = struct {
     /// can construct a Server without it; when null, upgrade requests are
     /// rejected (400) instead of handed off.
     conns: ?*connections.Connections = null,
-    /// Authorization component. When set, requests are authenticated via the
-    /// JWT → oneshot → API key → trusted chain and the resolved user is
-    /// injected into access.* params. When null, every request is allowed.
+    /// Auth component (JWT -> oneshot -> API key -> trusted; injects user into `access.*`; null allows all).
     auth: ?*authz.AuthCtx = null,
     /// File manager context backing upload/download + the
     /// GET/DELETE /server/files/<root>/<path> routes. Optional so tests can
@@ -214,10 +186,7 @@ pub fn pathOf(target: []const u8) []const u8 {
     return target[0 .. std.mem.findAny(u8, target, "?#") orelse target.len];
 }
 
-/// Parse a target's query string ("...?a=1&b=two") into a JSON object with
-/// string values. Returns `.null` when there is no query string. Keys/values
-/// use request-arena storage when decoding is needed, otherwise borrow `target`.
-/// Form query strings decode '+' as a space; URL paths keep literal '+'.
+/// Parse query string into JSON string-map (`.null` if absent; decodes `+` as space; borrows `target` when unchanged).
 pub fn queryParams(alloc: std.mem.Allocator, target: []const u8) !std.json.Value {
     const q_idx = std.mem.findScalar(u8, target, '?') orelse return .null;
     var query = target[q_idx + 1 ..];
@@ -364,9 +333,7 @@ fn transportRouteVerb(srv: *const Server, path: []const u8) ?RequestType {
     return null;
 }
 
-/// `Allow` value for the verbs the path serves over HTTP, in `alloc`; null when
-/// no HTTP route serves it. File downloads and deletes are matched by prefix and
-/// never enter the registry. OPTIONS is answered on every path.
+/// Build `Allow` header for served HTTP verbs (null if unrouted; includes prefix file routes and `OPTIONS`).
 fn allowedMethodsForPath(srv: *Server, path: []const u8, alloc: std.mem.Allocator) !?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (std.enums.values(RequestType)) |v| {
@@ -432,10 +399,7 @@ fn handleJsonRpc(srv: *Server, transport: TransportType, body: []const u8, creds
     return .{ .status = .ok, .body = bytes };
 }
 
-/// Core request handling, independent of sockets, so it can be unit- and
-/// fuzz-tested directly. Produces the response body + status for a parsed
-/// request. `creds` are the credentials extracted by the socket layer;
-/// `alloc` should be a per-request arena.
+/// Socket-independent HTTP dispatcher (unit/fuzz testable); allocates response in per-request `alloc`.
 pub fn handleParsed(
     srv: *Server,
     transport: TransportType,
@@ -478,10 +442,8 @@ fn handleParsedWithStart(
     if (method == .GET and std.mem.eql(u8, path, "/"))
         return welcome.response(srv, creds, authenticate(srv, transport, creds, alloc, true) != .unauthorized, alloc);
 
-    // File manager download / delete: /server/files/<root>/<path...>. Matched by
-    // prefix so the dynamic tail is captured. Skips the named sub-routes
-    // (list, roots, directory, ...) which the registry already owns. Moonraker
-    // serves these through AuthorizedFileHandler (auth required).
+    // Prefix-matched file download/delete (`/server/files/<root>/<path...>`, auth required,
+    // excluding named registry sub-routes like list/roots/directory).
     if ((method == .GET or method == .DELETE) and isFileServePath(path)) {
         if (srv.file_ctx) |fctx| {
             const outcome = authenticate(srv, transport, creds, alloc, true);
@@ -533,10 +495,7 @@ fn routeResponse(
     started_ns_opt: ?u64,
     alloc: std.mem.Allocator,
 ) !Response {
-    // Moonraker merges query and form arguments, then a JSON object body over
-    // them. A non-empty body that is neither is a client error (400), so a
-    // typo in it is never hidden by the query string. Any body that parses as
-    // form pairs is form data: handleParsed receives no Content-Type.
+    // Merge query/form args with JSON object body; non-empty body that is neither returns 400 (no silent query fallback).
     var args: std.json.ObjectMap = .empty;
     var fields: std.json.ObjectMap = .empty;
     // `objects/` routes name Klipper objects, which may contain a colon.
@@ -571,15 +530,8 @@ fn routeResponse(
     if (pattern) |m| try args.put(alloc, m.name, .{ .string = m.value });
     const params: std.json.Value = .{ .object = args };
 
-    // Run the handler under the serialized core. `Core.run` needs a
-    // comptime-known function, so dispatch the runtime handler pointer through a
-    // fixed trampoline. `off_core` read routes skip the lock and run in parallel
-    // (same decision the JSON-RPC dispatcher makes, so both transports agree).
-    // Timing starts before the lock so Core contention counts toward latency,
-    // matching the JSON-RPC dispatcher: without this, a slow REST handler
-    // (e.g. a Klippy round-trip stall) left no line at all -- its 200 stayed
-    // silent and `logAccess` drops 2xx -- while the same method via
-    // JSON-RPC logged.
+    // Dispatch under Core via fixed trampoline (`off_core` runs unlocked, matching JSON-RPC).
+    // Start timer pre-lock so Core contention counts toward slow-request logging.
     const started_ns = started_ns_opt orelse clock.monotonicNanos(srv.io);
     defer jsonrpc.logSlowDispatch(transport, path, started_ns, srv.io, .{});
     if (!route.off_core) srv.core.lock(srv.io);
@@ -686,9 +638,7 @@ fn peerAddress(buf: []u8, address: net.IpAddress) ![]const u8 {
     };
 }
 
-/// Serve a single HTTP connection: build the std.http.Server over the stream,
-/// receive the head, dispatch, and respond. Keeps the connection alive for
-/// subsequent requests until the client closes or an error occurs.
+/// Serve one HTTP keep-alive connection until EOF or error.
 pub fn serveConn(srv: *Server, stream: net.Stream) void {
     // Disconnect/read/write failures are handled (and swallowed) inside
     // serveConnInner; anything escaping here is a handler fault worth logging.
@@ -703,9 +653,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
     var peer_ip_buf: [64]u8 = undefined;
     const peer_ip = try peerAddress(&peer_ip_buf, stream.socket.address);
 
-    // Reader storage also backs WebSocket input after upgrade. Keep the normal
-    // input buffer at 16 KiB; larger messages grow lazily in util/ws_message.zig.
-    // The writer streams responses and notifications through its 8 KiB buffer.
+    // 16 KiB reader (reused post-WS upgrade; large WS frames grow lazily in ws_message.zig) + 8 KiB writer.
     var sbuf: [16 * 1024]u8 = undefined;
     var read_deadline: SocketDeadline = .{ .base_io = io, .timeout = .none };
     var s_r = stream.reader(read_deadline.io(), &sbuf);
@@ -789,22 +737,14 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
             .other, .none => {},
         }
 
-        // Body reads (buffered and streaming upload) run under an idle
-        // timeout: the absolute head deadline no longer applies, and
-        // without this a peer that sends headers then nothing pins the
-        // connection indefinitely.
+        // Idle timeout per body read (head deadline lifted once headers parsed).
         if (reserved) {
             read_deadline.timeout = reserve_deadline;
         } else if (has_body) {
             read_deadline.timeout = .{ .duration = .{ .raw = srv.http_body_timeout, .clock = .awake } };
         }
 
-        // CSRF guard for ambient (trusted-IP) auth: a cross-origin browser
-        // "simple" request (e.g. text/plain POST, no preflight) carries the
-        // victim's source IP, which trusted_clients may authenticate. When
-        // an Origin is present on a state-changing method, `changeAllowed`
-        // decides. No Origin (non-browser clients) passes; safe methods and
-        // preflight are unaffected.
+        // CSRF guard against cross-origin browser simple requests under ambient trusted-IP auth.
         switch (req.head.method) {
             .POST, .PUT, .DELETE, .PATCH => {
                 if (!changeAllowed(srv.cors_domains, creds.origin, creds.host, creds.fetch_site, srv.auth)) {
@@ -822,17 +762,11 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
             else => {},
         }
 
-        // Streaming upload: handle POST /server/files/upload before reading the
-        // body, so a large gcode streams to disk in constant memory instead of
-        // buffering the whole multipart blob in the request arena.
-        // `/api/files/local` is the OctoPrint slicer-upload alias.
+        // Stream uploads (`/server/files/upload`, OctoPrint `/api/files/local`) directly to disk.
         const is_octo_upload = std.mem.eql(u8, path, octoprint_upload_path);
         if (req.head.method == .POST and (std.mem.eql(u8, path, upload_path) or is_octo_upload)) {
             if (srv.file_ctx) |fctx| {
-                // File upload is a write primitive and must pass the same auth
-                // chain as every other REST route (Moonraker's upload handler is
-                // auth_required). Reject before touching the multipart body,
-                // without a 100 Continue, then close.
+                // Authenticate upload before reading body (no 100 Continue), then close on refusal.
                 const outcome = authenticate(srv, .HTTP, creds, alloc, true);
                 if (outcome == .unauthorized) return refuseRequest(io, &req, alloc, headers, .unauthorized, "Unauthorized", target, creds, started_ns);
                 if (is_octo_upload and !srv.octoprint_upload) return refuseRequest(io, &req, alloc, headers, .not_found, "Not Found", target, creds, started_ns);
@@ -851,19 +785,12 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
             }
         }
 
-        // Content-Type gate: JSON-RPC and form bodies are parsed as JSON
-        // below. A browser "simple request" (no preflight) can send
-        // text/plain; requiring application/json for a nonempty JSON-RPC
-        // body forces a preflight cross-origin, defence in depth beside
-        // the Origin guard above. GET/HEAD/OPTIONS and empty bodies pass;
-        // curl-style clients that omit the header on an empty body still work.
+        // Require application/json on nonempty JSON-RPC bodies (defense in depth forcing CORS preflight).
         if (has_body and is_jsonrpc and !contentTypeIs(creds.content_type, "application/json")) {
             return refuseRequest(io, &req, alloc, headers, .unsupported_media_type, "Unsupported Media Type", target, creds, started_ns);
         }
 
-        // After a failure the body is not fully consumed, so its remainder must
-        // not be parsed as the next request.
-        // The path alone names a stop, so its handler waits for no body.
+        // Unconsumed body remainder invalidates keep-alive; emergency stop ignores body.
         const body = if (reserved and !is_jsonrpc) "" else readBody(&req, alloc) catch |err| switch (err) {
             error.ReadFailed, error.WriteFailed => return std.log.warn("http {t} {s} body read from {s} failed ({s})", .{ req.head.method, path, creds.remote_ip orelse "?", @errorName(err) }),
             error.StreamTooLong => return refuseRequest(io, &req, alloc, headers, .payload_too_large, "Request body too large", target, creds, started_ns),
@@ -884,10 +811,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         }
 
         const resp = handleParsedWithStart(srv, .HTTP, verb, target, body, creds, started_ns, alloc) catch |err| blk: {
-            // Nothing above logged this: an allocation failure building the
-            // request (arena dupe of target/creds) escapes the handler-error
-            // logging inside handleParsed. Name the target so the 500 is
-            // attributable; the body itself stays generic.
+            // Log pre-dispatch arena OOM (outside handleParsed) with target; keep reply generic.
             std.log.warn("http {s} failed before dispatch ({s})", .{ pathOf(target), @errorName(err) });
             break :blk Response{ .status = .internal_server_error, .body = "{\"error\":{\"code\":500,\"message\":\"Internal Server Error\"}}" };
         };
@@ -971,11 +895,8 @@ const tchar_lut: [256]bool = blk: {
     break :blk table;
 };
 
-/// False for a head that a proxy in front could frame differently from
-/// std.http (request smuggling, RFC 9112 §6 and §11.2): both body-length
-/// headers, a transfer coding other than plain `chunked`, a Content-Length
-/// that is not all digits, a name that is not a token, or a bare CR, LF or NUL.
-/// `head` is a complete head that std.http already parsed.
+/// Reject smuggling-ambiguous HTTP heads (RFC 9112 §6/§11.2): CL+TE, non-chunked TE,
+/// non-digit CL, invalid header name token, or bare CR/LF/NUL.
 fn hasCtlBreak(s: []const u8) bool {
     for (s) |c| {
         if (c <= '\r' and (c == 0 or c == '\r' or c == '\n')) return true;
@@ -1009,14 +930,8 @@ fn headUnambiguous(head: []const u8) bool {
     return !(has_length and has_coding);
 }
 
-/// Moonraker's `PrimaryRouter.log_request` without verbose logging: 200,
-/// 204, 206 and 304 are silent; other statuses log at info below 400, else
-/// warn. Moonraker logs 5xx at error; phobos keeps request failures at warn,
-/// as `jsonrpc.logFault` does. The log function escapes control bytes in
-/// `target`.
-/// A response that was never sent, or a download cut short, gets its own warn
-/// line instead.
-/// WebSocket upgrades answer outside this path and are not access-logged.
+/// Access log matching Moonraker `PrimaryRouter.log_request`: 200/204/206/304 silent,
+/// <400 info, >=400 warn (control bytes escaped by log sink; WS upgrades logged separately).
 fn logAccess(status: std.http.Status, method: std.http.Method, target: []const u8, creds: HttpCreds, user: ?[]const u8, started_ns: u64, io: Io) void {
     switch (status) {
         .ok, .no_content, .partial_content, .not_modified => return,
@@ -1129,10 +1044,7 @@ test "accessLine matches Moonraker's access-log text" {
     try std.testing.expect(std.mem.find(u8, dirty2, "\\x07") != null);
 }
 
-/// Upgrade `/websocket` or `/klippysocket`, following Moonraker's
-/// `WebSocket.prepare` / `BridgeSocket.prepare` and tornado's origin check.
-/// The client socket authenticates at the upgrade; a failure leaves the
-/// session open but unauthenticated. The bridge socket requires it.
+/// Upgrade `/websocket` (auth optional, marks `need_auth` on failure) or `/klippysocket` (auth required).
 fn serveUpgrade(
     srv: *Server,
     req: *std.http.Server.Request,
@@ -1147,13 +1059,7 @@ fn serveUpgrade(
 ) void {
     const refuse = struct {
         fn f(r: *std.http.Server.Request, a: std.mem.Allocator, h: []const std.http.Header, status: std.http.Status, msg: []const u8) void {
-            // Upgrade refusals answer outside `logAccess` (accepted upgrades
-            // are not access-logged either), so without this line a refused
-            // Klippy bridge or client socket -- auth failure, connection cap,
-            // cross-origin -- leaves no trace at all. Log before responding:
-            // the respond can fail on a dead socket, which must not take the
-            // evidence with it. `msg` is a compile-time literal here, never
-            // wire data, so no escaping is needed (the sink escapes anyway).
+            // Log upgrade refusal before responding (outside `logAccess`; response may fail on dead socket).
             std.log.warn("websocket upgrade refused ({d} {s})", .{ @backingInt(status), msg });
             const b = errorBody(a, @backingInt(status), msg) catch return;
             r.respond(b, .{ .status = status, .extra_headers = h, .keep_alive = false }) catch {};
@@ -1355,11 +1261,7 @@ fn originAuthority(origin: []const u8) struct { netloc: []const u8, hostport: []
     return .{ .netloc = netloc, .hostport = hostport, .plain = hostport.len == after_scheme.len };
 }
 
-/// Tornado `WebSocketHandler.check_origin` with Moonraker's CORS fallback: no
-/// origin, or one whose host[:port] equals the Host header, is allowed;
-/// otherwise CORS patterns or trusted Origin IPs must allow it. A pattern that
-/// names no host counts if `allow_wildcard` is set or the page is on the host of
-/// the request, such as a web interface on port 80.
+/// Tornado `check_origin` + Moonraker CORS/trusted-IP fallback (wildcard counts when `allow_wildcard` or same hostname).
 fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
     const o = origin orelse return true;
     const scheme_sep = std.mem.find(u8, o, "://");
@@ -1372,10 +1274,7 @@ fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[
     return corsOriginAllowed(cors_domains, o, auth, allow_wildcard or (host != null and sameHostName(o, host.?)));
 }
 
-/// What the browser says about the page that sent a request, from
-/// `Sec-Fetch-Site`. Pages cannot set or change this header, and it stays true
-/// behind a reverse proxy that rewrites Host. Browsers send it to HTTPS
-/// and loopback addresses only.
+/// Browser `Sec-Fetch-Site` value (unforgeable; survives proxy Host rewrite; HTTPS/loopback only).
 const FetchSite = enum {
     same_origin,
     same_site,
@@ -1389,10 +1288,8 @@ const FetchSite = enum {
     }
 };
 
-/// True if a state-changing HTTP request may run. Besides the origins of
-/// `originAllowed`, a page of the same origin may always change things. With a
-/// wildcard in `cors_domains`, so may a page of the same site (another port or
-/// subdomain), on the host name of the request, or with a name of the home network.
+/// True if a state-changing HTTP request is permitted (originAllowed, same-origin, or under wildcard:
+/// same-site, same hostname, or home-network suffix).
 fn changeAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, site: FetchSite, auth: ?*const authz.AuthCtx) bool {
     return switch (site) {
         .same_origin => true,
@@ -1401,9 +1298,7 @@ fn changeAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[
     };
 }
 
-/// Endings of names that only a home network resolves. No public website can
-/// have one: the public DNS has none of them. `.lan` and `.home` are not formally
-/// reserved. Endings of public domains, such as `fritz.box`, do not belong here.
+/// Private/home-network suffixes absent from public DNS (`.lan`/`.home` unreserved; exclude public domains like `fritz.box`).
 const home_suffixes = [_][]const u8{ ".lan", ".local", ".home", ".home.arpa", ".internal", ".localdomain" };
 
 /// True if a web page's `origin` has a name that ends in one of `home_suffixes`.
@@ -1431,18 +1326,13 @@ fn withoutPort(authority: []const u8) []const u8 {
     return authority[0 .. std.mem.findScalar(u8, authority, ':') orelse authority.len];
 }
 
-/// Parsed single `Range: bytes=` request: `.satisfiable(start, end_incl)`,
-/// `.unsatisfiable` (416), or `.ignore` (serve the full body with 200:
-/// other units, multi-range sets, and malformed values; RFC 9110 §14.2
-/// permits ignoring a Range header entirely).
+/// Parsed single `Range: bytes=` header: `.satisfiable`, `.unsatisfiable` (416), or `.ignore` (200 full body, RFC 9110 §14.2).
 const ByteRange = union(enum) {
     ignore,
     unsatisfiable,
     satisfiable: struct { start: u64, end: u64 },
 
-    /// Decimal digits only; saturates to u64 max on overflow (null if
-    /// a non-digit is present), so an overflowing start is past EOF and
-    /// an overflowing end/suffix clamps instead of reading as malformed.
+    /// Parse decimal digits saturating at `u64::max` (null on non-digit) so huge starts -> 416 and huge ends clamp.
     fn parseDecimalSaturating(text: []const u8) ?u64 {
         var value: u64 = 0;
         for (text) |c| {
@@ -1511,9 +1401,7 @@ fn httpDate(buf: *[29]u8, seconds: i64) []const u8 {
     }) catch unreachable;
 }
 
-/// The `Content-Type` of a download with the file `extension`. Browsers refuse a
-/// style sheet or an SVG image with another type, as in the themes of the web
-/// interfaces. HTML and scripts stay plain bytes: they could be uploads.
+/// Download `Content-Type` by extension (CSS/SVG need accurate MIME for UI themes; HTML/JS stay `octet-stream`).
 fn downloadType(extension: []const u8) []const u8 {
     const types: std.StaticStringMapWithEql([]const u8, std.ascii.eqlIgnoreCase) = .initComptime(.{
         .{ ".avif", "image/avif" },
@@ -1596,12 +1484,7 @@ fn requestScheme(creds: HttpCreds, use_xheaders: bool) []const u8 {
     return if (std.mem.eql(u8, std.mem.trim(u8, last, " \t"), "https")) "https" else "http";
 }
 
-/// Stream a file from disk to the HTTP response in 64 KB chunks, with
-/// content-length set from the file size, so a download uses constant memory
-/// regardless of file size. Replies 404 if the file can't be opened. A satisfiable
-/// single `Range` request answers 206 with `Content-Range` (Tornado's
-/// StaticFileHandler parity); an unsatisfiable one answers 416, and a matching
-/// `If-Modified-Since` 304. Returns the status sent.
+/// Stream file in 64 KB chunks (constant RAM). Supports single `Range` (206/416) and `If-Modified-Since` (304); 404 if missing.
 fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_manager.Resolved, creds: HttpCreds, alloc: std.mem.Allocator, headers: []const std.http.Header) !std.http.Status {
     const f = file_request.openFile(io, alloc) catch |err| {
         if (err == error.Forbidden) return sendError(req, alloc, headers, .forbidden, "Forbidden");
@@ -1646,10 +1529,7 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
     list.appendAssumeCapacity(.{ .name = "Accept-Ranges", .value = "bytes" });
     list.appendAssumeCapacity(.{ .name = "Last-Modified", .value = last_modified });
     list.appendAssumeCapacity(.{ .name = "Content-Disposition", .value = try attachmentHeader(alloc, std.Io.Dir.path.basename(file_request.rel)) });
-    // Downloads are inert bytes, never a document in this origin: sandbox
-    // the response so a served .svg/.html (custom macros, uploads) cannot
-    // run script under the API origin even if a client sniffs past the
-    // type and nosniff. JSON responses keep the shared set.
+    // Sandbox downloads so uploaded .svg/.html cannot execute scripts on the API origin.
     list.appendAssumeCapacity(.{ .name = "Content-Security-Policy", .value = "default-src 'none'; sandbox" });
     if (range == .satisfiable) {
         list.appendAssumeCapacity(.{ .name = "Content-Range", .value = try alloc.print("bytes {d}-{d}/{d}", .{ range.satisfiable.start, range.satisfiable.end, st.size }) });
@@ -1733,12 +1613,8 @@ fn corsPatternUnsafe(pattern: []const u8) bool {
     return false;
 }
 
-/// True if `cors_domains` permits `origin`. As in Moonraker, a pattern's `*`
-/// matches anything and the pattern covers the whole origin
-/// (`*://app.example.com`, `http://*.lan:*`). Phobos also accepts a bare host,
-/// host:port, or `*.domain` for any scheme and port. A nonempty list enables
-/// the trusted-Origin-IP fallback. `allow_wildcard` false skips patterns that
-/// name no host.
+/// Check `origin` against `cors_domains` patterns (Moonraker `*` globs, bare host/host:port/`*.domain`,
+/// and trusted-IP fallback when nonempty; `allow_wildcard=false` skips hostless wildcards).
 fn corsOriginAllowed(cors_domains: []const []const u8, origin: []const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
     if (origin.len == 0) return false;
     // Authority with port (for host:port patterns) alongside stripped host.
@@ -1798,13 +1674,8 @@ fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const 
     return list.items;
 }
 
-/// Extract the auth credentials Moonraker recognizes from the request:
-///   * JWT: "Authorization: Bearer <t>" / "X-Access-Token" / "?access_token="
-///   * Oneshot: "?token="
-///   * API key: "X-Api-Key"
-/// plus the client headers the transport needs. When `borrow_head` is true
-/// (bodyless non-upgrade GET/HEAD), slices borrow `req.head_buffer` directly;
-/// otherwise they are duped into `alloc` so they survive the body read.
+/// Extract Moonraker auth creds (Bearer/`X-Access-Token`/`?access_token=`, `?token=`, `X-Api-Key`)
+/// and transport headers; borrows `req.head_buffer` when `borrow_head`, else dupes into `alloc`.
 fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.mem.Allocator, borrow_head: bool) !HttpCreds {
     var creds = HttpCreds{};
 
@@ -1910,16 +1781,10 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
     return creds;
 }
 
-/// Cap for non-upload request bodies, which are buffered and parsed in the
-/// request arena (uploads stream to disk instead). Moonraker applies
-/// `max_upload_size` (1 GiB) to every body; phobos bounds buffered JSON to
-/// 1 MiB because a body costs several times its size once parsed and up to
-/// `listener.Listener.max_concurrent_conns` requests run at once.
+/// 1 MiB cap for buffered non-upload JSON bodies (parsed JSON multiplies size across concurrent connections; uploads stream).
 const max_request_body = 1024 * 1024;
 
-/// Hard upper bound on a single streamed file-upload part. Real gcode is far
-/// smaller; this only backstops an unbounded/never-terminating upload body from
-/// filling the disk. (Free-space is the practical limit; this bounds the stream.)
+/// Hard 2 GiB backstop on a single streamed upload part.
 const max_upload_bytes = 2 * 1024 * 1024 * 1024;
 /// Multipart form fields (root/path) are a few bytes; cap them tight so a giant
 /// field value can't balloon the request arena before the file part is reached.
@@ -2008,11 +1873,7 @@ fn handleFileServe(
         return .{ .status = .ok, .body = b };
     }
 
-    // GET: resolve the path and hand it to the transport to stream from disk in
-    // fixed-size chunks (constant memory), rather than buffering the whole file
-    // in the request arena: large gcode files would otherwise spike RSS by their
-    // full size. The streamed body is HTTP-only (serveConnInner); non-streaming
-    // consumers of the Response (tests / INTERNAL transport) see an empty body.
+    // GET: hand checked handle to transport for chunked HTTP streaming (non-HTTP consumers see empty body).
     const log_file = file_manager.resolveLogFile(fctx, srv.io, alloc, request_path) catch |err| return fileErrResponse(alloc, err);
     const resolved = if (log_file) |log| log else file_manager.resolveRequestPath(fctx, alloc, request_path) catch |err| {
         // The text and status are for the file requests, not for a download.
@@ -2069,19 +1930,13 @@ fn uploadStreamFailure(err: UploadStreamError) struct { std.http.Status, []const
 
 const UploadStreamError = error{ UploadTooLarge, MalformedUpload, WriteFailed };
 
-/// Read from `r` into `out` (or discard, when null) until `sep` is found,
-/// consuming `sep`. Holds back at most `sep.len - 1` bytes between reads, so it
-/// works in bounded memory regardless of the part size (a
-/// gcode upload streams to disk instead of buffering). Errors if the stream ends
-/// before `sep` (a malformed body).
+/// Stream `r` to `out` (or discard if null) until consuming `sep`, holding back <=`sep.len-1` bytes (EOF -> error).
 fn streamUntilSeparator(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8, max: usize) UploadStreamError!void {
     var consumed: usize = 0;
     while (true) {
         const win = r.peekGreedy(sep.len) catch return error.MalformedUpload;
         if (std.mem.find(u8, win, sep)) |idx| {
-            // Cap is enforced on the part content (excludes the separator) so a
-            // client can neither fill the disk with a huge file part nor balloon
-            // the request arena with a huge form field (CWE-400).
+            // Cap part content (excluding separator) to bound disk and request-arena usage (CWE-400).
             if (consumed + idx > max) return error.UploadTooLarge;
             if (out) |w| try w.writeAll(win[0..idx]);
             r.toss(idx + sep.len);
@@ -2106,10 +1961,7 @@ fn streamPart(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8, max: usi
     return null;
 }
 
-/// Stream a multipart/form-data upload straight from the socket to disk, so a
-/// large gcode upload runs in constant memory instead of buffering the whole body
-/// in the request arena. Form fields may precede or follow the staged file.
-/// The caller authenticates first and sends the response.
+/// Stream multipart/form-data upload to disk in constant memory (fields may precede/follow file; caller auths + responds).
 fn handleUploadStreaming(
     srv: *Server,
     fctx: *file_manager.FileCtx,
@@ -2187,13 +2039,8 @@ fn handleUploadStreaming(
         if (upload_filename) |filename| {
             if (file_name != null) return errorResponse(alloc, .bad_request, "Only one upload file is permitted");
             file_name = try alloc.dupe(u8, filename);
-            // Stream the file straight to disk without creating directories
-            // before later form fields (`root`, `path`) arrive: clients such as
-            // Fluidd send `file` (with a nested filename like `mod_data/user.cfg`)
-            // before `root=config`. Stage directly in the destination directory
-            // only when it already exists and the root is known (or top-level
-            // gcodes), else stage in a writable root and let `finishUpload`
-            // relocate it once every field has been read.
+            // Stage directly only if target dir exists and root is known (or top-level gcodes);
+            // otherwise stage in a writable root and relocate in `finishUpload` once trailing fields arrive.
             const root_name = root_field orelse "gcodes";
             const req_path = if (path_field) |p|
                 try alloc.print("{s}/{s}/{s}", .{ root_name, std.mem.trim(u8, p, "/"), filename })
@@ -2449,15 +2296,8 @@ fn extractDispositionFieldStar(alloc: std.mem.Allocator, headers: []const u8) ?[
     return decoded;
 }
 
-/// Upload filename from a Content-Disposition header: RFC 5987 `filename*`
-/// first, then plain `filename`. The plain form is raw header bytes with
-/// no declared encoding; only valid UTF-8 is accepted, matching the
-/// `filename*` rule. Returns error.InvalidParams when a plain `filename`
-/// is present but not valid UTF-8 (e.g. a latin-1 `caf\xe9.gcode`): such a
-/// name would create a file skipped by every listing (see
-/// file_manager.RootWalker) and stringified as a byte array in JSON, so
-/// the upload succeeded yet was unreachable. Callers reject the upload
-/// instead of treating the part as a plain form field.
+/// Parse Content-Disposition filename (RFC 5987 `filename*` then plain `filename`).
+/// Rejects non-UTF-8 plain `filename` with `InvalidParams` (otherwise skipped by listings and unreachable).
 fn extractUploadFilename(alloc: std.mem.Allocator, headers: []const u8) error{InvalidParams}!?[]const u8 {
     if (extractDispositionFieldStar(alloc, headers)) |star| return star;
     const plain = extractDispositionField(alloc, headers, "filename") orelse return null;

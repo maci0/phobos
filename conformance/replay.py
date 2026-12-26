@@ -1,14 +1,7 @@
 #!/usr/bin/env python3
-"""Send the recorded requests to phobos and compare its answers with Moonraker's.
+"""Replay capture.py recordings against phobos and compare normalized responses.
 
-The script reads a file that ``capture.py`` wrote and starts phobos with an
-equivalent configuration. It sends the same requests in the same order and
-compares the replies and notifications of phobos with the recorded ones. Some
-values always differ, such as ids and times. The manifest below (§8a) says which
-fields are masked, sorted or changed on both sides before the comparison.
-
-The rules for this are only in this file.
-
+Normalization rules (§8a manifest below) live solely in this file.
 Usage:
   zig build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/conformance
   python3 conformance/replay.py --phobos .scratch/conformance/bin/phobos --golden conformance/golden/capture.json
@@ -30,11 +23,7 @@ import tempfile
 import time
 from typing import Any
 
-# ---------------------------------------------------------------------------
-# Dependencies
-# ---------------------------------------------------------------------------
-# httpx and websockets are imported only when they are needed. `--help` and
-# usage errors must also work with a Python that has no packages installed.
+# Lazy imports so --help/usage errors work without third-party packages.
 _MISSING_DEPS = ("httpx and websockets are needed. Run: "
                  "uv run --locked python conformance/replay.py ...")
 
@@ -211,12 +200,7 @@ def _mask_leaf(value: Any) -> Any:
 
 
 def _norm_structure_compare(value: Any) -> Any:
-    """Keep the length and structure of a list, and mask its values.
-
-    The keys of each object stay. Numbers become 0, bools become false, and
-    strings and null become "MASKED". The list is sorted by its original content
-    before the values are masked, so that the order is always the same.
-    """
+    """Sort list by original values, then mask scalars (0/false/"MASKED") keeping keys."""
     if not isinstance(value, list):
         return value
     # Lists of devices or namespaces have no fixed order.
@@ -250,12 +234,7 @@ def _norm_files_compare(value: Any) -> Any:
 
 
 def _norm_object_compare(value: Any) -> Any:
-    """Keep the keys and the nesting of an object, and mask its values.
-
-    Numbers become 0, bools become false, and strings and null become "MASKED".
-    Nested lists and objects are treated the same way. Two objects are then
-    equal when they have the same keys at every level, whatever the values are.
-    """
+    """Recursively mask scalar values (0/false/"MASKED") while preserving all keys."""
     if not isinstance(value, dict):
         return value
     result = {}
@@ -322,12 +301,7 @@ def normalize(obj: Any, method: str, path: str = "") -> Any:
 
 
 def _coerce_ints_to_floats(obj: Any) -> Any:
-    """Change every int in `obj` to a float.
-
-    Zig writes the float 20.0 as `20`, and Python writes it as `20.0`. The same
-    value, such as `default_metadata_parser_timeout`, is then read as an int from
-    phobos and as a float from the golden file, and the texts would differ.
-    """
+    """Convert ints to floats (Zig formats 20.0 as `20`, Python as `20.0`)."""
     if isinstance(obj, int) and not isinstance(obj, bool):
         return float(obj)
     if isinstance(obj, dict):
@@ -572,9 +546,7 @@ class ReplayEngine:
                 if ws_conn is None:
                     _http, ws_connect = _require_deps()
                     ws_conn = await ws_connect(f"ws://127.0.0.1:{self.port}/websocket")
-                    # phobos sends its process statistics once a second. The
-                    # first one may come before this connection is open, so wait
-                    # for the next.
+                    # Wait for next 1 s proc_stats tick if first fired pre-connect.
                     await asyncio.sleep(1.1)
 
                 try:
@@ -608,10 +580,8 @@ class ReplayEngine:
             if self.verbose:
                 print(f"  Comparing notifications: "
                       f"golden={len(golden_notifs)} phobos={len(ws_notifications)}")
-            # Compare only the names, because the content always changes and the
-            # number depends on the timing. Every recorded name must also come
-            # from phobos. phobos may send others that did not occur during the
-            # recording, such as notify_klippy_disconnected.
+            # Compare notification names only (values/counts vary); phobos must emit
+            # every recorded name and may emit extras (e.g. notify_klippy_disconnected).
             golden_names = sorted({n.get("method", "") for n in golden_notifs})
             phobos_names = sorted({n.get("method", "") for n in ws_notifications})
             missing = [n for n in golden_names if n not in phobos_names]

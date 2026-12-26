@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
-"""Record how Moonraker answers, as the reference for the conformance check.
-
-The script starts the vendored Moonraker (commit 73e8d79) without Klippy. It
-sends a fixed sequence of requests over HTTP REST, HTTP JSON-RPC and WebSocket
-JSON-RPC, and records the replies and notifications in order. The result is a
-JSON file in ``conformance/golden/``.
+"""Record black-box HTTP/WS responses from vendored Moonraker (73e8d79, no Klippy)
+to conformance/golden/ as the conformance reference.
 
 Usage:
   (cd vendor/moonraker && uv sync --locked)
   uv run --locked python conformance/capture.py
-
-Moonraker runs as a process of its own. The script waits until it is ready and
-then sends the requests. It imports no code of Moonraker and only sees what a
-client sees.
 """
 
 from __future__ import annotations
@@ -30,11 +22,7 @@ import tempfile
 import time
 from typing import Any
 
-# ---------------------------------------------------------------------------
-# Dependencies
-# ---------------------------------------------------------------------------
-# httpx and websockets are imported only when they are needed. `--help` and
-# usage errors must also work with a Python that has no packages installed.
+# Lazy imports so --help/usage errors work without third-party packages.
 _MISSING_DEPS = ("httpx and websockets are needed. Run: "
                  "uv run --locked python conformance/capture.py ...")
 
@@ -116,12 +104,8 @@ class OracleCapture:
         # The log must not go to the default place.
         log_path = self.workdir / "moonraker.log"
 
-        # Run Moonraker with the Python of its own locked environment, like
-        # tools/perf_harness/bench_local.sh. `uv run`, also with a version in
-        # --with, would look up the packages on the network without the hashes
-        # of the lock file, and the recorded Moonraker would no longer be the
-        # vendored one (73e8d79). `uv sync --locked` in vendor/moonraker makes
-        # that environment once. If it is missing, stop and say so.
+        # Use vendor/moonraker's own locked venv (matches bench_local.sh; avoids
+        # unlocked `uv run --with` drift from vendored 73e8d79). Fail if missing.
         moonraker_python = os.environ.get(
             "MOONRAKER_PYTHON",
             str(self.moonraker_dir / ".venv" / "bin" / "python"),
@@ -308,12 +292,9 @@ class OracleCapture:
 # Request sequence
 # ---------------------------------------------------------------------------
 async def run_sequence(cap: OracleCapture) -> None:
-    """Send the whole sequence of requests to the running Moonraker.
-
-    It has only methods that were checked with the vendored Moonraker (commit
-    73e8d79). Components that the small configuration does not load are left out
-    (sensor, spoolman, notifier, wled, td1, power, update_manager,
-    octoprint_compat).
+    """Send fixed request sequence verified against vendored Moonraker 73e8d79
+    (omits unconfigured optional components: sensor, spoolman, notifier, wled,
+    td1, power, update_manager, octoprint_compat).
     """
 
     # Phase 1: read-only endpoints over HTTP REST

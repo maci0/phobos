@@ -36,11 +36,8 @@ const NotifyBus = notify.NotifyBus;
 
 const MOONLIGHT_BASE_URL = "https://arksine.github.io/moonlight";
 
-/// Moonlight fetch URL for a validated feed name. The name is a single
-/// path segment: percent-encode it as raw UTF-8 (RFC 3986) so non-ASCII
-/// names such as "café" travel as `caf%C3%A9` instead of raw bytes in
-/// the request-target, which strict servers reject (400) or mojibake.
-/// ASCII slug characters pass through unchanged.
+/// Build Moonlight URL for a validated single-segment feed name, percent-
+/// encoding raw UTF-8 (RFC 3986) while leaving ASCII slug chars unchanged.
 fn feedUrl(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(alloc);
     errdefer aw.deinit();
@@ -62,31 +59,20 @@ const max_pending_notifications = 128;
 const max_feed_bytes = 16 * 1024 * 1024;
 /// Cap on stored+configured feed names; post_feed is per-request growth persisted to the store.
 pub const max_feeds: usize = 64;
-/// Cap on stored announcement entries. applyFeed only prunes ids that
-/// vanish from a feed's current body under its channel prefix, so entries
-/// from feeds that stop publishing (or drop their channel title) would
-/// otherwise accumulate in the datastore without bound.
+/// Cap on stored announcement entries (feeds that stop publishing or drop
+/// their channel title are never pruned by `applyFeed`).
 pub const max_entries: usize = 1024;
-/// A feed name is interpolated verbatim into the Moonlight URL
-/// (`/assets/<name>.xml`) and, in dev mode, into a local filename, so it
-/// must be a bare slug: Unicode letters/digits plus `-`, `_`, `.`, never
-/// empty, `.`/`..`, or containing `/`, `\`, `?`, `#`, `%`, controls, or
-/// spaces. Without this an authenticated caller can steer the daemon's
-/// periodic fetches to arbitrary paths on the Moonlight host (and, in dev
-/// mode, arbitrary `*.xml` reads under the announcements folder).
+/// Validate feed name (interpolated into `/assets/<name>.xml` and dev-mode
+/// filenames): bare slug of Unicode letters/digits plus `-`, `_`, `.`; reject
+/// empty, `.`/`..`, `/`, `\`, `?`, `#`, `%`, controls, and spaces to prevent
+/// path/URL steering.
 pub fn validFeedName(name: []const u8) bool {
     if (name.len == 0 or name.len > 128) return false;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
-    // ASCII URL/path structure, controls, and bidi controls can never
-    // appear in a slug; other non-ASCII text (letters such as the tested
-    // "café") stays allowed (percent-encoded on the wire by feedUrl).
-    // Invisible format characters (zero-width space/joiner/non-joiner,
-    // word joiner and other Cf, variation selectors, soft hyphen) are
-    // also rejected: they render identically to the bare name in a
-    // subscriptions list while fetching/storing a different identity,
-    // the same policy as authorization.validateUsername. Combining
-    // marks (NFD spellings) stay allowed; no normalization is applied,
-    // matching Moonraker/Python byte-exact name handling.
+    // Reject ASCII URL/path chars, controls, bidi, and invisible format chars
+    // (Cf/ZWSP/ZWJ/variation selectors/soft hyphen, matching validateUsername
+    // to prevent lookalike collisions). Non-ASCII letters (e.g. "café") and
+    // combining marks stay allowed without normalization (byte-exact parity).
     var view = std.unicode.Utf8View.init(name) catch return false;
     var it = view.iterator();
     while (it.nextCodepoint()) |cp| {
@@ -326,11 +312,9 @@ pub const AnnouncementsCtx = struct {
         return self.moonlight_enabled and self.io != null;
     }
 
-    /// Fetch `names` from Moonlight and store new entries; returns true when
-    /// entries were added or removed. The caller holds the Core lock; it is
-    /// released during the downloads, so feed lists may change meanwhile.
-    /// Development feeds are read locally. Disabled Moonlight or missing I/O
-    /// leaves the store unchanged.
+    /// Fetch `names` from Moonlight (or local files in dev mode) and store new
+    /// entries; returns true if entries changed. Core held on entry, released
+    /// during downloads (feed lists may change). No-op if disabled or `io` null.
     fn refreshFeeds(self: *AnnouncementsCtx, arena: std.mem.Allocator, names: []const []const u8) !bool {
         if (!self.fetchEnabled() or names.len == 0) return false;
         const io = self.io.?;
@@ -786,10 +770,8 @@ fn refreshAll(self: *AnnouncementsCtx, arena: std.mem.Allocator) void {
     if (changed) self.notifyUpdate(arena, false);
 }
 
-/// Awake-clock deadline of the refresh worker's next wait: `next_refresh`, or
-/// the wake time of a dismissed entry when that comes first. At least one
-/// second away, so an entry that cannot be woken is retried once a second.
-/// A wall clock step while waiting is noticed at `next_refresh` at the latest.
+/// Next worker awake deadline: min(`next_refresh`, next dismissal wake), >= 1 s
+/// away so failed wakes retry once/s; wall-clock jumps are caught by `next_refresh`.
 fn refreshDeadline(now: i96, next_refresh: i96, wall_now: i64, wake_at: u32) i96 {
     if (wake_at == no_wake) return next_refresh;
     const wake_in: i96 = @max(1, @as(i96, wake_at) - wall_now);

@@ -1,45 +1,26 @@
 # Performance harness
 
-These tools compare phobos with stock Moonraker on the same hardware, and show where
-phobos spends its CPU time under load.
+Compares phobos vs stock Moonraker on identical hardware and profiles phobos CPU under load.
 
-[`docs/PERFORMANCE.md`](../../docs/PERFORMANCE.md) and
-[`docs/MEMORY.md`](../../docs/MEMORY.md) have the archived measurements and their limits.
-The tables and charts of the report compare v0.15.0 with Moonraker on 2026-12-26. Older captures keep their original versions and are not part
-of the current figures. Higher throughput is better. Lower latency, RSS and CPU time per
-completed request are better.
-
-The [current capture](../../docs/perf/20261226-v0.15.0/) comes from `printer_bench.py`, on a
-printer and in a VM. The [capture of October](../../docs/perf/optimization-20261023/) has trials in a VM, with a
-filled and with an empty print history, and trials on a real Forge-X printer. It records
-the exact hashes of the binaries, sources and seed data. The
-[capture method](../../docs/perf/optimization-20261023/METHOD.md) describes the exclusive
-physical cores, the locked RAM, the guest steal time and the run-queue delay of the host.
-These controls do not guarantee that the steal time is zero or that the hardware always
-has the same speed. The VM study contacts no printer.
+Archived reports and limits: [`docs/PERFORMANCE.md`](../../docs/PERFORMANCE.md), [`docs/MEMORY.md`](../../docs/MEMORY.md) (v0.15.0 on 2026-12-26 via `printer_bench.py` in [`docs/perf/20261226-v0.15.0/`](../../docs/perf/20261226-v0.15.0/); October VM/printer study in [`docs/perf/optimization-20261023/`](../../docs/perf/optimization-20261023/) with [`METHOD.md`](../../docs/perf/optimization-20261023/METHOD.md)). Higher throughput and lower latency/RSS/CPU-per-request are better.
 
 ## Layout
 
 | File | Purpose |
 |---|---|
-| `targets.txt` | The Vegeta targets: read endpoints that clients use often (info, config, system_info, database item, objects/query, history). The scripts replace `TARGET` with `host:port`. |
-| `targets-fast.txt` | The targets that need no answer from Klippy (no `printer.objects.query`). They measure phobos itself without the shared round trip to Klippy. |
-| `loadtest.sh` | `loadtest.sh <host:port> <label> [rate] [dur]` sends load to one server and prints a latency report and a histogram. |
-| `compare.sh` | `compare.sh <hostA:portA> <labelA> <hostB:portB> <labelB> [rate] [dur]` sends the same load to two servers, one after the other. |
-| `bench_local.sh` | Builds a ReleaseFast binary of its own, runs both servers with `klippy_stub.py` and writes a report below `.scratch/bench-*/`. |
-| `klippy_stub.py` | Answers the Klipper API protocol with fixed data, so that the latency of Klippy is not part of the measurement. A number after the socket adds that many macros to its configuration. |
-| `printer_bench.py` | Compares both servers on a printer, one after the other. Needs only Python 3.11 and writes the files that `plot_perf.py` reads. |
-| `profile.sh` | Builds with `-Doptimize=ReleaseFast -Dprofile` (the LTO setting of a release, with symbols and frame pointers), sends load through the stub and draws an on-CPU flamegraph with `perf`, or with bpftrace when `USE_BPFTRACE=1`. |
-| `plot_perf.py` | Draws charts of throughput, p99 latency, process RSS and CPU from a JSON file with measured trials. It writes only to the output directory that you name. |
+| `targets.txt` | Vegeta common read targets (`info`, `config`, `system_info`, DB item, `objects/query`, `history`); replaces `TARGET`. |
+| `targets-fast.txt` | Same without `printer.objects.query` (isolates phobos from Klippy round-trips). |
+| `loadtest.sh` | `loadtest.sh <host:port> <label> [rate] [dur]` -> latency report + histogram under `.scratch/load-*/`. |
+| `compare.sh` | `compare.sh <hostA:portA> <labelA> <hostB:portB> <labelB> [rate] [dur]` -> sequential identical load. |
+| `bench_local.sh` | Builds ReleaseFast phobos, runs both servers against `klippy_stub.py`, writes `.scratch/bench-*/`. |
+| `klippy_stub.py` | Fixed-response Klippy UDS stub (optional trailing count adds synthetic macros; no status floods). |
+| `printer_bench.py` | Stdlib-only Python 3.11 sequential on-printer benchmark producing `plot_perf.py` inputs. |
+| `profile.sh` | Builds `-Doptimize=ReleaseFast -Dprofile` (release LTO + symbols + frame pointers), drives load, builds `perf` (or `USE_BPFTRACE=1`) flamegraph. |
+| `plot_perf.py` | Generates throughput, p99, RSS, and CPU PNGs + input SHA-256s from measured JSON trials. |
 
-The load needs [`vegeta`](https://github.com/tsenart/vegeta) and the profiler needs `perf`
-or `bpftrace`. The scripts also use `curl`, `jq`, `uv` and Zig. `profile.sh` needs
-[FlameGraph](https://github.com/brendangregg/FlameGraph) at `$FLAMEGRAPH_DIR`, which has
-no default. `bench_local.sh` needs an existing Moonraker environment. Set
-`MOONRAKER_PYTHON` to its Python, or use the default `vendor/moonraker/.venv/bin/python`.
-The scripts do not install dependencies.
+Dependencies (not auto-installed): [`vegeta`](https://github.com/tsenart/vegeta), `perf`/`bpftrace`, `curl`, `jq`, `uv`, Zig, `$FLAMEGRAPH_DIR` ([FlameGraph](https://github.com/brendangregg/FlameGraph) for `profile.sh`), and `MOONRAKER_PYTHON` (default `vendor/moonraker/.venv/bin/python` for `bench_local.sh`).
 
-## Running it
+## Running
 
 ```sh
 tools/perf_harness/bench_local.sh
@@ -47,51 +28,12 @@ tools/perf_harness/profile.sh /server/info 4000 10
 tools/perf_harness/loadtest.sh 127.0.0.1:7140 local 200 15s
 ```
 
-Each run creates its own directory below `.scratch/` for the configurations, databases,
-sockets, logs and captures. The local comparison gives each server a new database, sets
-`dev_mode` for announcements, turns off the update refresh and uses an empty local file of
-USB IDs. The scripts do not touch the installed binary or a Klippy socket that something
-else uses. At the end they stop only the processes that they started, and wait a limited
-time after TERM.
+Each run isolates configs, fresh DBs (`dev_mode` announcements, auto-refresh off, empty local `usb.ids`), sockets (rejects >107 B Linux UDS paths), logs, and captures under `.scratch/`, never touching installed binaries or live Klippy sockets, and terminates only its own child PIDs with bounded TERM waits. Default ports: 7140 (`bench_local.sh`), 7141 (`profile.sh`); override via `PHOBOS_PERF_PORT` (refuses 7125 and active HTTP ports; `ZIG` selects compiler). Load starts only after Klippy reports ready.
 
-The comparison uses port 7140 and the profiler 7141. `PHOBOS_PERF_PORT` sets another port.
-The scripts refuse port 7125 and any port that already serves HTTP. `ZIG` selects the
-compiler. The Unix sockets have short names in the directory of the run. The comparison
-with Moonraker refuses paths that are longer than the 107 bytes that Linux allows for a
-socket.
+### Profiling & Vegeta notes
 
-The load starts only when the server reports that Klippy is ready. The stub answers
-requests and lists the endpoints that a server passes on to Klippy. It does not send
-floods of status updates.
-
-`loadtest.sh` keeps its binary capture below `.scratch/load-*/`. The label is only text to
-show and not a file name.
-
-### Profiling
-
-`profile.sh` takes an endpoint, a rate, a number of seconds and an optional path for the
-SVG. Without a path the SVG stays in the directory of the run. The profile starts after
-two seconds of load. The script then waits for the load to end, and fails if a request
-failed or if there were no requests.
-
-The capture has the JSON report of Vegeta and the folded stacks. With perf it also has
-the raw stacks and a flat CPU report. With `USE_BPFTRACE=1`, bpftrace samples for the
-given time instead.
-
-perf samples user-space cycles. The frame pointers change the generated code, so do not
-use a profiling run for comparisons of latency or CPU time.
-
-If the system does not let you attach perf, set `PERF_SUDO=1`. Only the perf commands
-then run through `sudo -n`, while the server and the load generator run as your user. By
-default perf is called directly.
-
-### What the load measures
-
-All load commands use `-max-body=0`, so that large replies do not fill the capture files
-or the memory of the generator. Vegeta still reads each reply to the end before it counts
-the time. Its `bytes_in` counts only the bytes that it keeps, so zero there does not mean
-that no data was sent. The scripts measure status codes and times. Check the contents of
-the replies separately, before the load.
+- `profile.sh <endpoint> <rate> <seconds> [svg_out]`: profiles after 2 s warmup, fails on any failed/zero requests, saves Vegeta JSON + folded stacks (+ raw stacks/flat report under `perf`). Frame pointers alter codegen — never use profiling builds for latency/CPU comparisons. Set `PERF_SUDO=1` to run only `perf` via `sudo -n`.
+- All load runs pass `-max-body=0` (Vegeta still reads full bodies for timing, so `bytes_in: 0` reflects storage, not wire bytes). Verify response correctness separately before loading.
 
 ### Charts
 
@@ -99,22 +41,11 @@ the replies separately, before the load.
 uv run --locked tools/perf_harness/plot_perf.py --input <capture>/summary.json --output-dir <capture>/plots
 ```
 
-Each trial in `summary.json` has the fields `backend`, `workload`, `repetition`,
-`requested_rate` and `duration_seconds`, the JSON report of Vegeta in `vegeta`, and the
-process samples in `process` (`cpu_percent_one_core`, `rss_kib_max`). Both backends must
-have the same workloads, rates, durations and repetitions. The files `phobos/idle.json`
-and `moonraker/idle.json` next to `summary.json` give `rss_kib_median` and
-`cpu_percent_one_core`.
-
-The script refuses missing or invalid measurements. It draws the lowest and highest value
-of the trials as a range, and writes the SHA-256 of each input file next to the four PNG
-files. It contains no old measurements and does not write to `docs/` by itself. Run it
-with `uv run --locked`, so that it gets the matplotlib version of this project.
+Requires matching `backend`/`workload`/`repetition`/`requested_rate`/`duration_seconds`, `vegeta`, `process.{cpu_percent_one_core,rss_kib_max}`, and sibling `{phobos,moonraker}/idle.json` (`rss_kib_median`, `cpu_percent_one_core`). Rejects missing/invalid data, plots min–max ranges, writes input SHA-256s, and writes only to `--output-dir`.
 
 ## On-printer method
 
-`printer_bench.py` needs no packages, so it runs with the Python of the Moonraker on the
-printer. The normal server must not run at the same time:
+Runs under printer's Moonraker Python (no extra packages); stop production server first (~14 min):
 
 ```sh
 /etc/init.d/S90phobos stop
@@ -125,36 +56,15 @@ printer. The normal server must not run at the same time:
 /etc/init.d/S90phobos start
 ```
 
-It takes about 14 minutes. Each trial starts a new process on port 7126, with a minimal
-configuration and its own copy of the database. The server runs on CPU 1 and the load on
-CPU 0. The requests only read, except for one database item in the copy. Before each load
-the script checks that the printer is idle with all targets at zero and that 16 MiB of
-memory are free, and stops if not. It refuses port 7125. The files with the results have
-no job names, but the logs can have some.
+Spawns fresh processes on port 7126 (refuses 7125) with minimal config and copied DB, pinning server to CPU 1 and load to CPU 0. Pre-load guard aborts unless printer is idle, all heater targets are 0, and >=16 MiB RAM is free. Result JSON omits job names (logs may retain them).
 
-If you measure another way, keep these rules.
+Rules for custom benchmarks: identical copied inputs/rates/durations/collectors; compute `(user+sys CPU ticks)/completed_reqs`; keep actual throughput when falling behind fixed rate; record available RAM and swap alongside RSS; verify ready/idle guard; kill only own child PIDs; omit `[update_manager]` on private Moonraker (`enable_auto_refresh: false` still runs initial refresh); isolate all state from production (Forge-X kernel disables perf events).
 
-Use the same copied inputs, rates, durations and collectors for each backend. Read the
-user and system CPU ticks of the process before and after each trial and divide them by
-the number of completed requests. When a run with a fixed rate falls behind, keep the
-throughput that it really had. Record the available memory and swap of the board together
-with the RSS. To protect the board that both services share, check that the production
-service is ready and idle, and use a guard that stops the test. Stop only the process that
-you started, by its PID.
+## Tests
 
-Leave the update components out of the configuration of a private Moonraker if it must not
-refresh over the network. `enable_auto_refresh: false` turns off the regular refresh but
-not the first one. Keep the configuration, logs, sockets and database of the test apart
-from production. The [report](../../docs/PERFORMANCE.md) has the comparison that was made
-on Forge-X, and notes that the kernel there has perf events disabled.
+```sh
+timeout 90 bash tools/perf_harness/tests/smoke.sh   # macOS/BSD: gtimeout
+uv run --locked python -m pytest tools/perf_harness/tests --basetemp=.scratch/metrics-tests
+```
 
-## Helper checks
-
-`timeout 90 bash tools/perf_harness/tests/smoke.sh` checks the setup, the paths of the
-captures, that failures are reported and that the started processes are stopped. BSD and
-macOS may not have `timeout`; use `gtimeout` from Homebrew coreutils there. The test
-replaces the real commands with fakes and runs no load and no profiler with special
-rights.
-
-The Python tests are
-`uv run --locked python -m pytest tools/perf_harness/tests --basetemp=.scratch/metrics-tests`.
+`smoke.sh` mocks external binaries (no real load or privileged profiler) and checks setup, capture paths, failure reporting, and child cleanup.

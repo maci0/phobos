@@ -57,12 +57,10 @@ pub const JobQueueCtx = struct {
     jobs: std.ArrayList(QueuedJob) = .empty,
     /// Current queue state string.
     queue_state: []const u8 = "paused",
-    /// Guards `jobs`, `queue_state` and `pause_requested`. They are mutated by
-    /// Core-locked handlers and job-state events AND, off-Core, by the dispatch
-    /// worker thread. Held only around the structural ops; NEVER across a
-    /// blocking dispatchFn/scheduleNextJobDispatch/cancelDelayTimer call (the
-    /// joined worker would otherwise wait on this lock → deadlock).
-    /// Locked through constructor I/O even before notification I/O is set.
+    /// Guards `jobs`, `queue_state`, and `pause_requested` across Core handlers,
+    /// job-state events, and the off-Core dispatch worker. Held only around
+    /// structural ops—NEVER across blocking `dispatchFn`/schedule/cancel calls
+    /// (deadlock with joined worker). Uses constructor I/O.
     mutex: std.Io.Mutex = .init,
     /// Serializes snapshots with their writes. Callers release `mutex` first.
     save_mutex: std.Io.Mutex = .init,
@@ -150,11 +148,8 @@ pub const JobQueueCtx = struct {
         self.dispatchFn = dispatch_fn;
     }
 
-    /// Set the transition gcode and delay injected between queued print jobs.
-    /// Called from app.zig during config parsing ([job_queue] section).
-    /// Non-finite, negative, or >1-day delays clamp to [0, s_per_day]: a config
-    /// value like 1e300 must not saturate the timer to ~292 years, and a
-    /// negative value must not become a negative duration.
+    /// Configure `[job_queue]` transition gcode and delay (clamped to
+    /// `[0, s_per_day]`; rejects non-finite/negative/oversized timer saturation).
     pub fn setTransitionConfig(self: *JobQueueCtx, gcode: ?[]const u8, delay: f64) void {
         self.transition_gcode = gcode;
         // Config floats can be inf/nan/negative (parseFloat accepts them);
@@ -203,10 +198,8 @@ pub const JobQueueCtx = struct {
     }
 
     pub fn deinit(self: *JobQueueCtx) void {
-        // Stop and JOIN the dispatch worker BEFORE nulling its inputs. A worker
-        // already inside dispatchNextJob reads self.klippy/dispatchFn; nulling
-        // those before the join would crash it with use-of-null. The cancel flag
-        // breaks any in-progress transition-delay sleep so the join is prompt.
+        // Stop and join dispatch worker BEFORE nulling `klippy`/`dispatchFn`
+        // (prevents use-of-null); cancel flag wakes any transition-delay sleep.
         self.cancelDelayTimer();
         self.klippy = null;
         self.dispatchFn = null;
@@ -259,13 +252,10 @@ pub const JobQueueCtx = struct {
         }
     }
 
-    /// Load the front job on a dedicated worker thread. After a completed
-    /// print (`after_job`) the worker first waits `transition_delay` and runs
-    /// the transition gcode; a queue start loads at once. Dispatch is ALWAYS
-    /// async: it makes a blocking Klippy request, and the callers (handlers and
-    /// job-state events under Core) may not block on it. Cancelled by
-    /// cancelDelayTimer (pause/abort/deinit). The caller sets "loading" first;
-    /// a failure to start the worker pauses the queue and returns false.
+    /// Load the front job on a worker thread (always async so Core callers never
+    /// block on Klippy). When `after_job`, sleeps `transition_delay` and runs
+    /// transition gcode first; canceled via `cancelDelayTimer`. Caller sets
+    /// `"loading"` first; spawn failure pauses the queue and returns false.
     fn scheduleNextJobDispatch(self: *JobQueueCtx, reason: DispatchReason) bool {
         self.cancelDelayTimer(); // join + clear any previous timer
         self.delay_cancel.reset();
@@ -463,13 +453,9 @@ pub const JobQueueCtx = struct {
             const filename = obj2.get("filename") orelse continue;
             const job_id = obj2.get("job_id") orelse continue;
             if (filename != .string or job_id != .string) continue;
-            // A queued job's identity is its job_id: a persisted row with
-            // an empty or duplicate id can never be deleted/jumped/loaded
-            // unambiguously (handleDeleteJob/handleJump/loadNextJob all key
-            // on it), and an empty filename is not a printable job. Skip
-            // such rows rather than reconstituting a queue the commands
-            // cannot address. Non-finite time_added has no JSON form and
-            // would poison time_in_queue; fall back to 0 like a missing one.
+            // Skip persisted rows with empty/duplicate `job_id` or empty
+            // `filename` (unaddressable/unprintable); non-finite `time_added`
+            // falls back to 0 to avoid poisoning JSON / `time_in_queue`.
             if (filename.string.len == 0 or job_id.string.len == 0) continue;
             const duplicate = for (self.jobs.items) |existing| {
                 if (std.mem.eql(u8, existing.job_id, job_id.string)) break true;
@@ -498,11 +484,9 @@ pub const JobQueueCtx = struct {
     }
 };
 
-/// Dispatch worker body. After a completed print it sleeps out the transition
-/// delay, waking early when the cancel event is set (pause/abort/deinit).
-/// NOTE: never null `delay_thread` from here. Only the joiner
-/// (cancelDelayTimer/deinit) clears it after the join, else a concurrent
-/// joiner could read null, skip the join, and leak/UAF the running thread.
+/// Dispatch worker: sleeps `transition_delay` after a print (woken by cancel
+/// event on pause/abort/deinit). Never null `delay_thread` here—only joiners
+/// (`cancelDelayTimer`/`deinit`) clear it after join to avoid UAF/leaks.
 fn transitionDelayCallback(self: *JobQueueCtx, reason: DispatchReason) void {
     const delay: std.Io.Duration = switch (reason) {
         .immediate => .zero,
@@ -1574,10 +1558,7 @@ test "queue saves cannot persist older snapshots after newer changes" {
     defer second.cancel(io);
     defer fixture.release_first.set(io);
     try testing.expect(sleep.untilStopped(io, .fromSeconds(1), &fixture.second_started));
-    // The second save blocks on save_mutex behind the first, so it cannot
-    // commit until release_first, so no timed wait is needed. (Discarding a
-    // 100 ms wait here only made the test slower and, on a loaded host,
-    // could silently skip the interleaving it exists to probe.)
+    // Second save blocks on `save_mutex` until `release_first`—no timed wait needed.
     fixture.release_first.set(io);
     first.await(io);
     second.await(io);

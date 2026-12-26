@@ -1,34 +1,16 @@
-//! server.history.* API component: Moonraker-compatible print job history.
-//!
-//! Matches the endpoints registered in
-//! `vendor/moonraker/moonraker/components/history.py`:
-//!
-//!   GET    /server/history/list        → server.history.list
-//!   GET    /server/history/totals      → server.history.totals
+//! server.history.* component (mirrors `history.py`):
+//!   GET    /server/history/list         → server.history.list
+//!   GET    /server/history/totals       → server.history.totals
 //!   POST   /server/history/reset_totals → server.history.reset_totals
-//!   GET    /server/history/job         → server.history.get_job  (multi-verb: get_job)
-//!   DELETE /server/history/job         → server.history.delete_job
+//!   GET    /server/history/job          → server.history.get_job
+//!   DELETE /server/history/job          → server.history.delete_job
 //!
-//! Jobs are persisted in the DataStore under namespace "history" with key
-//! format "<job_id_hex>" (6-char uppercase hex, e.g. "000001").
-//! Totals are persisted under namespace "history_totals" with key "totals".
-//!
-//! `job_state.zig` reports print_stats transitions through `onJobStateChanged`,
-//! which adds and finishes jobs. notify_history_changed is emitted when a job
-//! is added or finished.
-//!
-//! Job record shape (matches history.py PrinterJob / _prep_requested_job):
-//!   job_id, filename, status, start_time, end_time, print_duration,
-//!   total_duration, filament_used, metadata, auxiliary_data, user, exists
-//!
-//! list params: limit(int,50), start(int,0), since(float,-1),
-//!              before(float,-1), order(string,"desc")
-//! → {"count": N, "jobs": [...]}
-//!
-//! totals → {"job_totals": {...}, "auxiliary_totals": []}
-//! reset_totals → {"last_totals": {...}, "last_auxiliary_totals": []}
-//! get_job (uid) → {"job": {...}}
-//! delete_job (uid / all) → {"deleted_jobs": [...]}
+//! Persists jobs in DataStore `history` (6-char uppercase hex key) and totals
+//! in `history_totals`/`totals`. `job_state.zig` drives `onJobStateChanged`,
+//! emitting `notify_history_changed` on job add/finish.
+//! Job shape (`PrinterJob`/`_prep_requested_job`): `job_id`, `filename`,
+//! `status`, `start_time`, `end_time`, `print_duration`, `total_duration`,
+//! `filament_used`, `metadata`, `auxiliary_data`, `user`, `exists`.
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
@@ -183,12 +165,8 @@ pub const AuxField = struct {
         self.last = value;
         self.sum += value;
         self.count += 1;
-        // The running sum of near-max readings overflows to inf, which
-        // would poison later averages (inf/count stays inf). Fold to a
-        // finite sum once inf is reached; only .average reads sum/count
-        // as a mean. The folded prefix mean is approximated by `last`
-        // (exact when readings are near-identical, the overflow regime),
-        // and later finite readings pull the mean back to finite values.
+        // Prevent inf sum from poisoning `.average` (`inf/count == inf`): fold
+        // overflowed prefix to `last` so subsequent finite readings recover.
         if (self.strategy == .average and !std.math.isFinite(self.sum) and self.count > 1) {
             self.sum = self.last;
             self.count = 1;
@@ -941,10 +919,8 @@ fn listJobs(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) a
     const start = (try webreq.optional(i64, params, "start")) orelse 0;
     const since = ((try webreq.optional(f64, params, "since")) orelse -1.0);
     const before = ((try webreq.optional(f64, params, "before")) orelse -1.0);
-    // A non-finite bound has no time meaning: "nan" fails both `< 0` tests
-    // below and would silently disable filtering, "+inf" disables one
-    // side, "-inf" masquerades as the absent sentinel. Reject them, as
-    // mqtt's timeout conversion (requestTimeout) does.
+    // Reject non-finite bounds (NaN/`+inf` disable filtering, `-inf` mimics
+    // the absent sentinel; matches mqtt `requestTimeout`).
     if (!std.math.isFinite(since) or !std.math.isFinite(before))
         return error_text.fail(error.InvalidParams, "The 'since' and 'before' arguments must be finite", .{});
     const order_str_raw = ((try webreq.optional([]const u8, params, "order"))) orelse "desc";

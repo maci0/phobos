@@ -114,18 +114,12 @@ pub const UpdateCtx = struct {
     /// proc_id 0 (restart/verify sub-steps) reads it while another off-Core
     /// mutation may be storing a new id.
     operation_proc_id: std.atomic.Value(u32) = .init(0),
-    /// Per-context monotonic proc-id source. Was a file-global counter:
-    /// ids then depended on how many mutations ran earlier in the process
-    /// (including in other tests/contexts), so a seeded replay could not
-    /// reproduce the same notify_update_response bytes (DST). A fresh
-    /// context always issues 1, 2, ... like Moonraker's per-request ids
-    /// within one server run.
+    /// Per-context monotonic proc-id counter (1, 2, ... per server run) so
+    /// seeded replays emit identical `notify_update_response` bytes (DST).
     proc_counter: std.atomic.Value(u32) = .init(1),
     github_api_base: []const u8 = "https://api.github.com",
-    /// GitHub rate-limit headers from the last release-metadata fetch.
-    /// Written by refresh/update paths; read when building the status payload.
-    /// `rate_mutex` guards the triple so a status read never sees fields torn
-    /// across two fetches; leaf lock, never held across I/O or other locks.
+    /// GitHub rate-limit headers from last release fetch; `rate_mutex` (leaf
+    /// lock, never held across I/O/other locks) prevents torn status reads.
     github_rate_limit: ?i64 = null,
     github_requests_remaining: ?i64 = null,
     github_limit_reset_time: ?i64 = null,
@@ -499,12 +493,8 @@ fn gitFetch(io: ?std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ctx: ?
     return true;
 }
 
-/// A git revision/branch/ref value is safe to pass as a bare argv word only
-/// when it cannot be parsed as an option and contains no whitespace/control
-/// bytes, no `..` range (rev-range/pathspec split), and no `:`/`~`/`^`
-/// rev:path/ancestor syntax. Config (`primary_branch`), live repo output
-/// (`symbolic-ref`), and rollback refs flow here; a leading `-` would
-/// otherwise turn the word into a git option.
+/// Validate a git revision/branch/ref for bare argv use: reject leading `-`
+/// (option injection), whitespace/control bytes, `..`, and `:`/`~`/`^`.
 fn gitRefSafe(ref: []const u8) bool {
     if (ref.len == 0 or ref[0] == '-') return false;
     for (ref) |c| if (c <= ' ' or c == ':' or c == '~' or c == '^') return false;
@@ -572,10 +562,9 @@ const Upstream = struct {
     pin_missing: bool = false,
 };
 
-/// The commit an update moves `head` to (GitRepo._get_upstream_version): the
-/// pinned commit, the newest release tag of a stable or beta channel, or the
-/// tip of `remote_ref`. A pin or channel that offers nothing newer yields
-/// `head`. Null when `remote_ref` is unknown. `alloc` is a request arena.
+/// Target commit for `update` (`GitRepo._get_upstream_version`): pinned commit,
+/// newest release tag (stable/beta), or `remote_ref` tip (`head` if nothing
+/// newer, null if `remote_ref` unknown). `alloc` is a request arena.
 fn upstreamCommit(io: std.Io, alloc: std.mem.Allocator, src: Source, head: []const u8, remote_ref: []const u8, ctx: ?*const UpdateCtx) !?Upstream {
     if (src.pinned_commit.len > 0) {
         const spec = try alloc.print("{s}^{{commit}}", .{src.pinned_commit});
@@ -609,11 +598,9 @@ fn upstreamCommit(io: std.Io, alloc: std.mem.Allocator, src: Source, head: []con
 
 // --- Per-source status shape (get_update_status) ---
 
-/// Build the git_repo status shape: AppDeploy.get_update_status merged with
-/// GitDeploy.repo.get_repo_status. Every key Moonraker emits is present. When
-/// io is available and src.repo_path is non-empty, runs real git commands to
-/// populate version, hash, branch, and dirty/detached state. Falls back to
-/// honest "?" defaults when the repo is absent (unit tests, dev workstation).
+/// Build git_repo status (`AppDeploy.get_update_status` + `get_repo_status`).
+/// Queries git when `io` and `repo_path` are present; falls back to `"?"` defaults
+/// when absent.
 fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*const UpdateCtx) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
 
@@ -659,10 +646,8 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
     var commits_behind: std.json.Array = .init(alloc);
 
     if (io) |live_io| if (src.repo_path.len > 0) {
-        // Moonraker detects a repo only by the `.git` entry at the configured
-        // path itself: an empty prefix means the path is a work tree top. Git
-        // is not asked anything else without one, so a parent repository
-        // never answers for the path.
+        // Match Moonraker: require `.git` directly at `repo_path` (empty prefix)
+        // so a parent repository never answers for an uninitialized path.
         const prefix = gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", "--show-prefix" }, ctx);
         repo_detected = false;
         var modified: std.ArrayList(u8) = .empty;
@@ -1003,13 +988,9 @@ fn loadRateLimit(ctx: *UpdateCtx) struct { limit: ?i64, remaining: ?i64, reset: 
     return .{ .limit = ctx.github_rate_limit, .remaining = ctx.github_requests_remaining, .reset = ctx.github_limit_reset_time };
 }
 
-/// Build the full status payload Moonraker returns from `_handle_status_request`
-/// and `_handle_refresh_request`:
-///   { github_rate_limit, github_requests_remaining, github_limit_reset_time,
-///     version_info: { <name>: {...} }, busy }
-///
-/// GitHub rate-limit statistics come from the last release-metadata fetch;
-/// they stay null until one runs (or the response carried no such headers).
+/// Build `_handle_{status,refresh}_request` payload (`github_rate_limit`,
+/// `github_requests_remaining`, `github_limit_reset_time`—null until a fetch
+/// returns headers—plus `version_info` and `busy`).
 fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value {
     const cached = if (ctx.store) |store| try store.getNamespace(alloc, "update_manager") else .null;
     const own_cached = if (ctx.store) |store| try store.getNamespace(alloc, net_cache_namespace) else .null;
@@ -1125,22 +1106,17 @@ fn emitResponse(
         std.log.warn("update_response notification failed: {s}", .{@errorName(err)});
 }
 
-/// Monotonic proc-id source (stands in for Moonraker's `id(web_request)`).
-// u32 (not i64): 32-bit ARM has no 64-bit atomic RMW, and a u32 id space is
-// ample for a monotonic proc counter. Per-context (see the `proc_counter`
-// field): a global leaked run history into replayed notification bytes.
+/// Monotonic per-context proc-id (`id(web_request)` parity; u32 for 32-bit ARM
+/// atomic RMW; per-context keeps DST replays deterministic).
 fn nextProcId(ctx: *UpdateCtx) u32 {
     return ctx.proc_counter.fetchAdd(1, .monotonic);
 }
 
 // --- GET /machine/update/status → machine.update.status ---
 
-/// Returns the full version_info status payload. When `refresh` is true, runs
-/// `git fetch origin --prune` for each git_repo source with a live repo_path
-/// before building the payload, so remote tracking refs are up-to-date. Also
-/// emits `notify_update_refreshed` so subscribers see the refresh completion.
-/// A running update or refresh can take minutes, so a request that meets one
-/// gets the last payload.
+/// Return `version_info` status; if `refresh` is true, runs `git fetch origin
+/// --prune` on live git sources and emits `notify_update_refreshed`. Returns
+/// the last cached payload if an update/refresh is already running.
 pub fn handleStatus(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
     const requested_refresh = (try webreq.optional(bool, params, "refresh")) orelse false;
@@ -1165,12 +1141,9 @@ pub fn handleStatus(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.
 
 // --- POST /machine/update/refresh → machine.update.refresh ---
 
-/// Refresh one source (when `name` is given) or all sources, then return the
-/// status payload and emit `notify_update_refreshed`. For git_repo sources with
-/// a non-empty repo_path and a live io, runs `git fetch origin --prune` to
-/// update remote tracking refs so the subsequent status payload reflects
-/// accurate behind/ahead counts. Falls back to a no-op when io is null
-/// (unit tests) or repo_path is empty (dev workstation).
+/// Refresh `name` (or all sources), emit `notify_update_refreshed`, and return
+/// status. Runs `git fetch origin --prune` for git sources with live `io` and
+/// `repo_path`; no-op otherwise.
 pub fn handleRefresh(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
     return refreshSources(ctx, params, alloc, false);
@@ -1237,11 +1210,9 @@ fn notifyLine(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8, proc_i
     emitResponse(ctx, a, notification);
 }
 
-/// Run a single-target update for `app`: `updateRepo` for a git source with io
-/// and a repo_path, a release install for web and zip. The system source runs
-/// apt-get through `shell`, and a source with `requirements` runs pip. A
-/// failure after the start line sends Moonraker's "Error updating <app>: <err>"
-/// completion line. An undetected source is "ok" without any line.
+/// Update single `app` (`updateRepo` for git, release install for web/zip,
+/// `apt-get` via `shell` for system, `pip` for `requirements`). Failures after
+/// start emit `"Error updating <app>: <err>"`; undetected sources return `"ok"`.
 fn runUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8) anyerror!std.json.Value {
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
     const src = ctx.findSource(app) orelse return unknownUpdater(app);
@@ -1298,11 +1269,9 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
 
 const invalid_repo = "Update aborted, repo not valid";
 
-/// GitDeploy.update: refuse a detached, diverged or modified repository, fetch,
-/// then move the checked-out branch to its upstream commit. A remote whose
-/// history was rewritten is followed with a hard reset. The replaced commit is
-/// recorded for rollback. Returns whether HEAD moved. `alloc` is a request
-/// arena.
+/// `GitDeploy.update`: reject detached/diverged/dirty repos, fetch, move branch
+/// to upstream (hard-reset on rewritten remote), record rollback commit.
+/// Returns whether HEAD moved (`alloc` is a request arena).
 fn updateRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, io: std.Io, src: Source) !bool {
     const path = src.repo_path;
     const branch = currentBranch(io, alloc, path, ctx) orelse return gitFailed(ctx, invalid_repo);
@@ -1429,9 +1398,8 @@ fn storedNetCache(ctx: *UpdateCtx, alloc: std.mem.Allocator, name: []const u8) !
     return .null;
 }
 
-/// Bring what is known about the remote of one source up to date. A failure is
-/// logged, and stored as `last_error` for a web or zip source, so the other
-/// sources and the status payload still go through, as in Moonraker.
+/// Refresh one source's remote info; logs failures (storing `last_error` on
+/// web/zip) so remaining sources and status still succeed (Moonraker parity).
 fn refreshSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
     switch (src.type) {
         .git_repo => _ = gitFetch(ctx.io, alloc, src.repo_path, ctx),
@@ -1569,11 +1537,8 @@ pub fn shellQuote(alloc: std.mem.Allocator, word: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-/// Join argv into one shell command line, quoting every word (see
-/// `shellQuote`). The shell runners installed via `ShellFn` receive a
-/// string, so any word interpolated into it must be quoted; unquoted
-/// interpolation is command injection when the word carries spaces or
-/// shell metacharacters (`;`, `$(...)`, ...).
+/// Join argv into one quoted shell command (`shellQuote`) for `ShellFn` runners
+/// to prevent command injection from spaces or shell metacharacters.
 pub fn shellJoin(alloc: std.mem.Allocator, argv: []const []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
@@ -1639,13 +1604,11 @@ pub const handleFull = updateHandler(null);
 
 // --- POST /machine/update/recover → machine.update.recover ---
 
-/// Recover a git source (`_handle_repo_recovery`). With io and a repo_path,
-/// a hard recover runs `git reset --hard HEAD` and `git clean -fd`; a soft one
-/// restores modified files, checks out the primary branch and resets it to the
-/// current commit when that is part of `origin/<branch>`, else to that branch.
-/// There is no reclone. Under `--compat forge-x` a web or zip source is
-/// recovered by `recoverNet` (Forge-X d8c38d6, after 1.4.2). A failure sends
-/// "Error Recovering <app>" and the error as the completion line.
+/// Recover source (`_handle_repo_recovery`): git hard = `reset --hard HEAD` +
+/// `clean -fd`; git soft = restore modified, checkout primary branch, reset to
+/// HEAD if in `origin/<branch>` else `origin/<branch>` (no reclone). Under
+/// `--compat forge-x`, web/zip uses `recoverNet` (Forge-X d8c38d6). Failure
+/// emits `"Error Recovering <app>"` + error.
 pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
     if (ctx.isPrinting()) return error_text.failWith(error.UpdateRefusedPrinting, .bad_request, "Recovery Attempt Refused: Klippy is printing", .{});
@@ -1725,10 +1688,9 @@ fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: boo
 
 // --- POST /machine/update/rollback → machine.update.rollback ---
 
-/// Roll a source back (`_handle_rollback`): the previous install of a web or
-/// zip source, `rollbackRepo` for git. Without anything to return to it
-/// completes with "Rollback not performed". A failure sends "Error Rolling Back
-/// <app>" and the error as the completion line.
+/// Roll back source (`_handle_rollback`): previous web/zip install or
+/// `rollbackRepo` for git; emits `"Rollback not performed"` if unavailable, or
+/// `"Error Rolling Back <app>"` on failure.
 pub fn handleRollback(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
     if (ctx.isPrinting()) return error_text.failWith(error.UpdateRefusedPrinting, .bad_request, "Rollback Attempt Refused: Klippy is printing", .{});
@@ -3312,10 +3274,8 @@ test "updateGit stores failure detail cut on a UTF-8 boundary" {
     var repo = try TestRepo.init();
     defer repo.deinit();
     var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &.{}, .bus = null, .io = testing.io };
-    // Remove the fixture identity so `commit` fails with error output.
-    // `--unset` exits 5 when the key is absent (identity was passed via -c,
-    // not stored), and a global identity on the host would still satisfy
-    // `commit`; pin empty values so the command fails deterministically.
+    // Pin empty git identity so `commit` fails deterministically (host global
+    // config could otherwise satisfy it, and `--unset` exits 5 when absent).
     _ = gitCheck(testing.io, testing.allocator, repo.path, &.{ "config", "--unset", "user.name" }, null);
     _ = gitCheck(testing.io, testing.allocator, repo.path, &.{ "config", "--unset", "user.email" }, null);
     try testing.expectError(error.GitFailed, updateGit(&ctx, testing.allocator, repo.path, &.{ "-c", "user.name=", "-c", "user.email=", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "x" }));
@@ -4549,10 +4509,8 @@ test "fuzz nextProcId: monotonic, never wraps" {
 }
 
 test "nextProcId: fresh contexts replay identical ids (DST)" {
-    // A file-global counter made the first proc_id of a run depend on how
-    // many mutations earlier tests/contexts had issued, so identical seeded
-    // runs emitted different notify_update_response bytes. Each fresh
-    // context must start its own sequence at 1.
+    // Per-context counter: each fresh context must start `proc_id` at 1 for
+    // deterministic DST replays.
     var a = testCtx();
     defer a.deinit();
     var b = testCtx();

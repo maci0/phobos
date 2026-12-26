@@ -1,17 +1,8 @@
 #!/usr/bin/env bash
-# Check that phobos covers the whole API of Moonraker, and that the generated
-# table is up to date. Run it from the root of the checkout:
-#   tools/coverage.sh
-#
-# The script
-#   1. builds phobos in Debug, with the same options as the checks job in CI,
-#   2. runs `phobos --dump-api` for both profiles and saves the output as
-#      .scratch/api-dump.json (upstream) and .scratch/forge-x-dump.json,
-#   3. compares them with api/api_surface.json (upstream) and
-#      api/forge_x_surface.json (Forge-X),
-#   4. checks the generated table against the upstream dump.
-# It exits 0 only if both profiles are covered to 100% and the table is
-# current.
+# Verify 100% Moonraker + Forge-X API name coverage and generated table freshness.
+# Run from repo root: tools/coverage.sh
+# Steps: (1) Debug build (CI flags), (2) dump upstream & Forge-X APIs under .scratch/,
+# (3) compare vs api/api_surface.json & api/forge_x_surface.json, (4) table --check.
 
 set -euo pipefail
 export LC_ALL=C
@@ -35,8 +26,7 @@ if (($#)); then
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# This Debug build has its own directory. In zig-out it would replace the
-# binary that a developer runs from there, which may be a ReleaseFast one.
+# Isolated prefix avoids overwriting a developer's ReleaseFast binary in zig-out/.
 BUILD_PREFIX="${REPO_ROOT}/.scratch/coverage-build"
 PHOBOS_BIN="${BUILD_PREFIX}/bin/phobos"
 DUMP="${REPO_ROOT}/.scratch/api-dump.json"
@@ -46,9 +36,7 @@ ZIG=${ZIG:-zig}
 command -v "${ZIG}" >/dev/null 2>&1 || { echo "coverage.sh: zig not found ('${ZIG}'). Install Zig 0.17.1, or fetch the pinned toolchain into this checkout: export PATH=\"\$(scripts/setup-ci-zig.sh):\$PATH\"" >&2; exit 1; }
 zig_version="$("${ZIG}" version)"
 [[ "$zig_version" == 0.17.1 ]] || { echo "coverage.sh: zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon)." >&2; exit 1; }
-# Check uv before the long build, as scripts/check.sh does. Otherwise a missing
-# uv shows up only after the build, and another version of uv could give other
-# results than CI.
+# Validate pinned uv before building (matches scripts/check.sh).
 command -v uv >/dev/null 2>&1 || { echo "coverage.sh: uv not found. Fetch the pinned uv into this checkout: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\" (or install uv from https://docs.astral.sh/uv/getting-started/installation/ and run: uv sync --locked)" >&2; exit 1; }
 uv_version="$(uv --version)"
 if [[ "$uv_version" != "uv 0.14.0 "* ]]; then

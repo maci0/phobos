@@ -1,14 +1,8 @@
-"""Find the API registrations in Moonraker's Python source with tree-sitter.
+"""Extract Moonraker API registrations using tree-sitter-python (no imports).
 
-This module collects the registrations of endpoints, JSON-RPC methods, remote
-methods, static and upload handlers, and notifications. It uses tree-sitter
-(tree-sitter-python), so the layout of the source does not matter and Moonraker
-is not imported. The TypeScript scanner next to it also uses tree-sitter; for
-that reason this one does not use :mod:`ast` from the standard library.
-
-An argument that is not a literal is recorded as ``"<dynamic>"``. It does not
-raise an error, so the scan also works on source whose values are known only at
-run time.
+Collects endpoints, JSON-RPC/remote methods, static/upload handlers, and
+notifications. Shares tree-sitter with the client scanner rather than stdlib
+``ast``. Non-literal arguments record ``"<dynamic>"`` without failing.
 """
 
 from __future__ import annotations
@@ -116,23 +110,19 @@ def component_from_path(path: str, source_root: str) -> str:
     ``server.py``                               -> ``server``
     """
     rel = os.path.relpath(path, source_root)
-    # Split at both separators. A path with '/' on Windows, or with '\\' on a
-    # POSIX host, must not end up as one single component.
+    # Split on both separators for POSIX/Windows portability.
     parts = [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".")]
     if parts and parts[0] == "components":
         parts = parts[1:]
     if not parts:
         return os.path.splitext(os.path.basename(path))[0]
-    # A component in its own directory (file_manager/file_manager.py) has the name
-    # of the directory. A single module has the name of its file.
+    # Subpackage components use dir name; single-file components use stem.
     if len(parts) >= 2:
         return parts[0]
     return os.path.splitext(parts[0])[0]
 
 
-# --- node helpers ----------------------------------------------------------
-# The syntax tree of tree-sitter also contains commas, parentheses and ``=``. The
-# helpers below skip these and look at the ``type`` of the nodes.
+# --- node helpers (skip tree-sitter punctuation nodes) ---------------------
 
 def _text(node: ts.Node) -> str:
     text = node.text
@@ -141,11 +131,7 @@ def _text(node: ts.Node) -> str:
 
 
 def _decode_string(node: ts.Node) -> str | None:
-    """Return the value of a ``string`` node, or None if it is not a plain ``str``.
-
-    That is the case for bytes and for strings with a substitution. In a raw
-    string (prefix ``r``) escapes stay as they are.
-    """
+    """Return plain ``str`` literal value (raw strings unescaped), or None for bytes/f-strings."""
     prefix = ""
     out = ""
     for child in node.children:
@@ -187,12 +173,10 @@ def _unescape(escape: str) -> str:
 
 
 def _string_value(node: ts.Node) -> str:
-    """Return the text of a string node as far as the source shows it.
+    """Extract literal text from a string node (concatenating adjacent literals).
 
-    A plain ``str`` literal gives its value. An f-string gives the literal text
-    after its last substitution, so ``f"{prefix}/server/redirect"`` becomes
-    ``/server/redirect``. Without such text the result is DYNAMIC. Literals next
-    to each other are joined.
+    For f-strings, returns trailing literal after the last interpolation (e.g.
+    ``f"{prefix}/server/redirect"`` -> ``/server/redirect``), else DYNAMIC.
     """
     if node.type == "string":
         if _has_interpolation(node):
@@ -226,11 +210,7 @@ def _fstring_suffix(node: ts.Node) -> str:
 
 
 def _flag_names(node: ts.Node) -> list[str]:
-    """Return the names of flags, given as an enum or as a list of strings.
-
-    ``RequestType.GET | RequestType.POST`` gives ``["GET", "POST"]``. Older
-    Moonraker versions use the list. An unknown operand is recorded as DYNAMIC.
-    """
+    """Parse enum OR chains or legacy string lists into flag names (unknown -> DYNAMIC)."""
     names: list[str] = []
 
     def visit(n: ts.Node) -> None:
@@ -260,10 +240,7 @@ def _flag_names(node: ts.Node) -> list[str]:
             else:
                 names.append(DYNAMIC)
         elif n.type == "call":
-            # RequestType.all() means all HTTP verbs. Such an endpoint has more
-            # than one, so the last part of its JSON-RPC names starts with get_,
-            # post_ or delete_. RequestType in Moonraker has exactly GET, POST and
-            # DELETE.
+            # RequestType.all() = GET|POST|DELETE (multi-verb -> get_/post_/delete_).
             fn = n.child_by_field_name("function")
             meth = fn.child_by_field_name("attribute") if fn is not None and fn.type == "attribute" else None
             if meth is not None and _text(meth) == "all":
@@ -291,12 +268,7 @@ def _bool_value(node: ts.Node | None) -> Any:
 def derive_rpc_methods(
     path: str, request_types: list[str], transports: list[str], is_remote: bool
 ) -> tuple[list[str], bool]:
-    """Return the RPC method names of an endpoint, and whether it is multi-verb.
-
-    The names follow the rules of ``APIDefinition.create`` in Moonraker's
-    ``common.py``. An endpoint is multi-verb when it has more than one HTTP verb.
-    The last part of its method names then starts with the verb.
-    """
+    """Derive RPC method names and multi-verb flag per Moonraker ``APIDefinition.create``."""
     if is_remote:
         # Remote endpoints are below /printer and accept GET and POST. The RPC
         # method is the HTTP path with dots.
@@ -317,8 +289,7 @@ def derive_rpc_methods(
     concrete_verbs = [r for r in request_types if r != DYNAMIC]
     multi_verb = len(request_types) > 1
     if multi_verb:
-        # Put the verbs in the order of Moonraker's enum, so that POST | GET
-        # gives the same list as GET | POST.
+        # Canonicalize verb order to Moonraker's enum order.
         verb_order = {"GET": 0, "POST": 1, "DELETE": 2}
         concrete_verbs = sorted(
             concrete_verbs, key=lambda v: verb_order.get(v, 99))
@@ -389,10 +360,8 @@ class _Visitor:
         self.static_handlers: list[StaticHandler] = []
         self.notifications: list[Notification] = []
         self.router_routes: list[RouterRoute] = []
-        # The Node.id of every add_handler call that was already handled with its
-        # for loop. Without this, visiting the call would add a second entry,
-        # <dynamic>. Python's id() does not work here, because each access to a
-        # child creates a new object.
+        # Track loop-handled add_handler Node.ids to avoid duplicate <dynamic> entries
+        # (Python id() is unstable because child access creates fresh wrappers).
         self._handled_call_ids: set[int] = set()
 
     # -- traversal ----------------------------------------------------------
@@ -444,11 +413,7 @@ class _Visitor:
             self._handle_websocket_handler(node)
 
     def _try_unpack_router_for_loop(self, node: ts.Node) -> None:
-        """Read the routes that Moonraker registers in a loop.
-
-        The loop is ``for (ptrn, hdlr) in (...): router.add_handler(ptrn, hdlr, ...)``.
-        Each pair of the tuple becomes one route.
-        """
+        """Extract routes from ``for (ptrn, hdlr) in (...): router.add_handler(...)``."""
         target = node.child_by_field_name("left")
         iterable = node.child_by_field_name("right")
         body = node.child_by_field_name("body")
@@ -498,9 +463,7 @@ class _Visitor:
             self._append_router_route("router_route", elts[0], elts[1], call)
 
     def _visit_string(self, node: ts.Node) -> None:
-        # Some notifications are sent without register_notification or
-        # send_notification. Their name is written in the source, such as the one
-        # for the printer status ('method': "notify_status_update" in common.py).
+        # Catch literal notifications emitted directly (e.g. "notify_status_update").
         if _has_interpolation(node):
             return
         val = _decode_string(node)
@@ -688,11 +651,7 @@ def _collect_str_consts(root: ts.Node) -> dict[str, str]:
 def extract_from_source(
     source: str, path: str = "<memory>", source_root: str = ""
 ) -> _Visitor:
-    """Parse ``source`` and return a visitor that holds the records.
-
-    Source with syntax errors raises nothing. tree-sitter reads what it can, and
-    the visitor holds what was found.
-    """
+    """Parse ``source`` tolerantly (syntax errors do not raise) and return visitor."""
     root_dir = source_root or os.path.dirname(path)
     tree = _PARSER.parse(source.encode("utf-8"))
     root = tree.root_node

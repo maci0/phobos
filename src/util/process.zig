@@ -1,10 +1,6 @@
-//! Child-process deadlines include termination after the output pipes close.
-//!
-//! Children run in their own process group (`pgid: 0` at spawn). On
-//! timeout or cancellation the whole group is ended, so grandchildren
-//! spawned by the child (a shell script's `sleep`, a pipeline stage) are
-//! not orphaned holding the output pipes open. `std.process.run`/`Child.kill`
-//! signals only the direct pid, which leaves those grandchildren behind.
+//! Child-process runner whose deadlines include exit after pipe close. Spawns
+//! in a new process group (`pgid: 0`) so timeout/cancel terminates grandchildren
+//! too (`std.process.run`/`Child.kill` signals only the direct pid).
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -102,13 +98,9 @@ fn runGroup(alloc: std.mem.Allocator, io: std.Io, options: std.process.RunOption
     };
 }
 
-/// End the child's process group and reap the child: SIGTERM, up to `term_grace`
-/// for the group to exit, then SIGKILL. A child that was already waited for gets
-/// no grace; only processes it left behind remain. Uncancelable. Group signaling
-/// is unavailable on Windows, where `child.kill` alone applies.
-/// Exported for callers that spawn directly (e.g. machine's password
-/// check) and must not orphan grandchildren the way a leader-only
-/// `child.kill` would; such callers spawn with `pgid = 0` on Linux.
+/// Uncancelably terminate a child's process group (SIGTERM → `term_grace` →
+/// SIGKILL; skips grace if already waited; Windows uses `child.kill`) and reap.
+/// Exported for direct-spawn callers using `pgid = 0` (e.g., `machine.zig`).
 pub fn killGroup(io: std.Io, child: *std.process.Child, pid: std.posix.pid_t) void {
     if (!group_capable) return child.kill(io);
     const protection = io.swapCancelProtection(.blocked);

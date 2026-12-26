@@ -1,23 +1,14 @@
 # Power and GPIO buttons
 
-A `[power <name>]` section describes a device that phobos can switch, for example a smart plug, a
-relay on a GPIO pin or an output of Klipper. A `[button <name>]` section describes a button on a GPIO
-pin and what happens when it is pressed or released.
+`[power <name>]` configures switchable devices (smart plugs, GPIO relays, Klipper outputs); `[button <name>]` configures GPIO buttons and press/release actions.
 
-**Check the target, the initial state, the timers, the bound services and the queue options before you
-turn a device on in the configuration.** An initial state can switch real equipment as soon as phobos
-starts.
+**Verify target, `initial_state`, timers, bound services, and queue options before enabling** — `initial_state` can switch real hardware immediately at startup.
 
 ## Turning on a device
 
-The types in the table below only do something with `enable_native_driver: true` in their section.
-Until then the device reports `error` and refuses to switch. phobos up to v0.10.0 only simulated
-these types, so after an upgrade from there you have to add the option to each section.
+The types below report `error` and refuse to switch unless `enable_native_driver: true` is set (versions <=v0.10.0 only simulated them; add this option when upgrading). `gpio`, `http`, `tasmota`, `shelly`, and sections defining their own URLs work without it (missing direction URL disables that direction).
 
-These work without it: `gpio`, `http`, `tasmota` and `shelly`, and a section that names its own URLs.
-Such a section uses the URLs, and cannot switch in a direction whose URL is missing.
-
-This example leaves the driver off:
+Example (driver off):
 
 ```ini
 [power desk_light]
@@ -33,39 +24,25 @@ enable_native_driver: false
 | --- | --- |
 | `tplink_smartplug` | `address`, optional `port` (9999), child `output_id`, countdown `timer` |
 | `homeseer` | `address`, `device`, `user`, `password` |
-| `homeassistant` | `address`, `device`, `token`, optional `domain` (switch) and `status_delay` |
+| `homeassistant` | `address`, `device`, `token`, optional `domain` (`switch`), `status_delay` |
 | `loxonev1` | `address`, `output_id`, `user`, `password` |
-| `smartthings` | `address`, `device`, `token`, HTTPS by default |
-| `hue` | `address`, `user`, `device_id`, `device_type` (light or group) |
-| `klipper_device` | `object_name` naming an output_pin or gcode_macro with a value field |
-| `rf` | `pin`, binary `on_code` and `off_code` up to 24 bits |
-| `uhubctl` | `location`, optional `port`, installed uhubctl with access to the hub |
-| `mqtt` | `command_topic`, `command_payload`, `state_topic`, optional `state_response_template`, `query_topic`, `query_payload`, `query_after_command`, `retain_command_state`, `qos` and `state_timeout` |
+| `smartthings` | `address`, `device`, `token` (HTTPS default) |
+| `hue` | `address`, `user`, `device_id`, `device_type` (`light` or `group`) |
+| `klipper_device` | `object_name` (`output_pin` or `gcode_macro` with `value`) |
+| `rf` | `pin`, binary `on_code`/`off_code` (<=24 bits) |
+| `uhubctl` | `location`, optional `port`, installed `uhubctl` with hub access |
+| `mqtt` | `command_topic`, `command_payload`, `state_topic`, optional `state_response_template`, `query_topic`, `query_payload`, `query_after_command`, `retain_command_state`, `qos`, `state_timeout` |
 
-An invalid `[power]` or `[button]` section is skipped. The log and `server.info` show a warning that
-names the option, and the server and the other sections keep working. As in Moonraker, there is one
-exception: when the `type` of one `[power]` section is missing or unknown, phobos loads no power
-device at all.
-`type: mqtt` needs an `[mqtt]` section.
+Invalid `[power]`/`[button]` sections log a warning (naming the option) in log and `server.info` and are skipped. Exception (matching Moonraker): missing or unknown `type` in any `[power]` section disables all power devices. `type: mqtt` requires `[mqtt]`.
 
 ## How phobos learns the state
 
-HTTP, TP-Link and uhubctl devices are asked. With the option `poll_interval`, phobos asks again after
-that many seconds, at least 1.
+- HTTP, TP-Link, uhubctl: polled on demand and every `poll_interval` seconds (>=1).
+- Klipper: subscribes to configured object's `value`.
+- MQTT: subscribes to `state_topic` and waits boundedly for command replies (use retained state or `query_topic` for immediate state on connect). Initial Klipper/MQTT commands wait for connection; disconnect invalidates known state.
+- `gpio`/`rf`: Linux sysfs global line numbering; accepts `gpioN`, line number, or `gpiochip0/gpioN` (other chips refused). RF reports last sent state only (no confirmation); verify timing/electrical behavior on hardware.
 
-For a Klipper device, phobos subscribes to the `value` of the configured object. For an MQTT device it
-keeps a subscription to the state topic and waits a limited time for the answer to a command. Use
-retained state messages or set a query topic, so that a new connection learns the state at once. The
-first commands to Klipper and MQTT devices wait for the connection. When it is lost, the known state
-no longer counts.
-
-`gpio` and `rf` use the GPIO interface in sysfs, which numbers the lines of all chips together. They
-accept `gpioN`, a line number or `gpiochip0/gpioN`. A pin on another chip is refused. An RF device
-reports what was sent last and cannot confirm that it arrived. Test the timing and the electrical
-behavior on the real device.
-
-This MQTT example is for a switch that accepts and reports plain `on` and `off` messages. It needs a
-configured broker. Set the topics of your own device before you turn the driver on.
+MQTT switch example (plain `on`/`off`, requires broker; set real topics before enabling):
 
 ```ini
 [power lamp]
@@ -82,119 +59,58 @@ state_timeout: 2
 
 ### Options
 
-`[power <name>]` reads `off_when_shutdown`, `off_when_shutdown_delay`, `on_when_job_queued`,
-`bound_services`, `restart_klipper_when_powered`, `restart_delay`, `restrict_action_processing`,
-`locked_while_printing` and `timer`. The older names `bound_service` and `on_when_upload_queued` still
-work. With `locked_while_printing`, requests to switch the device are refused during a print.
+`off_when_shutdown`, `off_when_shutdown_delay`, `on_when_job_queued`, `bound_services`, `restart_klipper_when_powered`, `restart_delay`, `restrict_action_processing`, `locked_while_printing`, `timer` (legacy aliases `bound_service`, `on_when_upload_queued` supported). `locked_while_printing` rejects switch requests during prints.
 
-A trailing `.service` in a bound service name is dropped, and a name that is listed twice runs once
-per change. phobos checks these names before it sets the first power states. An invalid one is
-logged, and the server keeps running.
+Bound service names strip trailing `.service`, deduplicate per change, and validate before initial power states (invalid names log without stopping startup).
 
 ### At startup
 
-GPIO and RF devices are switched to `initial_state`, or off if it is not set.
-
-Network, Klipper and MQTT devices report `init` until their first state arrives. phobos retries every
-5 seconds and applies `initial_state` after that. A request, a queued job or a shutdown rule that
-acts first takes its place. Klipper devices get the initial state again each time Klippy becomes
-ready.
-
-Bound services follow a configured `initial_state` even if the device is already in it. Learning the
-first state of a device never runs its service actions.
+GPIO/RF switch immediately to `initial_state` (default `off`). Network/Klipper/MQTT report `init` until first state arrives (retrying every 5 s), then apply `initial_state` unless superseded by a request, queued job, or shutdown rule. Klipper devices reapply `initial_state` on every Klippy ready. Configured `initial_state` runs bound services even if already in that state; passively learning initial state never runs service actions.
 
 ### Timers
 
-For GPIO, RF and Klipper devices, `timer` turns the device off again after it was turned on. For
-Shelly, Tasmota and TP-Link devices it delays an off command, in the way the device itself does it.
-For these three, a blank or zero `timer` means no timer, while Moonraker sends a zero delay to the
-device. A device is skipped with a warning if its `timer` is not a plain decimal number, or for
-TP-Link a whole number.
-
-A scheduled action that fails is retried after 5 seconds. Asking for the state that the device already
-has does not restart its timer or repeat its service actions.
+- GPIO/RF/Klipper: `timer` auto-offs after turning on.
+- Shelly/Tasmota/TP-Link: delays an off command natively; blank/0 disables timer (Moonraker sends 0). Non-decimal `timer` (or non-integer for TP-Link) skips the device with a warning.
+- Failed scheduled actions retry after 5 s; requesting the current state does not restart timers or rerun bound services.
 
 ### Requests
 
-phobos reads the current state before it decides what a toggle does and before it checks whether a
-print locks the device. The method `set_device_power` accepts `device`, `state` and `force`, but only
-inside phobos. The public power endpoints cannot get around the lock during a print. If a request for
-one device fails, the answer names the state that phobos tried to set and a safe error name.
-
-When something else switches the device, all clients are notified. If `restrict_action_processing` is
-false, the bound services and restarts run as well.
-
-A command to a `klipper_device` waits up to one second for the object to report the new value.
+Reads current state before resolving toggle or `locked_while_printing`. Internal-only `set_device_power(device, state, force)` bypasses print lock (public endpoints cannot). Single-device failures report attempted state and a safe error name. External state changes broadcast notifications and (if `restrict_action_processing: false`) trigger bound services/restarts. `klipper_device` commands wait <=1 s for object value update.
 
 ## HTTP devices and their templates
 
-`on_url`, `off_url`, `status_url`, `user`, `password` and `token` are templates that can read
-`secrets`. An `http` device sends Basic credentials when both `user` and `password` are set.
+`on_url`, `off_url`, `status_url`, `user`, `password`, and `token` are templates with `secrets` access. `http` devices send Basic auth when both `user` and `password` are set.
 
-`request_template` and `response_template` control what a generic HTTP device sends and how the answer
-is read. The response template must give `on` or `off`. Case and surrounding spaces do not matter.
-Templates can use:
+`request_template` / `response_template` (must yield case/space-insensitive `on` or `off`) expose:
+- `command`, `urls`, `async_sleep(seconds)`
+- `http_request`: `send(method, url, body, headers)` (list/object body sent as JSON), `last_response`, `set_method`, `set_url`, `set_body`, `add_header`, `set_headers`, `reset`
+- Response object: `json()`, `text`, `content`, `status_code`, `url`, `has_error()`, `raise_for_status()` (omits Moonraker's `headers`/`final_url`; the 3 methods always read the latest response even on saved older response objects, while fields keep older values).
 
-- `command` and `urls`
-- `async_sleep(seconds)`
-- `http_request`, with the methods `send`, `last_response`, `set_method`, `set_url`, `set_body`,
-  `add_header`, `set_headers` and `reset`
-
-`send` accepts `method`, `url`, `body` and `headers` for that one request. A list or an object as body
-is sent as JSON with its content type.
-
-An answer has `json()`, `text`, `content`, `status_code`, `url`, `has_error()` and
-`raise_for_status()`. Moonraker's `headers` and `final_url` are missing. The three methods always read
-the latest answer, also on an older answer that the template kept. The fields of an older answer keep
-their values.
-
-A failed request does not end the request template. The device fails if the last answer is an error
-when the template ends.
+Failed HTTP calls do not abort `request_template`; device fails if the final response errored.
 
 ### Retries and limits
 
-On and off requests and template requests get up to three attempts, one second apart. Each attempt has
-20 seconds, and an answer may have 4096 bytes. The settings and answers of one request template may
-take 64 KiB together. A status query without a template is sent once per poll.
+On/off and template requests: <=3 attempts, 1 s apart, 20 s/attempt, <=4,096 B response, <=64 KiB combined template settings+responses. Plain status polls send once.
 
-After a timeout, a lost connection, a truncated answer or a 5xx answer, the device may already have
-switched. A method such as POST or PATCH is then not sent again, so it arrives at most once. GET, HEAD,
-PUT, DELETE, OPTIONS and TRACE are repeated. After a 4xx answer or a refused connection, every method
-is repeated.
+After timeout, disconnect, truncation, or 5xx, non-idempotent methods (e.g. POST/PATCH) do not retry (at-most-once); GET/HEAD/PUT/DELETE/OPTIONS/TRACE retry. All methods retry on 4xx or refused connection.
 
 ## Buttons
 
-`[button <name>]` needs a `pin` and at least one of `on_press` and `on_release`. A button with an
-invalid option or an unavailable GPIO line is logged and skipped.
+`[button <name>]` requires `pin` and >=1 of `on_press`/`on_release`; invalid options or unavailable GPIO lines log and skip.
 
-`pin` accepts `gpiochipN/gpioN`, `gpioN` or a line number. Put `!` in front to invert it, and `^` or
-`~` to set the pull bias. `minimum_event_time` is zero by default. `debounce_period` is 0.05 seconds by
-default and must be at least 0.01 seconds. phobos reads the edges from the GPIO character device of
-Linux (ABI v1) through `std.Io`.
+`pin`: `gpiochipN/gpioN`, `gpioN`, or line number; prefix `!` inverts, `^`/`~` sets pull bias. `minimum_event_time` defaults to 0; `debounce_period` defaults to 0.05 s (min 0.01 s). Edges read via Linux GPIO char device ABI v1 over `std.Io`.
 
 ### Button templates
 
-`on_press` and `on_release` are templates. They can use:
+Expose:
+- `event.{elapsed_time, received_time, render_time, pressed}`
+- `user_data` (persists across events, not restarts; `user_data.__setitem__(key, value)`, <=64 KiB total)
+- `call_method(name, **params)` (internal API)
+- `send_notification(aux)` (emits `notify_button_event` with name, type, event fields, `aux`; <=1 per run)
 
-- `event.elapsed_time`, `event.received_time`, `event.render_time` and `event.pressed`
-- `user_data`, which lasts between events but not over a restart.
-  `user_data.__setitem__(key, value)` stores a value, 64 KiB in total.
-- `call_method(name, **params)`, which calls an internal API method
-- `send_notification(aux)`, which sends `notify_button_event` with the name and type of the button, the
-  event fields and `aux`, at most once each time the template runs
+Bounces and presses shorter than `minimum_event_time` are ignored. One button's templates serialize (<=8 queued) without blocking other buttons.
 
-A press that bounces back to the previous state, or that is shorter than `minimum_event_time`, runs
-nothing. The templates of one button run one at a time, and up to 8 events wait. Other buttons are not
-held up.
-
-A template that names `printer.emergency_stop` is treated differently than in Moonraker. It starts at
-once, even while an earlier template of its button waits for a G-code script, and it sees the
-`user_data` stored so far. Its other `call_method` calls still wait for the earlier templates, and are
-dropped when 9 earlier events are unfinished. phobos does not recognize a method name that the
-template puts together, such as `'printer.' ~ x`.
-
-The diagram shows how phobos turns the edges on a pin into a press or a release. The candidate state is
-the level after the latest edge. The stable state is the last one that phobos accepted.
+Unlike Moonraker, a template referencing `printer.emergency_stop` literally starts immediately (bypassing earlier queued templates, seeing current `user_data`); its other `call_method` calls still queue and drop if 9 earlier events are pending. Dynamically built names (`'printer.' ~ x`) are not recognized.
 
 ```mermaid
 flowchart TD
@@ -214,14 +130,8 @@ flowchart TD
 
 ## The template engine
 
-Power devices, buttons and sensors share one engine. It has statements, expressions, `do`, `get` on
-objects and calls into phobos, and it keeps the interface that sensor templates had. Each run is
-limited to 64 KiB of evaluation memory, 64 KiB of output and 10,000 steps. Full Jinja2 is out of
-scope. [MQTT.md](MQTT.md#template-expressions) describes the syntax.
+Shared across power, buttons, and sensors: statements, expressions, `do`, object `get`, internal calls, preserving sensor-template compatibility. Limits per run: 64 KiB eval memory, 64 KiB output, 10,000 steps. Full Jinja2 out of scope; syntax in [MQTT.md](MQTT.md#template-expressions).
 
 ## What was tested
 
-The program itself starts the power timer and the button readers. Tests use a clock that they move by
-hand, local HTTP servers, fake event files and temporary GPIO directories. On exit phobos cancels the
-workers and waits for them before it frees services, connections, templates or input files. Physical
-GPIO pins have not been verified.
+Daemon starts power timers and button readers; tests use manual clocks, local HTTP servers, fake event files, and temp GPIO dirs. Shutdown cancels and joins workers before freeing resources. Physical GPIO pins are untested.

@@ -1,18 +1,9 @@
 #!/bin/sh
-# Install or update phobos on an Adventurer 5M or 5M Pro with Forge-X.
-#
+# Install/update phobos on Forge-X AD5M / 5M Pro:
 #   ssh root@PRINTER "chroot /data/.mod/.forge-x curl -fsSL https://maci0.github.io/phobos/install.sh | sh"
-#
-# Options, after "sh -s --":
-#   vX.Y.Z    this release and not the latest one
-#   --remove  go back to Moonraker
-#   --force   go on when the state of the printer is unknown
-#
-# It refuses while the printer prints or heats, checks the SHA-256 of the download,
-# and saves the database, the configuration and the old program in
-# /data/phobos-backup-DATE. If phobos does not answer, it starts the old server again.
-#
-# Everything is in functions, so a download that breaks off does nothing.
+# Options after "sh -s --": vX.Y.Z (pin release), --remove (restore Moonraker), --force (ignore unknown state).
+# Aborts if printing/heating, verifies SHA-256, backs up DB/config/old binary to /data/phobos-backup-DATE,
+# and rolls back if phobos does not answer. All logic lives in functions so truncated downloads do nothing.
 set -eu
 
 DATA=${PHOBOS_DATA:-/data} # for the tests
@@ -81,8 +72,7 @@ check_idle() {
 
 setting() { inside /opt/config/mod/.shell/commands/zconf.sh /opt/config/mod_data/variables.cfg --get "$1" ''; }
 
-# Tell Forge-X which server to start with the printer. $1 is phobos or moonraker.
-# Klipper keeps the settings in memory, so the change must go through Klipper.
+# Select Forge-X boot server ($1: phobos|moonraker) via Klipper (Klipper holds settings in memory).
 choose_at_boot() {
     if grep -q '"moonraker_api"' "$FX/opt/config/mod/mod_params.json"; then
         name=moonraker_api
@@ -145,8 +135,7 @@ download() {
     found=$(inside "$new/files/phobos" --version) || fail "the program does not run on this printer"
 }
 
-# Runs at every exit. Between the stop of the old server and the first answer of
-# the new one, `old` names the server to go back to.
+# Exit trap: between stopping old server and new server responding, `old` names the rollback target.
 finish() {
     code=$?
     trap - EXIT INT TERM HUP

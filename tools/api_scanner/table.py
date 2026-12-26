@@ -1,14 +1,6 @@
-"""Generate docs/api/API_COVERAGE.md, a per-call table of every Moonraker API
-endpoint / JSON-RPC method / notification / remote method, with phobos's
-implementation status and any difference from Moonraker.
+"""Generate docs/api/API_COVERAGE.md from Moonraker baseline, phobos dump, and DELTAS.
 
-Driven by:
-  * the Moonraker baseline (api/api_surface.json): the authoritative call list,
-  * phobos --dump-api output: registered names,
-  * the curated DELTAS below: known behavioral differences.
-
-Regenerate with:  PYTHONPATH=tools uv run --locked python -m api_scanner table \\
-                    --phobos <dump.json>
+Regenerate: PYTHONPATH=tools uv run --locked python -m api_scanner table --phobos <dump.json>
 """
 
 from __future__ import annotations
@@ -28,14 +20,10 @@ S_NOOP = "🚫 No-op"
 S_PARTIAL = "⚠️ Partial"
 S_MISSING = "❌ Missing"
 
-# Curated differences from Moonraker. Keyed by exact JSON-RPC method name, by
-# endpoint path ("path:/..."), notification ("notify:..."), remote ("remote:..."),
-# or component ("component:<name>") as a fallback for a whole component.
-# Value: (status, note). Anything not listed defaults to (S_FULL, MATCHES).
-#
-# The website prints each note under the call's name (tools/site/build.py). It
-# capitalizes the first letter, drops a backquote at the start or the end, and
-# links method names and docs/<NAME>.md. Start a note with an ordinary word.
+# Curated Moonraker diffs keyed by RPC method, "path:/...", "notify:...",
+# "remote:...", or fallback "component:<name>": (status, note); default (S_FULL, MATCHES).
+# tools/site/build.py renders notes (capitalizes first letter, strips edge backticks,
+# links methods and docs/<NAME>.md) — start each note with a plain word.
 MATCHES = "No recorded behavior difference."
 DATABASE_ITEM_KEYS = (
     S_PARTIAL,
@@ -363,12 +351,8 @@ TEST_BLOCK = re.compile(r"^test\b(?:[^\n]*\}$|.*?^\}$)", re.MULTILINE | re.DOTAL
 
 
 def undocumented_unsent(source: Path) -> list[str]:
-    """Wire names of notifications that no shipped code sends and DELTAS does
-    not mark as different. `source` is phobos's `src` directory.
-
-    The API dump lists every name of `server/notify.zig`, sent or not. A name
-    counts as sent when `names.<name>` occurs in another file outside its test
-    blocks; `testutil` does not count.
+    """Return notifications declared in server/notify.zig that no shipped code sends
+    (excluding test blocks and testutil) and DELTAS does not explain.
     """
     registry = source / "server" / "notify.zig"
     declared = dict(
@@ -468,9 +452,7 @@ def generate(baseline: dict[str, Any], phobos: dict[str, Any]) -> str:
         comp = e.get("component", "")
         methods = e.get("jsonrpc_methods", [])
         if path == "<dynamic>":
-            # Places where Moonraker registers a path that only exists at run
-            # time: for each endpoint that Klipper names (is_remote), and in the
-            # general function that its own components call.
+            # Dynamic Moonraker registrations (Klipper is_remote and component wrapper).
             status, note = (
                 (
                     S_PARTIAL,
@@ -554,12 +536,7 @@ def generate(baseline: dict[str, Any], phobos: dict[str, Any]) -> str:
     lines.append(_table(["Notification", "Component", "Status", "Notes"], rows))
     lines.append("")
 
-    # --- phobos methods beyond the static JSON-RPC baseline ----------------
-    # Most are Moonraker functionality
-    # registered through a different mechanism (Klipper remote methods, or the
-    # dynamic is_remote printer.* endpoints), which the static jsonrpc_methods
-    # list in the baseline doesn't enumerate. Classify each so the comparison is
-    # honest about what is genuinely phobos-only.
+    # --- phobos methods beyond static baseline (Klipper remote/is_remote vs shims) ---
     base_methods: set[str] = {m["method"] for m in baseline.get("jsonrpc_methods", [])}
     base_notifs: set[str] = {n["name"] for n in baseline.get("notifications", [])}
     remote_names: set[str] = {

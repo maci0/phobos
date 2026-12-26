@@ -21,18 +21,13 @@ dev = [
 [tool.uv]
 package = false
 
-# Name the one public index, so that UV_EXTRA_INDEX_URL or a uv.toml of the user
-# cannot make uv take a package of the same name from somewhere else when the
-# lock file is made again. The exact versions above and the hashes in uv.lock
-# protect the installation itself.
+# Pin single public index so UV_EXTRA_INDEX_URL / uv.toml cannot redirect packages on relock (uv.lock hashes guard install).
 [[tool.uv.index]]
 name = "pypi"
 url = "https://pypi.org/simple"
 default = true
 
-# Black and Ruff need the same line length and target version. Both are set
-# here, so that a new default in Black cannot make them disagree. In
-# scripts/check.sh both must pass.
+# Keep Black and Ruff line length/target aligned (both enforced by scripts/check.sh).
 [tool.black]
 line-length = 88
 target-version = ["py312"]
@@ -42,13 +37,8 @@ line-length = 88
 target-version = "py312"
 
 [tool.ruff.lint]
-# The files in PYTHON_LINT_FILES (scripts/check.sh) have no findings in these
-# categories. Categories that are not here (D, EM, TRY003, PL*, SLF, ...) still
-# have findings in those files, which must be fixed first.
-# scripts/check.sh also runs many of these categories, among them S, PT, ICN, N,
-# ISC, C41, E1, E7 and RUF, on all of the Python code. The rules that it ignores
-# there (S101, S603, S607, S108, S110, S311) are ignored only in that run and not
-# here.
+# Categories currently clean across PYTHON_LINT_FILES (scripts/check.sh); omitted rules (D, EM, TRY003, PL*, SLF, ...) still have findings.
+# scripts/check.sh also checks S/PT/ICN/N/ISC/C41/E1/E7/RUF across all Python (ignoring S101/S603/S607/S108/S110/S311 only there).
 select = [
     "E",
     "W",
@@ -136,8 +126,7 @@ select = [
 # The tests of the installer run it with sh from the PATH.
 "tools/site/tests/test_install_script.py" = ["S311", "S603", "S607"]
 "scripts/*.py" = ["S603"]
-# These scripts poll a server until it is ready and ignore connection errors
-# until the deadline. A log line for each attempt would fill the log.
+# Readiness-polling scripts ignore transient connect errors until deadline.
 "conformance/capture.py" = ["S110"]
 "conformance/replay.py" = ["S110"]
 

@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# Setup shared by the scripts that measure phobos on this machine. The results
-# of a run stay in the directory that the run creates for itself.
-# The locale and time zone are fixed, as in the build scripts, so that sort
-# order and dates in the results do not depend on the settings of this machine.
+# Shared setup for local perf scripts (isolates outputs per run; pins locale/TZ for deterministic output).
 export LC_ALL=C
 export TZ=UTC
 
@@ -12,33 +9,22 @@ while [[ ! -f "$PERF_ROOT/build.zig.zon" ]]; do
     PERF_ROOT=$(dirname -- "$PERF_ROOT")
 done
 cd -- "$PERF_ROOT" || exit
-# As in build-release.sh, a SOURCE_DATE_EPOCH that is set is used exactly as it
-# is, also when it is 0. When it is unset or empty, the time of the HEAD commit
-# takes its place, so that the current time does not get into the build. This
-# comes after the cd, so that it reads HEAD of this checkout and not of the
-# directory the caller is in.
+# Honor explicit SOURCE_DATE_EPOCH (incl. 0); else use checkout HEAD timestamp (placed after cd).
 if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
     SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD 2>/dev/null || printf '0')
     export SOURCE_DATE_EPOCH
 fi
 [[ $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]] || { echo "common.sh: SOURCE_DATE_EPOCH must be a non-negative integer (got '$SOURCE_DATE_EPOCH')" >&2; exit 1; }
-# Keep Zig's global cache inside this checkout and not in ~/.cache/zig (see
-# scripts/build-release.sh). A value set by the caller is kept.
+# Isolate Zig global cache in checkout (honors caller XDG_CACHE_HOME; see scripts/build-release.sh).
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$PWD/.scratch/zig-global-cache}"
 mkdir -p -- "$XDG_CACHE_HOME"
-# bench_local.sh, profile.sh and measure-memory.sh need uv for their Python
-# parts. Check it here and not after the build. Another version of uv only
-# gives a warning, because these scripts measure and decide nothing.
-# scripts/check.sh insists on the version.
+# Check uv early before building (warn on version mismatch here; scripts/check.sh enforces exact pin).
 # shellcheck disable=SC2016 # literal $(...) instruction for the user, not an expansion here
 command -v uv >/dev/null 2>&1 || { echo 'common.sh: uv not found. Fetch the pinned uv into this checkout: export PATH="$(scripts/setup-ci-uv.sh):$PATH" (or install uv from https://docs.astral.sh/uv/getting-started/installation/ and run: uv sync --locked)' >&2; exit 1; }
 uv_version="$(uv --version 2>/dev/null || true)"
 [[ "$uv_version" == "uv 0.14.0 "* ]] || echo "common.sh: warning: uv version is '${uv_version:-unknown}', expected 0.14.0 (pinned in .github/actions/setup/action.yml); the measurements may differ from CI" >&2
 
-# Measurements need the pinned Zig 0.17.1. With another version they would be
-# of another binary than the released one, and no other check would notice.
-# Call this before every `zig build` in a script that measures. The fake zig
-# in the smoke test also reports 0.17.1.
+# Require pinned Zig 0.17.1 before every perf `zig build` (fake zig in smoke test also reports 0.17.1).
 check_pinned_zig() {
     local zig_bin="${ZIG:-zig}" zig_ver
     command -v "$zig_bin" >/dev/null 2>&1 || { echo "common.sh: zig not found ('$zig_bin'). Install Zig 0.17.1 (see CONTRIBUTING.md section 1) or fetch the pinned toolchain: export PATH=\"\$(scripts/setup-ci-zig.sh):\$PATH\"." >&2; return 1; }

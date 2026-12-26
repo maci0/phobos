@@ -1,11 +1,6 @@
-//! DataStore — namespaced key/value abstraction mirroring `database.py`.
-//! Backends (`sqlite_store.zig` table `namespace_store`, `file_store.zig` JSON
-//! per namespace) handle persistence; this module owns dotted-path traversal:
-//! - `parse_namespace_key`: split on `.`; empty key/segment → `InvalidKey`.
-//! - `insert_item`: 1 segment replaces record; >1 walks/creates intermediate
-//!   objects (non-object record replaced; non-object intermediate → `NotAnObject`).
-//! - `delete_item`: removes final key from existing parent; deletes record if empty.
-//! - `get_item`: null/absent key returns whole namespace; missing path → `KeyNotFound`.
+//! Namespaced KV DataStore mirroring `database.py` (`sqlite_store.zig`, `file_store.zig`).
+//! Dotted paths: empty key/segment -> `InvalidKey`; insert creates intermediate objects
+//! (non-object intermediate -> `NotAnObject`); delete removes empty records; absent/null key returns namespace.
 
 const std = @import("std");
 const json = std.json;
@@ -28,9 +23,7 @@ pub const Error = error{
     BackendError,
 };
 
-/// Maximum number of dotted segments in a key. Moonraker imposes no hard
-/// limit, but a bound keeps stack walking simple and guards pathological
-/// fuzz inputs. 16 is far beyond any real Moonraker key (typically 2-4).
+/// Max dotted key segments (guards stack walking/fuzzing; real Moonraker keys are 2-4).
 pub const max_key_segments = 16;
 
 /// Array segments preserve literal dots, unlike a dotted string path.
@@ -104,10 +97,7 @@ pub fn getPath(root: json.Value, segments: []const []const u8) Error!json.Value 
     return cur;
 }
 
-/// Ensure `obj[field]` exists and is an object, creating an empty object if
-/// absent (mirrors database.py `getitem_with_default`). Returns a pointer to
-/// the child value so callers can recurse; an existing non-object value is
-/// returned unchanged for the caller to reject.
+/// Return pointer to `obj[field]`, inserting an empty object if absent (leaves non-object unchanged for caller to reject).
 fn getOrCreateObject(
     alloc: std.mem.Allocator,
     obj: *json.ObjectMap,
@@ -124,13 +114,8 @@ fn getOrCreateObject(
     return gop.value_ptr;
 }
 
-/// Insert `value` at the dotted path within `record`, returning the
-/// (possibly replaced) top-level record value. `segments` are the key
-/// segments *after* the first (which selected `record`). When `segments` is
-/// empty the value replaces the record wholesale.
-///
-/// Mirrors database.py `insert_item`. Intermediate missing objects are
-/// created; a non-object intermediate is an error.
+/// Insert `value` at trailing `segments` inside `record` (empty `segments` replaces `record`;
+/// creates missing intermediate objects; rejects non-object intermediates).
 pub fn insertPath(
     alloc: std.mem.Allocator,
     record: json.Value,
@@ -241,10 +226,7 @@ pub const VTable = struct {
     /// namespace-scan fallback in history.nextJobId, which otherwise would
     /// decode every job record on each print start (O(history) per job).
     getHistoryMaxJobId: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error!?u64 = null,
-    /// Optional bulk delete of every `history` record (KV rows plus the
-    /// migrated `job_history` table). One transaction / one namespace
-    /// save instead of one deleteItem round-trip per job (N+1). Null
-    /// selects the per-item fallback in `DataStore.deleteAllHistoryJobs`.
+    /// Optional bulk delete of all `history` records (KV + `job_history`) in one write; null falls back to per-item delete.
     deleteAllHistoryJobs: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error!void = null,
     /// Optional VACUUM compact / backup / restore (database.py). Null on
     /// backends without a native equivalent; the file backend implements
@@ -252,13 +234,7 @@ pub const VTable = struct {
     compactDatabase: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error!Compaction = null,
     backupDatabase: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void = null,
     restoreDatabase: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, src_path: [:0]const u8) Error!RestoreInfo = null,
-    /// Optional full-table read (Moonraker `get_table`, debug-only).
-    /// SQLite returns one object per stored row; file/mem backends
-    /// synthesize `namespace_store` rows from their namespaces. Null
-    /// selects the namespace fallback in `DataStore.getTable`, which
-    /// serves `namespace_store` only and reports other names absent.
-    /// `row_cap` bounds the materialized rows across every backend
-    /// (0 = unbounded).
+    /// Optional debug `get_table` hook (bounded by `row_cap`, 0 = unbounded); null falls back to synthesized `namespace_store`.
     getTable: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value = null,
     /// Optional monotonic generation bumped whenever the `"database"`
     /// namespace is mutated (insertItem/insertItems/deleteItem/moveRecords/
@@ -338,10 +314,7 @@ pub const DataStore = struct {
     pub fn deleteItem(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
         return self.vtable.deleteItem(self.ctx, arena, namespace, Key.init(key));
     }
-    /// Rename the record `old` and those of the paths below it, `old/...`, to
-    /// `new`, replacing records there. A null `new` deletes them. All in one
-    /// write, and none when there is no such record. Not for `history`, whose
-    /// records may also come from migrated tables.
+    /// Rename `old` and `old/...` records to `new` (null deletes) in one write; not for `history` (migrated tables).
     pub fn moveRecords(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8, old: []const u8, new: ?[]const u8) Error!void {
         const op = self.vtable.moveRecords orelse return Error.BackendError;
         return op(self.ctx, arena, namespace, old, new);
@@ -394,14 +367,8 @@ pub const DataStore = struct {
         const op = self.vtable.restoreDatabase orelse return null;
         return try op(self.ctx, arena, src_path);
     }
-    /// All rows of `table_name` as column→value objects (Moonraker
-    /// `get_table`). Backends without a native table read synthesize
-    /// `namespace_store` rows `{namespace, key, value}` from their
-    /// namespaces and report any other name as `TableNotFound`.
-    /// `row_cap` bounds the materialized rows: once the cap is hit the
-    /// read fails with `BackendError` instead of returning a partial
-    /// dump, as the SQLite backend does.
-    /// 0 means unbounded.
+    /// Return all rows of `table_name` (synthesizes `namespace_store` on non-SQL backends;
+    /// fails with `BackendError` if exceeding `row_cap`, 0 = unbounded).
     pub fn getTable(self: DataStore, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value {
         if (self.vtable.getTable) |op| return op(self.ctx, arena, table_name, row_cap);
         if (!std.mem.eql(u8, table_name, "namespace_store")) return Error.TableNotFound;

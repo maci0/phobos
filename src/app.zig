@@ -1,12 +1,6 @@
-//! App: single assembly point for the phobos server.
-//!
-//! `App.init` constructs and owns every shared component (Core, Dispatcher,
-//! Registry, Connections, NotifyBus, ServerInfo) and calls `registerAll()`,
-//! which is the one canonical place where every currently-implemented endpoint,
-//! JSON-RPC method, and notification name is wired in.
-//!
-//! The `--dump-api` command and the test harness both build an App so prod and
-//! test share identical registration logic.
+//! Single assembly point for phobos: `App.init` constructs/owns shared state
+//! (Core, Dispatcher, Registry, Connections, NotifyBus, ServerInfo) and `registerAll()`
+//! wires every endpoint, JSON-RPC method, and notification (shared by prod, `--dump-api`, and tests).
 
 const std = @import("std");
 
@@ -106,11 +100,8 @@ fn hostPowerArg(arg: []const u8) bool {
 
 const GitSpawnFn = *const fn (*anyopaque, std.mem.Allocator, []const []const u8) anyerror!void;
 
-/// Production Feather runner. Git argv runs as `git -C <configured repo>`.
-/// `machine.update.client` goes through `handleUpdateClient`. `featherCmd` has
-/// refused reboot, shutdown and poweroff. A null `git_spawn` runs git only when
-/// the update manager has a live io; tests install `git_spawn` and never
-/// spawn git. Apt and pip strings are not executed here.
+/// Production Feather runner (`git -C <repo>`, `handleUpdateClient`; `featherCmd` blocks host power).
+/// Null `git_spawn` invokes git only with live io (tests inject `git_spawn`); never runs apt/pip.
 fn daemonFeatherRun(app: *App, alloc: std.mem.Allocator, argv: []const []const u8) anyerror!void {
     if (argv.len >= 1 and std.mem.eql(u8, argv[0], "machine.update.client")) {
         if (argv.len < 2 or argv[1].len == 0) return error.UpdateFailed;
@@ -605,10 +596,8 @@ pub const App = struct {
     temp_datadir: bool,
     /// Moonraker `.moonraker.uuid` (32 hex chars, owned), or empty.
     instance_uuid: []u8 = &.{},
-    /// Read off Core by file downloads and uploads. A published array or path
-    /// is therefore never freed or rewritten before deinit: `roots_arena` owns
-    /// them, the array has room for `max_file_roots`, and a changed path goes
-    /// into a copy.
+    /// Read off Core by downloads/uploads: published entries stay immutable until deinit
+    /// (`roots_arena` owns paths; `max_file_roots` fixed array; updates copy paths).
     file_roots: []FileRoot,
     roots_arena: std.heap.ArenaAllocator,
     /// Owns the active DataStore backend (SQLite or atomic-rename file).
@@ -654,12 +643,9 @@ pub const App = struct {
         return initWithStore(alloc, .sqlite, aio, ":memory:", data_path);
     }
 
-    /// Assemble the App with an explicit DataStore backend. `data_path` is
-    /// the file_manager datadir (Moonraker's `-d`); when null, a per-instance
-    /// `/tmp/phobos-data-<n>` is used and `deinit` deletes it. `db_path`
-    /// defaults to `<datadir>/database/moonraker-sql.db` (sqlite) or
-    /// `<datadir>/database` (file). Never keep real data under /tmp, which is
-    /// tmpfs on embedded targets.
+    /// Assemble App with explicit DataStore. Null `data_path` creates a scratch
+    /// `/tmp/phobos-data-<n>` removed on `deinit` (never store real data under tmpfs `/tmp`).
+    /// `db_path` defaults to `<datadir>/database/moonraker-sql.db` (sqlite) or `<datadir>/database` (file).
     pub fn initWithStore(alloc: std.mem.Allocator, db_backend: StoreBackend, aio: std.Io, db_path: ?[]const u8, data_path: ?[]const u8) !App {
         return initWithStoreTmp(alloc, db_backend, aio, db_path, data_path, null);
     }
@@ -709,12 +695,8 @@ pub const App = struct {
             data_dir.close(aio);
             break :dd try alloc.dupe(u8, dp);
         } else dd: {
-            // Fixed scratch name, not the core pointer: an address-derived
-            // path appears in logs/responses and cannot replay byte-for-byte.
-            // Probe upward from 0: creating the directory claims it, so
-            // concurrent instances get distinct dirs and a crashed run's stale
-            // dir is skipped, not reused.
-            // A relative or missing TMPDIR falls back to /tmp.
+            // Deterministic scratch name (not pointer-derived) probing upward from 0 so
+            // concurrent/stale runs stay disjoint; relative/missing TMPDIR falls back to /tmp.
             const fallback_tmp = std.Io.Dir.path.sep_str ++ "tmp";
             const base = if (tmpdir) |td| (if (std.Io.Dir.path.isAbsolute(td)) std.mem.trimEnd(u8, td, "/\\") else fallback_tmp) else fallback_tmp;
             if (base.len > 0) try std.Io.Dir.cwd().createDirPath(aio, base);
@@ -840,10 +822,7 @@ pub const App = struct {
         auth_ctx.* = try AuthCtx.init(alloc, aio, db_ctx.store, "http://localhost:7125");
         errdefer auth_ctx.deinit();
 
-        // --- Spoolman context (spool_id persistence + proxy stubs) ---
-        // io is not stored here; setIo() is called after the event loop starts
-        // (see httpServer). Notifications are suppressed until then.
-        // The server URL is set later in setConfig when the config file is parsed.
+        // Spoolman context: io wired post-loop in httpServer(); URL set in setConfig().
         const spoolman_ctx = try alloc.create(SpoolmanCtx);
         errdefer alloc.destroy(spoolman_ctx);
         spoolman_ctx.* = try SpoolmanCtx.init(alloc, db_ctx.store, bus);
@@ -907,10 +886,7 @@ pub const App = struct {
         try machine_ctx.loadAllowedServices(aio, datadir);
         webcam_ctx.machine_ctx = machine_ctx;
 
-        // --- Update manager context (machine.update.*) ---
-        // The default source set (system + moonraker + klipper git repos) is a
-        // static borrow; real git/package state is stubbed. io is wired later via
-        // setIo so notifications reach connected WebSocket clients.
+        // Update manager context: static default sources; io wired later via setIo.
         const update_ctx = try alloc.create(UpdateCtx);
         errdefer alloc.destroy(update_ctx);
         update_ctx.* = .{
@@ -1078,10 +1054,8 @@ pub const App = struct {
         self.job_queue_ctx.print_config = print_config;
     }
 
-    /// Copy file-root names into `server.info` `registered_directories`.
-    /// Names are stable literals. The fixed array is updated under the same
-    /// lock the info handler uses, so a root added during handshake is visible
-    /// without reallocating a slice the handler might be reading.
+    /// Publish file-root names into `server.info` `registered_directories` under info lock
+    /// (fixed array avoids reallocating a slice read concurrently).
     fn syncRegisteredDirectories(self: *App) void {
         const io = self.file_ctx.io;
         if (io) |i| self.info.state_mutex.lockUncancelable(i);
@@ -1105,10 +1079,8 @@ pub const App = struct {
         try self.setParsedConfig(aio, config_path, cfg);
     }
 
-    /// Consumes cfg, including on error. It must use self.alloc. After an error
-    /// the App keeps the config until teardown; discard the App. A bad option
-    /// is an error only in the sections of components Moonraker always loads;
-    /// see `loadOptional` for the others.
+    /// Consumes `cfg` (must use `self.alloc`) even on error; discard App after config error.
+    /// Fails startup only on core sections (optional components disable via `loadOptional`).
     pub fn setParsedConfig(self: *App, aio: std.Io, config_path: []const u8, cfg: *config_helper.ConfigParser) !void {
         var published = false;
         errdefer if (!published) {
@@ -1154,10 +1126,7 @@ pub const App = struct {
         }
         inline for (.{ "http_header_timeout", "http_body_timeout" }) |key| {
             if (try optional(cfg.getInt("server", key))) |n| {
-                // Seconds, bounded: below 1 s would race real clients, above the
-                // old 3600 s Tornado default reopens the slow-loris pin. A
-                // present-but-out-of-range value fails startup like every other
-                // validated key; silently keeping the default inverts intent.
+                // Bounded 1..3600 s; out-of-range fails startup (never silently default).
                 if (n < 1 or n > 3600) return cfg.refuse("server", key, error.InvalidValue);
                 @field(self, key) = .fromSeconds(@intCast(n));
             }
@@ -1210,12 +1179,7 @@ pub const App = struct {
             self.cors_domains = try list.toOwnedSlice(self.alloc);
         }
 
-        // Wire [authorization] security options into the auth context. Without
-        // this an operator who sets force_logins / enable_api_key /
-        // login_timeout / default_source in the config has those values
-        // silently ignored: a
-        // login requirement that is never enforced, or an API key that stays
-        // enabled after being disabled, is a security misconfiguration.
+        // Wire [authorization] security flags (`force_logins`, `enable_api_key`, `login_timeout`, `default_source`).
         if (cfg.hasSection("authorization")) {
             // Fail-fast on present-but-invalid security values: `force_logins:
             // ture` must not leave logins off while the operator believes
@@ -1309,11 +1273,7 @@ pub const App = struct {
         if (cfg.hasSection("job_queue")) {
             const tg = cfg.get("job_queue", "job_transition_gcode");
             const td: f64 = try optional(cfg.getFloat("job_queue", "job_transition_delay")) orelse 0.01;
-            // getFloat already rejects non-finite text, but a negative
-            // present value parses fine and setTransitionConfig would
-            // silently clamp it to 0: the operator's delay never applies.
-            // Fail fast like other bounded keys; absent keeps Moonraker's
-            // 0.01 s default (the value `server.config` reports).
+            // Fail fast on negative delay instead of clamping to 0; absent keeps 0.01 s default.
             if (td < 0 or !std.math.isFinite(td)) return cfg.refuse("job_queue", "job_transition_delay", error.InvalidValue);
             self.job_queue_ctx.setTransitionConfig(tg, td);
             // Moonraker defaults: both false.
@@ -1748,12 +1708,8 @@ pub const App = struct {
         // Zeroconf/SSDP discovery: /server/zeroconf/ssdp (HTTP-only).
         try zeroconf_component.registerZeroconf(self.reg, self.zeroconf_ctx);
 
-        // WS-only endpoints (server.connection.identify, server.websocket.id):
-        // handled inside the WS transport layer per-connection (they need the
-        // live *Connection). Register them as WEBSOCKET-only endpoints so they
-        // appear in the API surface (both as endpoints and JSON-RPC methods);
-        // the derived dispatcher entry points at a no-op stub the WS layer
-        // intercepts before the dispatcher is consulted.
+        // WS-only connection-bound methods (`identify`, `websocket.id`): registered for API
+        // surface parity with no-op stubs intercepted by WS transport before dispatch.
         try self.reg.registerEndpoint(
             .{ .path = "/server/connection/identify", .methods = &.{.POST}, .transports = &.{.WEBSOCKET}, .auth_required = false },
             @ptrCast(self.info),
@@ -1854,10 +1810,8 @@ pub const App = struct {
         self.dispatcher.methods.getPtr("paneldue_beep").?.handler = paneldueBeep;
     }
 
-    /// Moonraker registers `config_examples` and `docs` only after Klippy
-    /// reports `klipper_path` and those directories exist. A missing directory
-    /// is skipped. `..` in the path is rejected. The callback must copy; this
-    /// joins new owned paths onto `file_roots`.
+    /// Register `config_examples` and `docs` roots once Klippy reports `klipper_path`
+    /// (skips missing dirs; rejects `..`).
     pub fn registerKlipperRoots(self: *App, klipper_path: []const u8) void {
         if (klipper_path.len < 2 or klipper_path[0] != '/') return;
         if (std.mem.eql(u8, klipper_path, "/")) return;
@@ -2054,10 +2008,7 @@ pub const App = struct {
             };
         }
         self.ensureInstanceUuid(io);
-        // Temperature store needs io to lock its buffer from the RPC handler.
-        // Wire Core+io into the dispatcher so it takes the Core lock per-method
-        // (read-only `off_core` methods skip it). Without this every JSON-RPC
-        // method would run unlocked.
+        // Wire io into temp store and Core+io into dispatcher so non-`off_core` RPCs serialize.
         self.dispatcher.setRuntime(self.core, io);
         self.job_state_ctx.io = io;
         self.data_store_ctx.setIo(io);
@@ -2167,9 +2118,8 @@ pub const App = struct {
     }
 };
 
-/// Announce an account change. The connections of a user that is logged out or
-/// deleted still get the notification and then lose their access. The user's
-/// bridges end first, because a slow client can hold up the notification.
+/// Broadcast account change; close user's `/klippysocket` bridges first (slow clients can delay notify),
+/// then revoke WS access after sending notification.
 fn onUserChange(ctx: *anyopaque, change: authorization_component.UserChange, user: []const u8) void {
     const instance: *App = @ptrCast(@alignCast(ctx));
     const io = instance.auth_ctx.io;
@@ -2207,17 +2157,11 @@ fn wsStubHandler(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerro
     return error.WsOnlyMethod;
 }
 
-/// Dispatch a parsed MQTT API request through the JSON-RPC dispatcher and
-/// return the response bytes. Wired into MqttCtx.api_dispatch; runs on the MQTT
-/// reader thread, which does not hold Core. The dispatcher takes Core per
-/// method, so wrapping this in core.run would deadlock. The reader handles one
-/// request at a time, so no method open to MQTT may wait for Klippy.
+/// Dispatch MQTT API request via JSON-RPC dispatcher on MQTT reader thread (off Core;
+/// dispatcher takes Core per method, so wrapping in `core.run` would deadlock; no MQTT method may wait on Klippy).
 fn mqttApiDispatch(ctx: *anyopaque, request: std.json.Value, alloc: std.mem.Allocator) anyerror![]u8 {
     const app: *App = @ptrCast(@alignCast(ctx));
-    // MQTT requests carry no credentials: `need_auth` makes every
-    // `auth_required` method answer "Unauthorized" (denied) instead of
-    // executing as a trusted caller. The broker session is the trust
-    // boundary the operator configures; in-band identity is not accepted.
+    // MQTT requests carry no credentials: `need_auth` denies all `auth_required` methods.
     return app.dispatcher.handleParsedRoot(.{
         .transport = .MQTT,
         .need_auth = true,
@@ -2674,13 +2618,7 @@ test "setConfig loads trusted clients, update sources, and feather_updates" {
 
     const status = try feather_updates_component.statusResponse(&app.feather, arena.allocator(), 3);
     try std.testing.expectEqual(@as(i64, 3), status.object.get("token").?.integer);
-    // Config points forge-x at /no/such/forge-x, so buildGitStatus leaves
-    // version/remote_version at "?"; forgeXUpdateSnapshot rejects "?" via
-    // versionOf, so statusResponse must take its error branch with that
-    // exact message and no snapshot keys. The old `error.len>0 or
-    // installed_version!=null` passed on either branch, hiding a regression
-    // that returned an empty error with no snapshot (updateResponse would
-    // then misread it as a valid, empty offer).
+    // Missing repo leaves versions at "?", so `statusResponse` must take the error branch with exact message and no snapshot keys.
     try std.testing.expectEqualStrings("InvalidStatus", status.object.get("error").?.string);
     try std.testing.expect(status.object.get("installed_version") == null);
     try std.testing.expect(status.object.get("available") == null);
@@ -4987,10 +4925,7 @@ test "remote worker teardown drains pending calls under canceled lock contention
     holder.await(io);
     releaser.await(io);
     teardown.await(io);
-    // The teardown ran App.deinit on its thread; it must have completed and
-    // freed the pending call (owned allocator reports no leaks at scope exit)
-    // before this test returns: without awaiting it, deinit could race the
-    // deferred `owned.deinit` assert and app teardown below.
+    // Await teardown thread so `App.deinit` finishes before `owned.deinit` leak check.
     try std.testing.expect(!live);
 }
 

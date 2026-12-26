@@ -61,18 +61,13 @@ const PendingReport = struct {
 };
 
 const ReportClaim = struct { id: i64, used: f64, token: u64 };
-/// `uncertain` = the request may have been applied but its reply was lost
-/// (timeout/cancel/connection drop mid-response). PUT /v1/spool/{id}/use is a
-/// delta increment with no server dedup key, so re-sending would double-count;
-/// the claim is dropped (at-most-once) instead of re-queued.
+/// `uncertain`: reply lost (timeout/cancel/drop). Because `PUT /v1/spool/{id}/use`
+/// has no dedup key, drop at-most-once instead of re-sending and double-counting.
 const ReportResult = enum { sent, retry, missing, uncertain };
 
-/// Settle a usage report from its HTTP status. A 4xx is a final verdict
-/// rendered before any effect (same convention as power.zig
-/// `HttpStatusBeforeEffect`), so the delta may be re-queued. A 5xx may be
-/// raised after Spoolman applied the increment and then failed, so it is
-/// ambiguous like a lost reply: settle as `uncertain` (dropped) rather
-/// than re-sending and double-counting.
+/// Settle a usage report by HTTP status: 4xx is final before effect (re-queue,
+/// matching `power.zig` `HttpStatusBeforeEffect`); 5xx may follow an applied
+/// increment, so settle as `uncertain` (drop) to avoid double-counting.
 fn reportResultForStatus(status: u16) ReportResult {
     if (status == 404) return .missing;
     if (status >= 200 and status < 300) return .sent;
@@ -827,14 +822,10 @@ fn errNotAvailable(alloc: std.mem.Allocator, use_v2: bool) anyerror!std.json.Val
     return error_text.fail(error.ServiceUnavailable, "Spoolman server not available", .{});
 }
 
-/// POST /server/spoolman/proxy → proxy a request to Spoolman (spoolman.py
-/// `_proxy_spoolman_request`). Runs off the Core lock.
-///
-/// Params: request_method (GET/POST/PUT/PATCH/DELETE), path ("/v1/..."),
-/// query (appended as ?query), body (JSON request body; not with GET),
-/// use_v2_response. While the WebSocket is down the reply is the 503 shape.
-/// v1 returns the decoded Spoolman response; v2 wraps it as {"response",
-/// "response_headers", "error"} and reports Spoolman HTTP errors in "error".
+/// POST /server/spoolman/proxy (`_proxy_spoolman_request`, off Core): params
+/// `request_method`, `path` (`/v1/...`), `query`, `body` (not with GET),
+/// `use_v2_response`. Returns 503 shape while WS is down; v1 returns decoded
+/// body, v2 wraps `{response, response_headers, error}`.
 pub fn handleProxy(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *SpoolmanCtx = @ptrCast(@alignCast(ctx));
     const requested = try webreq.required([]const u8, params, "request_method");
@@ -994,10 +985,8 @@ fn proxyRoundTrip(
 
     var headers = http_get.identity_headers;
     if (payload != null) headers.content_type = .{ .override = "application/json" };
-    // Never follow redirects: the configured Spoolman origin is the only
-    // host this proxy may contact. A 3xx from it (compromised or
-    // misconfigured upstream) must not rebind the request to a loopback
-    // or metadata address and read it back through the caller.
+    // Never follow redirects: proxy may contact only the configured Spoolman
+    // origin (blocks 3xx SSRF rebinding to loopback/metadata addresses).
     var req = try http_get.openRequest(&client, method, try std.Uri.parse(url), .{
         .headers = headers,
         .keep_alive = false,

@@ -35,12 +35,9 @@ const jsonrpc = @import("../jsonrpc.zig");
 const Registry = registry.Registry;
 const NotifyBus = notify.NotifyBus;
 const Dir = std.Io.Dir;
-/// Bounded FIFO replay ledger for service actions under an HTTP
-/// Idempotency-Key (transport-injected key). Restart is relative
-/// (stop+start), not set-to-state: a lost-response retry must not
-/// bounce the service again. Keys older than the newest 128 logical
-/// operations may be forgotten; a replay after that window restarts
-/// again (documented retention ceiling, same as power ledgers).
+/// Bounded FIFO (128-entry) Idempotency-Key ledger for service actions so a
+/// lost-response retry does not re-bounce `restart`. Older keys are evicted
+/// (same retention ceiling as power ledgers).
 const max_service_action_replays: usize = 128;
 const ServiceActionReplay = struct {
     key: []const u8,
@@ -84,12 +81,10 @@ pub const default_allowed_services = [_][]const u8{
     "ratos-configurator",
 };
 
-/// System provider kind: which init/service manager drives machine.services.*
-/// (Moonraker's `provider` config). phobos collapses systemd_cli/systemd_dbus to
-/// one `systemd` path (both shell out to `systemctl`); `supervisord*` uses
-/// `supervisorctl`; Forge-X `simple` runs `<script_path>/<service> <action>`.
-/// `none` keeps service state in-memory only. reboot/shutdown stay deliberate
-/// no-ops for every provider, including `simple` (host safety).
+/// Init/service provider (`[machine] provider`): `systemd` (`systemctl`,
+/// covering systemd_cli/systemd_dbus), `supervisord*` (`supervisorctl`),
+/// Forge-X `simple` (`<script_path>/<service> <action>`), or `none` (in-memory).
+/// Reboot/shutdown remain deliberate no-ops for all providers.
 pub const Provider = enum { systemd, supervisord, simple, none };
 
 /// Parse a Moonraker `provider` config string; null if unknown, so a typo
@@ -153,13 +148,9 @@ const state_intern_map = blk: {
 
 // --- Context ---
 
-/// machine.* state. Mostly stateless; holds the sudo password (set via
-/// machine.sudo.password) and the live io used for reading /proc & /sys. io is
-/// wired after the event loop starts (setIo); handlers fall back to empty
-/// shapes when io is absent (pure unit tests).
-///
-/// run_cmd_fn, when non-null, replaces every `process.run` call so tests can
-/// intercept `systemctl` and `ip` invocations without touching the host.
+/// machine.* state: sudo password (`machine.sudo.password`), live `io` (wired
+/// via `setIo` after startup; handlers return empty shapes when null), and
+/// optional `run_cmd_fn` test hook overriding `process.run` (`systemctl`, `ip`).
 pub const MachineCtx = struct {
     pub const RunCmdResult = struct { stdout: []u8, stderr: []u8 };
     pub const RunCmdFn = *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, argv: []const []const u8) anyerror!RunCmdResult;
@@ -187,22 +178,16 @@ pub const MachineCtx = struct {
     uname_machine: ?[]const u8 = null,
     uname_release: ?[]const u8 = null,
     euid: ?u32 = null,
-    /// Host filesystem seam for `system_info` host facts (/proc/cpuinfo,
-    /// /etc/os-release, ...). Null = live host paths via `io`. When set,
-    /// `buildSystemInfoValue` reads each fixed host file through this root
-    /// instead, so a simulator can point every read at a canned tree and
-    /// replay byte-for-byte. The existing uname/euid fields above still
-    /// win for the fields they cover; this seam covers the file-backed
-    /// remainder (cpu_count/desc, total_memory, distribution, sd_info,
-    /// virtualization, /etc/passwd user lookup). Test/sim only: production
-    /// wiring leaves it null.
+    /// Test/sim-only filesystem seam for `buildSystemInfoValue` host reads
+    /// (`/proc/cpuinfo`, `/etc/os-release`, `sd_info`, virtualization,
+    /// `/etc/passwd`). Null in production (uses live host via `io`); existing
+    /// uname/euid overrides still win for their fields.
     host_root: ?[]const u8 = null,
     /// Optional reference to the live connection registry for websocket_connections count.
     conns: ?*@import("../server/connections.zig").Connections = null,
-    /// Configured system `provider` string (Moonraker's `[machine] provider`),
-    /// reported verbatim in system_info and used to pick the service manager.
-    /// Default matches Moonraker. `provider_owned` is true once setProvider has
-    /// duped a config value (so deinit frees it; the default literal is not).
+    /// Configured `[machine] provider` (reported verbatim in `system_info`,
+    /// selects service manager). `provider_owned` tracks duped config strings
+    /// for `deinit` (default literal is static).
     provider_name: []const u8 = "systemd_dbus",
     provider_owned: bool = false,
     /// Forge-X `[machine] script_path`. `simple` runs `<script_path>/<service> <action>`.
@@ -705,11 +690,8 @@ fn cpuTempPath(alloc: std.mem.Allocator, io: std.Io, hwmon_root: []const u8) ![]
     return alloc.dupe(u8, TEMPERATURE_PATH);
 }
 
-/// Parse RSS (resident set size in kB) from /proc/self/statm field 1.
-/// Page count is in pages, not kB: multiply by the page size from the
-/// platform (4 KiB on the target ARM, 16 KiB on some modern kernels) and
-/// convert bytes -> kB. Saturate instead of overflowing on a forged huge
-/// page count; a negative count is malformed and reads 0.
+/// Parse RSS in kB from `/proc/self/statm` field 1 (pages * platform page size
+/// / 1024; saturates on overflow, negative returns 0).
 fn parseProcMem(text: []const u8) i64 {
     var fields = std.mem.tokenizeAny(u8, text, " \t\r\n");
     _ = fields.next(); // size
@@ -1132,11 +1114,9 @@ pub fn parseVirtualization(cgroup_text: []const u8) VirtParse {
     return .{};
 }
 
-/// Fallback container detection from /proc/1/sched + /.dockerenv, used when the
-/// cgroup text is inconclusive (common under cgroup v2). Matches the second half
-/// of machine.py's `_check_inside_container`: if pid 1's comm is not init/systemd
-/// we are in a container (lxc); the presence of /.dockerenv refines it to docker.
-/// Pure given its inputs.
+/// Fallback container detection from `/proc/1/sched` + `/.dockerenv` when
+/// cgroup v2 is inconclusive (`machine.py` `_check_inside_container`): non-
+/// init/systemd pid 1 → `lxc`, refined to `docker` if `/.dockerenv` exists.
 pub fn parseSchedContainer(sched_first_line: []const u8, has_dockerenv: bool) VirtParse {
     const trimmed = std.mem.trim(u8, sched_first_line, " \t\r\n");
     const sp = std.mem.findScalar(u8, trimmed, ' ') orelse trimmed.len;
@@ -1155,11 +1135,9 @@ pub fn parseSchedContainer(sched_first_line: []const u8, has_dockerenv: bool) Vi
 
 const NetInfo = struct { network: std.json.Value, canbus: std.json.Value };
 
-/// Parse `ip -json -det address` output into Moonraker's network/canbus maps.
-/// network[ifname] = {mac_address, ip_addresses:[{family,address,is_link_local}]}
-/// for UP ethernet links; canbus[ifname] = {tx_queue_len, bitrate, driver} for
-/// CAN links. Mirrors machine.py `_parse_network_interfaces`. Pure given `text`;
-/// returns empty maps on any parse failure. `alloc` is an arena and owns the result.
+/// Parse `ip -json -det address` (`machine.py` `_parse_network_interfaces`) into
+/// `network` (UP ethernet: mac_address, ip_addresses) and `canbus` (tx_queue_len,
+/// bitrate, driver). Pure; empty maps on parse error; `alloc` arena owns result.
 fn parseIpAddrJson(alloc: std.mem.Allocator, text: []const u8) !NetInfo {
     var net: std.json.ObjectMap = .empty;
     var can: std.json.ObjectMap = .empty;
@@ -1390,15 +1368,10 @@ fn refreshServiceStates(ctx: *MachineCtx, alloc: std.mem.Allocator, emit_changes
 // system_info handler
 // ===========================================================================
 
-/// GET /machine/system_info → { "system_info": { ... } }
-///
-/// Full Moonraker shape: cpu_info, sd_info, distribution, virtualization,
-/// network, canbus, python, available_services, service_state, instance_ids,
-/// provider. Real values where readable; empty/default for systemd/dbus-only
-/// fields.
-///
-/// The cached value saves two subprocesses per call. Callers get a copy, because
-/// an invalidation may free the cache while their response is written.
+/// GET /machine/system_info → `{ "system_info": { ... } }` (full Moonraker
+/// shape; empty/default for unavailable systemd/dbus fields). Cached to avoid
+/// two subprocesses per call; returns a copy so invalidation cannot free live
+/// response data.
 fn ensureSystemInfoCache(ctx: *MachineCtx, io: std.Io) anyerror!void {
     const now = clock.monotonicSeconds(io);
     if (now - ctx.system_info_time >= system_info_max_age_s) invalidateSystemInfo(ctx);
@@ -1873,13 +1846,10 @@ fn runDiscardingOutput(ctx: *MachineCtx, alloc: std.mem.Allocator, argv: []const
     alloc.free(result.stderr);
 }
 
-/// Shared helper for the three service action endpoints. Validates the
-/// `service` param against the allow-list, runs the provider's action command,
-/// reads the resulting state, stores it and emits
-/// `notify_service_state_changed`. The `none` provider, and a ctx without io or
-/// a command runner, store the optimistic state without running anything.
-/// Reboot, shutdown and poweroff cannot reach a command: `action` is a
-/// `ServiceAction` and no allowed name is a host power word.
+/// Shared service-action helper: checks `service` allow-list, runs provider
+/// action, refreshes/stores state, and emits `notify_service_state_changed`.
+/// `none` provider or null io/runner updates state optimistically. `action` is
+/// `ServiceAction` and allow-list excludes host power words, blocking reboot/halt.
 fn doServiceAction(ctx: *MachineCtx, params: std.json.Value, alloc: std.mem.Allocator, action: ServiceAction) !std.json.Value {
     const name = try webreq.required([]const u8, params, "service");
     // Lost-response retry under the same Idempotency-Key must not re-run:
@@ -1954,10 +1924,8 @@ fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Alloc
         try ctx.services.put(ctx.gpa, key, entry);
     }
 
-    // Record before notifying: a notify failure must not leave a completed
-    // action re-runnable under the same key. A failed record must not fail a
-    // command that already ran. Runs under service_mutex, so the check at
-    // entry and this record bracket the whole command.
+    // Record under `service_mutex` before notify so a notify error cannot allow
+    // replay; record failure must not fail an already-executed command.
     if (idem_key) |key| recordServiceActionReplay(ctx, key, action, name) catch |err| std.log.warn("service action replay record dropped: {s}", .{@errorName(err)});
 
     try emitServiceState(ctx, alloc, name, entry);
@@ -2024,22 +1992,16 @@ pub const handleServiceRestart = serviceHandler(.restart);
 // sudo.info / sudo.password
 // ===========================================================================
 
-/// GET /machine/sudo/info → { sudo_access, linux_user, sudo_requested,
-///                            request_messages }
-/// Moonraker (`_handle_sudo_info`): `sudo_access` is null unless
-/// `check_access` is true, in which case a fresh `sudo -S -l` runs with
-/// the stored password. A non-bool `check_access` is InvalidParams via
-/// the shared WebRequest conversion (HTTP query strings convert too).
+/// GET /machine/sudo/info (`_handle_sudo_info`): `sudo_access` is null unless
+/// `check_access` is true (runs `sudo -S -l` with stored password); non-bool
+/// `check_access` returns InvalidParams via shared WebRequest coercion.
 pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
 
     var sudo_access: std.json.Value = .null;
     const check = (try webreq.optional(bool, params, "check_access")) orelse false;
-    // Running `sudo -S -l` spends the stored host credential: only the
-    // privileged principals may trigger it (mirror of
-    // handleSudoPassword). The plain info read stays open to any
-    // authenticated user, as in Moonraker. An absent identity is an
-    // internal caller (transports inject `_current_user` for this method).
+    // `sudo -S -l` spends the stored credential → privileged principals only
+    // (absent `_current_user` = internal caller); plain info stays open.
     if (check) {
         if (authorization.currentUser(params)) |cur| {
             if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
@@ -2064,10 +2026,8 @@ pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     return .{ .object = obj };
 }
 
-/// Best-effort current username, resolved from the effective uid via
-/// /etc/passwd (read through the ctx io). Falls back to the numeric uid string.
-/// (std.posix.getenv / std.process env access are unavailable on the static
-/// musl target, so we resolve through passwd instead.)
+/// Resolve current username from euid via `/etc/passwd` (static musl lacks
+/// env access), falling back to numeric uid string.
 fn linuxUser(ctx: *MachineCtx, alloc: std.mem.Allocator) []const u8 {
     const uid = ctx.euid orelse std.os.linux.geteuid();
     if (readHostFile(ctx, alloc, "/etc/passwd")) |txt| {
@@ -2095,13 +2055,9 @@ pub fn userForUid(text: []const u8, uid: u32) ?[]const u8 {
 /// Stores the supplied password and validates it via `sudo -S -l`.
 /// If the password is invalid, clears storage and returns an error.
 pub fn handleSudoPassword(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    // Setting (or probing) the host sudo credential is a privileged
-    // action: only the API-key / trusted principals may do it. Any other
-    // authenticated user is refused before the password is stored or
-    // validated against `sudo -S -l`. Otherwise a low-privilege account
-    // could overwrite the stored credential and use the daemon to
-    // oracle-test host passwords. Internal callers carry no
-    // `_current_user` and are trusted (see database.zig backup gate).
+    // Privileged principals only (API-key/trusted, or absent `_current_user`
+    // internal caller; see database.zig): prevents low-privilege users from
+    // overwriting the sudo credential or oracle-probing host passwords.
     if (authorization.currentUser(params)) |cur| {
         if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
     }
@@ -2144,12 +2100,10 @@ pub fn handleSudoPassword(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
 
 const sudo_list_argv = [_][]const u8{ "sudo", "-S", "-l" };
 
-/// Run `argv` with `password` and a newline on stdin. Returns true when it
-/// exits 0 with output, false on a non-zero exit, and null when the command
-/// cannot run or the result is undetermined. Production passes
-/// `sudo_list_argv`; the password never reaches argv. Bounded by
-/// `cmd_timeout_s`: a hung `sudo` must not hold `sudo_mutex` forever, so the
-/// stdout drain is raced against that deadline and the child is killed on expiry.
+/// Run `argv` (`sudo_list_argv` in production; password on stdin + `\n`, never
+/// argv). Returns true on exit 0 with output, false on non-zero exit, null if
+/// unrunnable/undetermined. Races stdout drain against `cmd_timeout_s` and
+/// kills child on timeout so a hung `sudo` cannot stall `sudo_mutex`.
 fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) std.Io.Cancelable!?bool {
     const group_capable = @import("builtin").os.tag == .linux;
     var child = std.process.spawn(io, .{
@@ -2166,10 +2120,8 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
     var group_killed = false;
     defer if (!group_killed) process.killGroup(io, &child, pid);
 
-    // Write the password + newline to stdin, then close it so the command reads EOF.
-    // A failed write/flush usually means the child already exited (e.g. it
-    // rejected the password without reading further); record it and let the
-    // exit status speak below instead of guessing from the write alone.
+    // Write password + newline and close stdin (EOF). Write/flush errors often
+    // mean the child already exited; defer decision to exit status below.
     const input_delivered = delivered: {
         const sin = child.stdin.?;
         defer {
@@ -2186,9 +2138,8 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
         break :delivered true;
     };
 
-    // Drain stdout on a side task raced against the deadline. The child stays
-    // owned here: on expiry we kill it, which closes its stdout write end and
-    // ends the drain. Cancelling a task blocked in the pipe read would not.
+    // Race stdout drain against deadline; on timeout kill child to close its
+    // stdout write end (cancelling a blocked pipe read alone won't wake it).
     const Outcome = union(enum) {
         drained: ?usize,
         expired: std.Io.Cancelable!void,
@@ -2404,11 +2355,9 @@ fn findDevLink(links: []const DevLink, dev_name: []const u8) std.json.Value {
     return .null;
 }
 
-/// Build the JSON object for one tty under `tty_root` (e.g. /sys/class/tty),
-/// as `sysfs_devs.find_serial_devices`. Returns null when the tty has no
-/// backing `device` folder, or is a serial8250 port with a non-zero `port`.
-/// A tty with `uartclk` and `port` is a hardware_uart; otherwise it is usb when
-/// an ancestor of its device folder holds devnum/busnum, else unknown.
+/// Build JSON for one tty under `tty_root` (`find_serial_devices`), or null if
+/// missing `device` or serial8250 with non-zero `port`. `uartclk`+`port` →
+/// `hardware_uart`, ancestor devnum/busnum → `usb`, else `unknown`.
 fn buildSerialDevice(
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -2566,10 +2515,8 @@ fn formatV4l2Version(alloc: std.mem.Allocator, v: u32) []const u8 {
     return alloc.print("{d}.{d}.{d}", .{ (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff }) catch "";
 }
 
-/// List the V4L2 nodes. `v4l2` gets those with VIDEO_CAPTURE in device_caps.
-/// `libcamera` gets the pipeline nodes: their sysfs `name` is the pipeline's and
-/// differs from the QUERYCAP card, while a USB node reports its card in both. The
-/// pipeline owns the sensor, so `modes` stays empty there.
+/// List V4L2 nodes (`VIDEO_CAPTURE` → `v4l2`; sysfs `name` != QUERYCAP card →
+/// `libcamera` pipeline node with empty `modes`).
 fn enumVideo(io: std.Io, alloc: std.mem.Allocator, v4l2: *std.json.Array, libcamera: *std.json.Array) !void {
     const by_path = try collectDevLinks(io, alloc, "/dev/v4l/by-path");
     const by_id = try collectDevLinks(io, alloc, "/dev/v4l/by-id");
@@ -3745,10 +3692,8 @@ test "service handlers: start/stop/restart update state; disallowed names refuse
 }
 
 test "refreshServiceStates: argv and reply blocks pair in sorted order (DST)" {
-    // systemctl show returns one block per argv service, positionally.
-    // Pairing those blocks to hash-ordered map entries would assign each
-    // service another's state run-to-run; the mock replies in argv order
-    // with a distinct state per slot so a mis-pairing is caught exactly.
+    // `systemctl show` emits blocks in argv order (not map hash order);
+    // distinct states per mock slot catch positional mis-pairing.
     const Runner = struct {
         argv_log: std.ArrayList([]const u8) = .empty,
         fn run(raw: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u8) !MachineCtx.RunCmdResult {
@@ -4439,11 +4384,8 @@ test "handleSudoInfo: check_access is privileged-only; plain read stays open" {
     // A regular user must not spend the stored credential via
     // `sudo -S -l` (function-level twin of sudo.password).
     try testing.expectError(error.Forbidden, handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"check_access\":true,\"_current_user\":\"alice\"}"), a));
-    // Plain info read still works for a regular user. testCtx has io=null and
-    // no euid override, so linuxUser falls back to the numeric effective uid:
-    // pin string type + non-empty (a swapped/wrong-typed field would pass a
-    // bare !=null check). userForUid/numeric fallback are pinned exactly in
-    // the userForUid + handleSudoInfo shape tests with a known uid.
+    // Regular user can read plain info; with io=null/no euid override, linux_user
+    // falls back to numeric euid (pin non-empty string; exact values tested elsewhere).
     const plain = try handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"_current_user\":\"alice\"}"), a);
     try testing.expect(plain.object.get("linux_user").? == .string);
     try testing.expect(plain.object.get("linux_user").?.string.len > 0);
@@ -4534,13 +4476,8 @@ test "host identity seam: injected uname/euid replay byte-for-byte" {
 }
 
 test "host root seam: canned tree replays system_info byte-for-byte (DST)" {
-    // The simulator's counterpart to the uname/euid seam above: every
-    // fixed-host-path read in buildSystemInfoValue resolves under
-    // `host_root`, so identical canned files must produce identical
-    // bytes on any host. Writes the whole tree the handlers can read,
-    // then asserts the parsed fields came from the canned files, not
-    // the live host (cpu_count=2 and MemTotal=42 would never match a
-    // real host), and that two builds are byte-identical.
+    // Verify `host_root` seam reads all fixed host paths deterministically
+    // from canned files (cpu_count=2, MemTotal=42) and yields identical bytes.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;

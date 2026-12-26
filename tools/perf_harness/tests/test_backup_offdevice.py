@@ -72,9 +72,7 @@ def _run(
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
-    # A fake scp. It keeps a copy of every upload under its file name. For a
-    # download (the source is host:path) it returns that copy, so that the
-    # script can check a real tar file.
+    # Fake scp storing uploads by filename and serving them back on host:path downloads.
     capdir = tmp_path / "captured"
     capdir.mkdir(exist_ok=True)
     (bindir / "scp").write_text(
@@ -184,8 +182,7 @@ def test_world_readable_key_file_refused(tmp_path: Path) -> None:
 
 
 def test_bsd_stat_guard_still_refuses_world_readable_key(tmp_path: Path) -> None:
-    # stat on BSD and macOS has no `-c %a`. The check for mode 0600 must then use
-    # `stat -f %Lp` and must not be left out.
+    # BSD/macOS stat lacks `-c %a`; mode-0600 check must fall back to `stat -f %Lp`.
     bindir = tmp_path / "bsd-bin"
     bindir.mkdir()
     (bindir / "stat").write_text(
@@ -221,9 +218,7 @@ def test_bsd_stat_guard_still_refuses_world_readable_key(tmp_path: Path) -> None
 
 
 def test_remote_quoting_is_posix_sh_safe() -> None:
-    # The commands for the other host must not use %q of bash. It can write $'..'
-    # or \x escapes, which POSIX sh does not know. sq() puts the paths in single
-    # quotes.
+    # Remote commands must use POSIX single-quoting (sq), not bash %q ($'..'/\x..).
     text = SCRIPT.read_text()
     assert "printf '%q'" not in text
     assert "sq()" in text
@@ -342,9 +337,7 @@ def test_datadir_bundle_missing_gcodes_warns_but_succeeds(
 
 
 def test_early_failure_removes_key_bearing_curl_config(tmp_path: Path) -> None:
-    # The script writes the key into a temporary curl configuration with mode
-    # 0600. If it fails before the copy to the other host starts (here through a
-    # wrong path of the verifier), it must still delete that file from TMPDIR.
+    # Verify 0600 temp curl config is removed from TMPDIR even on pre-upload failure.
     tmpdir = tmp_path / "tmp"
     tmpdir.mkdir()
     key = tmp_path / "key.txt"
@@ -486,8 +479,7 @@ def test_symlinked_config_root_is_dereferenced(tmp_path: Path) -> None:
 
 
 def test_local_dest_bundle_pullback_verifies_shipped_copy(tmp_path: Path) -> None:
-    # With a local path as the destination, the check must read the file at
-    # PHOBOS_BACKUP_DEST and not the one it was copied from.
+    # Local destination must verify the file at PHOBOS_BACKUP_DEST, not the source.
     datadir = tmp_path / "datadir"
     (datadir / "config").mkdir(parents=True)
     (datadir / "config" / "moonraker.conf").write_text("x")
@@ -505,9 +497,7 @@ def test_local_dest_bundle_pullback_verifies_shipped_copy(tmp_path: Path) -> Non
 
 
 def test_db_only_without_optin_fails_loudly(tmp_path: Path) -> None:
-    # Without PHOBOS_DATADIR the script saves only the database, and not the
-    # configuration, G-code files and secrets. That must not count as success
-    # unless the user asked for it.
+    # DB-only run without PHOBOS_DATADIR must fail unless PHOBOS_ALLOW_DB_ONLY=1.
     result, _ = _run(tmp_path, allow_db_only=False)
     assert result.returncode != 0
     assert "PHOBOS_DATADIR unset" in result.stderr
@@ -584,8 +574,7 @@ def test_timelapse_output_missing_dir_fails_loudly(tmp_path: Path) -> None:
 
 
 def test_datadir_knob_without_datadir_fails_before_backup(tmp_path: Path) -> None:
-    # An option for the bundle has no effect without PHOBOS_DATADIR. The script
-    # must refuse it before it makes a backup.
+    # Bundle-only options must fail before backup when PHOBOS_DATADIR is unset.
     result, key = _run(tmp_path, timelapse_output_missing=True, allow_db_only=False)
     assert result.returncode != 0
     assert "PHOBOS_DATADIR is unset" in result.stderr

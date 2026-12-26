@@ -1,12 +1,8 @@
-"""Compare phobos with Moonraker on one machine, one server at a time.
+"""Sequential phobos vs Moonraker benchmark (stdlib-only Python for printers).
 
-Needs only the Python standard library, so that it runs on a printer. The caller
-stops the production server first and starts it again afterwards. Nothing is
-printed, moved or heated: the requests only read, except for one database item
-in the private copy of the database.
-
-Writes summary.json, <backend>/idle.json, idle-trials.json, subscriptions.json
-and checks.json to --out, in the format that plot_perf.py reads.
+Caller stops/restarts production server. Read-only except 1 DB item in private copy;
+writes summary.json, <backend>/idle.json, idle-trials.json, subscriptions.json,
+checks.json to --out for plot_perf.py.
 """
 
 from __future__ import annotations

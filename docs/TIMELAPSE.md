@@ -1,11 +1,8 @@
 # Timelapse
 
-A `[timelapse]` section turns on the built-in timelapse for Forge-X. It needs the matching Klipper
-macros of Forge-X and loads no Python. phobos fetches the camera frames over HTTP and writes frame
-archives itself. For the video it needs an installed FFmpeg with H.264 support, which phobos neither
-downloads nor installs.
+`[timelapse]` enables built-in Forge-X timelapse (no Python; requires matching Forge-X Klipper macros). phobos fetches HTTP camera frames and writes ZIP frame archives natively; video encoding requires an installed H.264-capable `ffmpeg` (not downloaded or installed by phobos).
 
-These are the defaults:
+Defaults:
 
 ```ini
 [timelapse]
@@ -15,26 +12,15 @@ ffmpeg_binary_path: ffmpeg
 render_timeout: 3600
 ```
 
-- `frame_path` holds the frames of the current print. If `/tmp` is kept in RAM on your printer and the
-  frames would take too much of it, choose a directory on persistent storage.
-- `output_path` holds the videos and must be a different directory.
-- `ffmpeg_binary_path` can be the bare name `ffmpeg`. phobos then looks in `PATH`, and in `/usr/sbin`
-  or `/sbin` if it is installed only there. Automatic rendering needs it in `/usr/local/bin`, `/bin`,
-  `/usr/bin`, `/usr/sbin` or `/sbin`. For any other place, set the absolute path.
+- `frame_path`: current-print frames (move off RAM-backed `/tmp` if frames risk exhausting RAM).
+- `output_path`: rendered videos (must differ from `frame_path`).
+- `ffmpeg_binary_path`: bare `ffmpeg` searches `PATH` plus `/usr/sbin` and `/sbin`; auto-render requires it in `/usr/local/bin`, `/bin`, `/usr/bin`, `/usr/sbin`, or `/sbin` (otherwise set an absolute path).
 
-Relative paths start at the data directory, and `~/` is the home directory at startup. The file
-manager shows the videos as the root `timelapse`, with write access, and the frames as
-`timelapse_frames`, read-only.
+Relative paths resolve from `<data_path>`; `~/` resolves to startup `$HOME`. Exposed in file manager as writable `timelapse` and read-only `timelapse_frames`.
 
 ## During a print
 
-At startup phobos finds the `frameNNNNNN.jpg` files that are already there. Selecting a file keeps the
-old frames until that print begins.
-
-When a print is complete, phobos waits for a capture that is still running. Then, depending on the
-settings, it takes the final frame, saves the frames as a ZIP and renders the video. The video keeps
-the name of the completed print, even if another file has been selected meanwhile. After a
-cancellation, work that is still running cannot publish a result.
+Startup discovers existing `frameNNNNNN.jpg` files; selecting a file keeps existing frames until printing begins. On print completion, waits for any in-flight capture, then optionally takes the final frame, archives frames as ZIP, and renders the video named after the completed print (even if another file was selected). Canceled work cannot publish results.
 
 ## API and macros
 
@@ -43,73 +29,31 @@ cancellation, work that is still running cannot publish a result.
 | GET `/machine/timelapse/settings` | `machine.timelapse.get_settings` | Settings and `blockedsettings`. |
 | POST `/machine/timelapse/settings` | `machine.timelapse.post_settings` | Validated, persisted settings. |
 | GET `/machine/timelapse/lastframeinfo` | `machine.timelapse.lastframeinfo` | `framecount`, `lastframefile`, `rendering`, `busy`. |
-| POST `/machine/timelapse/saveframes` | `machine.timelapse.saveframes` | Action/status and `zipfile` on completion. |
+| POST `/machine/timelapse/saveframes` | `machine.timelapse.saveframes` | Action/status + `zipfile` on completion. |
 | POST `/machine/timelapse/render` | `machine.timelapse.render` | Action/status, then `filename` and `printfile` on success. |
 
-`notify_timelapse_event` has one result object in its params array. When a render starts, it sends
-`started` with the number of frames and the encoder settings, and later its result. A capture, a frame
-archive and a render end with one of these:
+`notify_timelapse_event` emits a 1-element result array (render start emits `started` with frame count and encoder settings). Terminal statuses: `success` (`finished` for archive), `running` (busy), `skipped` (no frames / declined / canceled), or `error` (with message; FFmpeg failures include bounded command/output). Never overwrites existing files (appends numeric suffix); fsyncs finished video/preview before publishing; cleans up temps/failures.
 
-- `success`, or `finished` for a frame archive
-- `running` if another capture, archive or render is still in progress
-- `skipped` if there are no frames, or if the work was declined or canceled
-- `error` with a message if it failed. If FFmpeg failed, the message has a limited part of its command
-  and output.
-
-An existing file is never overwritten: the new one gets a number in its name. A finished video or
-preview is synced to disk before it appears. Temporary copies and failed results are deleted.
-
-Klipper macros can call `timelapse_newframe`, `timelapse_saveFrames`, `timelapse_render` and
-`timelapse_cancel_render`:
-
-- A capture accepts the flags `parked` and `hyperlapse`, also as text, and the older `macropark`.
-- Only a parked capture answers through `TIMELAPSE_TAKE_FRAME.takingframe`. If phobos declines a
-  parked capture, it releases that variable at once. A canceled capture cannot answer for a later one.
-- A render with `byrendermacro=true` always releases `TIMELAPSE_RENDER.render`, whatever its result.
-- The scripts that phobos sends for this do not appear in the command history.
+Klipper remote methods: `timelapse_newframe`, `timelapse_saveFrames`, `timelapse_render`, `timelapse_cancel_render`:
+- Captures accept `parked`, `hyperlapse` (bool/string), and legacy `macropark`.
+- Only parked captures release `TIMELAPSE_TAKE_FRAME.takingframe` (released immediately if declined; canceled captures cannot release a later one).
+- Renders with `byrendermacro=true` always release `TIMELAPSE_RENDER.render`.
+- Helper G-code scripts are excluded from command history.
 
 ## Settings
 
-A GET returns the fields of `Settings` in [`timelapse.zig`](../src/components/timelapse.zig). Unless
-you change them:
+GET returns `Settings` fields ([`timelapse.zig`](../src/components/timelapse.zig)). Defaults: layer-macro capture with 0.05 s stream-delay compensation; no head park; 30 s hyperlapse interval; auto-render at CRF 23, 30 FPS, `yuv420p`; 5× last-frame repeat; preview JPEG enabled; frame ZIP off. Variable FPS divides frame count by `targetlength` clamped to min/max. Rotation/flips apply to both video and preview.
 
-- the layer macro takes frames, with 0.05 seconds of compensation for the stream delay
-- the head does not park, and a hyperlapse takes a frame every 30 seconds
-- videos are rendered automatically with CRF 23, 30 FPS and `yuv420p`
-- the last frame is repeated five times, and a preview image is made
-- the frames are not saved as a ZIP at the end
+Persisted in DB (`timelapse.config`). Options set in `[timelapse]` override DB values, appear in `blockedsettings`, and reject POST edits (`snapshoturl` is config-only). Camera comes from configured webcam or first webcam (config `snapshoturl`/rotation/flips override; relative URLs resolve on `localhost`; fallback `http://localhost:8080/?action=snapshot`).
 
-With a variable frame rate, the number of frames is divided by `targetlength` and kept between the
-configured minimum and maximum. Rotation and flips apply to the video and to the preview.
+`extraoutputparams` parses quoted FFmpeg args with bounded count and no shell — treat as admin-only. Missing `ffmpeg` disables auto-render and errors on manual render.
 
-The settings are stored in the database, namespace `timelapse`, key `config`. An option written in the
-`[timelapse]` section wins over the stored value. It is listed in `blockedsettings`, and a POST cannot
-change it. `snapshoturl` can only be set in the configuration.
+## Limits and testing
 
-phobos uses the camera named in the settings, or else the first webcam. A snapshot URL, a rotation or
-a flip written in `[timelapse]` takes precedence. A relative webcam URL starts at localhost. Without
-any webcam, the snapshot comes from `http://localhost:8080/?action=snapshot`.
+- <=1,000 frames per video including last-frame repeats (repeats trimmed to fit).
+- <=8 MiB snapshot; capture requires >=128 MiB + max snapshot free disk space.
+- ZIP32 archives check frame sizes and free space beforehand; renders check space for repeated frames.
+- 3 s snapshot timeout after stream-delay compensation.
+- Single-threaded FFmpeg; `render_timeout` capped at 24 h; canceled FFmpeg is killed and reaped; shutdown drains all queued work.
 
-`extraoutputparams` is split into a limited number of FFmpeg arguments. Quotes are respected, and no
-shell is involved. Treat the encoder options as administrator settings and take them only from people
-you trust. If FFmpeg is missing, automatic rendering is off, and a render started by hand reports the
-error.
-
-## Limits and what was tested
-
-- A video has at most 1,000 frames, the repeats of the last one included. A render adds only as many
-  repeats as fit.
-- A snapshot may have 8 MiB.
-- A capture leaves 128 MiB of disk space free, plus room for a snapshot of maximum size.
-- An archive is a ZIP32 file. phobos checks the size of the frames and the free space before it
-  writes one, and the space for repeated frames before a render.
-- A snapshot request gets three seconds after the stream compensation.
-- FFmpeg runs with one encoder thread. `render_timeout` is its deadline in seconds, at most 24 hours. A
-  canceled FFmpeg is killed, and phobos waits for the process to end. It waits for all its other queued
-  work too.
-
-Tests use temporary directories, an HTTP server of their own, and replacements for Klippy and the
-encoder. One test runs the real FFmpeg: it encodes and decodes an MP4 and checks a rotated JPEG
-preview. It is skipped if no `ffmpeg` is found in `/usr/local/bin`, `/bin`, `/usr/bin`, `/usr/sbin` or
-`/sbin`; CI installs it. The camera picture, parking, the behavior of the real macros and web
-interface, and encoding on the printer still have to be verified on hardware.
+Tests use temp dirs, loopback HTTP, and Klippy/encoder mocks, plus one real `ffmpeg` MP4 + rotated JPEG preview test (skipped locally if `ffmpeg` absent from standard paths; runs in CI). Real camera, parking, Forge-X macros/UI, and on-printer encoding remain unverified on hardware.

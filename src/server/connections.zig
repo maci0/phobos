@@ -1,13 +1,5 @@
-//! Registry of active WebSocket connections.
-//!
-//! Each live WS connection gets a monotonic `u64` id (Moonraker's `sc.uid`),
-//! handed out under the serialized `Core` so ids are globally ordered and
-//! distinct across all connection tasks. The registry tracks the set of active
-//! connections so the notification bus can fan out to every client.
-//!
-//! Thread-safety: all mutating and reading operations take the registry's own
-//! `Io.Mutex`. Connection ids use `Core.nextSeq` under the Core lock so ids
-//! share the one global monotonic sequence with the rest of the server.
+//! Active WebSocket connection registry. Assigns monotonic `u64` ids (`sc.uid`)
+//! via `Core.nextSeq` under Core; all registry reads/writes synchronize on its `Io.Mutex`.
 
 const std = @import("std");
 const Io = std.Io;
@@ -26,9 +18,7 @@ pub const Message = union(enum) {
     status: struct { objects: std.json.Value, eventtime: std.json.Value },
 };
 
-/// Identify metadata supplied by `server.connection.identify`. All fields are
-/// owned by the connection record (duped into the registry allocator) so they
-/// outlive the per-request arena the params were parsed in.
+/// `server.connection.identify` metadata, owned by the registry allocator.
 pub const ClientData = struct {
     name: []const u8 = "",
     version: []const u8 = "",
@@ -48,9 +38,8 @@ pub const Connection = struct {
     identified: bool = false,
     /// Identify metadata; the slices are owned by `Connections.alloc`.
     client: ClientData = .{},
-    /// Authenticated user (Moonraker `user_info`), owned by `Connections.alloc`.
-    /// The serve loop replaces this under the registry mutex; revocation reads
-    /// it under that mutex and retains the string until the serve loop frees it.
+    /// Authenticated user (`Connections.alloc`); replaced by serve loop under registry mutex
+    /// and retained on revocation until serve loop frees it.
     user: ?[]const u8 = null,
     /// The upgrade request failed authentication: `auth_required` methods are
     /// refused until identify supplies credentials. Broadcast reads atomically.
@@ -59,9 +48,7 @@ pub const Connection = struct {
     remote_ip: ?[]const u8 = null,
     /// Every frame to the client goes through it.
     outbox: Outbox,
-    /// Status subscriptions: object names map to null (all fields) or a field
-    /// array. Empty means unsubscribed. Keys and values use Connections.alloc
-    /// and are guarded by the registry mutex.
+    /// Subscriptions: object -> null (all fields) or field array (`Connections.alloc`, registry mutex).
     subs: std.json.ObjectMap = .empty,
     /// Guarded by the registry mutex, like `held`.
     updates: Updates = .sent,
@@ -77,9 +64,7 @@ pub const Connection = struct {
     pending_free: bool = false,
 };
 
-/// What becomes of a connection's status updates around a subscribe request.
-/// Klippy reports a change once, so a client must not apply the values of the
-/// subscribe reply after an update that is newer.
+/// Ordering state for status updates around subscribe so stale subscribe replies never overwrite newer pushes.
 const Updates = enum {
     sent,
     /// Until Klippy answers. The answer has these values too.
@@ -118,9 +103,7 @@ pub const Connections = struct {
 
     pub const max_extra_tasks = 64;
 
-    /// Above this, a connection may have one request running and one waiting.
-    /// Mainsail 2.20 and Fluidd 1.39 each have up to 16 requests pending while
-    /// they load, about 32 KiB.
+    /// Above this cap, each connection gets 1 active + 1 queued request (Mainsail 2.20 / Fluidd 1.39 burst <=16 reqs, ~32 KiB).
     pub const max_request_bytes = 2 * 1024 * 1024;
 
     /// Whether `size` more is within the limit. Requests that arrive at the same
@@ -179,9 +162,7 @@ pub const Connections = struct {
         });
     }
 
-    /// Send `message` to every authenticated connection but `exclude`, without
-    /// waiting for any client. `alloc` is the caller's per-broadcast arena.
-    /// Allocation failure returns `error.OutOfMemory` before any frame is sent.
+    /// Non-blocking broadcast to all authenticated connections except `exclude` (OOM fails before any send).
     pub fn broadcast(self: *Connections, io: Io, alloc: std.mem.Allocator, message: Message, exclude: ?u64) error{OutOfMemory}!void {
         const Target = struct { conn: *Connection, frame: []const u8 };
         var targets: std.ArrayList(Target) = .empty;
@@ -332,10 +313,7 @@ pub const Connections = struct {
         return self.addLocked(io, need_auth);
     }
 
-    /// Create and register a fresh connection with a globally ordered id. Returns a
-    /// pointer-stable `*Connection` the caller (and handlers) can retain until
-    /// `remove`. Thread-safe.
-    /// Caller holds Core, including authentication and identity setup.
+    /// Allocate and register a pointer-stable `*Connection` with a monotonic id. Caller holds Core.
     pub fn addLocked(self: *Connections, io: Io, need_auth: bool) !*Connection {
         const id = self.core.nextSeq();
         const c = try self.alloc.create(Connection);
@@ -450,10 +428,7 @@ pub const Connections = struct {
         }
     }
 
-    /// End the bridges of a user after a durable logout or deletion. A bridge
-    /// cannot authenticate again, so its sockets are shut down, which does not
-    /// block; its task then ends by itself. Klippy's comes first: nothing that the
-    /// client has already sent may still be passed on.
+    /// Shut down a user's `/klippysocket` bridges on logout/delete (Klippy socket first so buffered client data stops).
     pub fn endBridges(self: *Connections, io: Io, user: []const u8) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);

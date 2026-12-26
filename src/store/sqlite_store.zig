@@ -1,21 +1,7 @@
-//! SqliteStore: a SQLite-backed DataStore, compatible with Moonraker's
-//! `moonraker-sql.db` (the database backend current Moonraker uses).
-//!
-//! Stores the namespaced key/value data in the `namespace_store` table
-//! (`namespace TEXT, key TEXT, value record, PRIMARY KEY(namespace,key)`), with
-//! Moonraker's exact `record` value encoding, so that both programs can read
-//! and write the same database:
-//!   int:   'q' + 8-byte little-endian i64
-//!   float: 'd' + 8-byte little-endian f64
-//!   bool:  '?' + 1 byte
-//!   str:   's' + UTF-8 bytes
-//!   list:  raw JSON (begins '[')
-//!   dict:  raw JSON (begins '{')
-//!   None:  0x00
-//!
-//! Dotted-key path semantics are shared with the other backends via
-//! `datastore.zig`. SQLite is opened in serialized mode (FULLMUTEX), so it is
-//! safe across phobos's threads.
+//! SQLite-backed DataStore compatible with Moonraker `moonraker-sql.db` (opened FULLMUTEX).
+//! `namespace_store(namespace TEXT, key TEXT, value record, PRIMARY KEY(namespace,key))` encoding:
+//!   int: 'q'+LE i64 | float: 'd'+LE f64 | bool: '?'+1B | str: 's'+UTF-8 | list/dict: JSON | None: 0x00
+//! Dotted-key semantics live in `datastore.zig`.
 
 const std = @import("std");
 const json = std.json;
@@ -186,9 +172,7 @@ pub const SqliteStore = struct {
         return self;
     }
 
-    /// Copy the accounts and the API key from Moonraker's own table, but only
-    /// while phobos has none: later changes here must not be undone at the
-    /// next start. Rows phobos could not load are left out.
+    /// Migrate Moonraker accounts and API key only when phobos has no users yet (skips unloadable rows).
     fn importUsers(self: *SqliteStore) Error!void {
         if (!try self.hasTable("authorized_users")) return;
         if (try self.queryInt("SELECT count(*) FROM namespace_store WHERE namespace='authorized_users'", &.{}) != 0) return;
@@ -224,9 +208,7 @@ pub const SqliteStore = struct {
         return db orelse Error.BackendError;
     }
 
-    /// Set mode 0600 by path. Never open a live database file for this:
-    /// closing any descriptor on it drops the POSIX locks SQLite holds in this
-    /// process, and another process may then truncate the shared-memory file.
+    /// Set mode 0600 by path (never open/close a live DB fd: closing drops process POSIX locks).
     fn restrictToOwner(io: std.Io, path: []const u8) Error!void {
         std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(0o600), .{}) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -578,10 +560,8 @@ pub const SqliteStore = struct {
         return out.toOwnedSlice(arena);
     }
 
-    /// Every row of `table_name` as a column-to-value object, for the debug
-    /// route (Moonraker `get_table`). `record` and `pyjson` columns decode like
-    /// Moonraker's converters; any other BLOB is returned as text. More than
-    /// `row_cap` rows is an error, so a debug dump stays bounded.
+    /// Dump all rows of `table_name` for debug route (`get_table`), decoding `record`/`pyjson`
+    /// columns and failing if rows exceed `row_cap`.
     pub fn getTable(self: *SqliteStore, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value {
         self.lockRmw();
         defer self.unlockRmw();
@@ -645,10 +625,7 @@ pub const SqliteStore = struct {
             try obj.put(arena, try colText(arena, stmt, 0), try decodeRecord(arena, colBytes(stmt, 1)));
         }
         if (rc != c.SQLITE_DONE) return Error.BackendError;
-        // Drop-in compatibility: a Moonraker `moonraker-sql.db` keeps job history
-        // in the dedicated `job_history`/`job_totals` tables. History adds every
-        // table job whose id has no KV record (KV wins); totals come from the
-        // table until phobos saves its own.
+        // Merge Moonraker `job_history`/`job_totals` tables with KV records (KV shadows table rows).
         if (std.mem.eql(u8, namespace, "history")) try self.mergeHistoryTable(arena, &obj);
         if (std.mem.eql(u8, namespace, "history_totals")) {
             const totals = try self.totalsFromTable(arena);
@@ -681,10 +658,8 @@ pub const SqliteStore = struct {
         return canonicalHistoryKey(key);
     }
 
-    /// Walk canonical history rows in page order, decoding selected KV values
-    /// inline from the same scan instead of issuing N+1 point lookups. A KV
-    /// key or value outside the canonical shape returns null, and the caller
-    /// reads the whole namespace instead.
+    /// Stream canonical history page decoding selected KV values inline (no N+1 lookups);
+    /// returns null on non-canonical KV entries so caller falls back to full namespace load.
     pub fn getHistoryPage(self: *SqliteStore, arena: std.mem.Allocator, page: ds.HistoryPage) Error!?[]ds.HistoryJob {
         self.lockRmw();
         defer self.unlockRmw();
@@ -823,10 +798,7 @@ pub const SqliteStore = struct {
         if (rc != c.SQLITE_DONE) return Error.BackendError;
     }
 
-    /// Read a single job from Moonraker's `job_history` table by its hex
-    /// `job_key` (phobos's 6-hex job id), using the table's PRIMARY KEY for an
-    /// indexed lookup. Returns null if the table is absent, the key is not a
-    /// hex job id, or no such job exists.
+    /// Primary-key lookup of one job in `job_history` by 6-hex `job_key` (null if absent/invalid).
     fn historyJobFromTable(self: *SqliteStore, arena: std.mem.Allocator, job_key: []const u8) Error!?json.Value {
         const jid = jobRowId(job_key) orelse return null;
         if (!try self.hasTable("job_history")) return null;
@@ -924,13 +896,8 @@ pub const SqliteStore = struct {
         return .{ .previous_size = previous, .new_size = try self.fileSizeLocked() };
     }
 
-    /// Online backup to `dest_path` (Moonraker `backup_database`).
-    ///
-    /// Writes to a sibling `<name>.tmp` file, verifies it with
-    /// `PRAGMA integrity_check`, fsyncs file and parent directory, then
-    /// atomically renames it into place. A power loss mid-backup therefore
-    /// leaves either the previous backup or a complete new one, never a
-    /// truncated file acknowledged as good (see docs/BACKUP_RESTORE.md).
+    /// Online backup to `dest_path`: write `<name>.tmp`, verify `PRAGMA integrity_check`,
+    /// fsync file + parent dir, atomic rename (see docs/BACKUP_RESTORE.md).
     pub fn backupDatabase(self: *SqliteStore, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void {
         self.lockRmw();
         defer self.unlockRmw();
@@ -1093,12 +1060,8 @@ pub const SqliteStore = struct {
             "WHERE column1 COLLATE NOCASE NOT IN (SELECT name FROM pragma_table_info(?1, 'backup'))", &.{table}) == 0;
     }
 
-    /// Copy `backup.<table>` into the empty live table by column name, so a
-    /// schema that gained, dropped or reordered columns cannot shift values.
-    /// Backup-only columns are dropped and live-only columns take their
-    /// default; a live NOT NULL column without one fails the insert, or is
-    /// refused here when the backup has no rows. Generated columns are absent
-    /// from pragma_table_info and never named.
+    /// Copy `backup.<table>` into empty live table by column name (drops extra backup cols,
+    /// defaults live-only cols, rejects missing non-default NOT NULL cols; omits generated cols).
     fn copyTableByName(self: *SqliteStore, arena: std.mem.Allocator, table: [:0]const u8) Error!void {
         const uncopyable = try self.queryInt("SELECT count(*) FROM pragma_table_info(?1, 'main') WHERE \"notnull\" AND dflt_value IS NULL " ++
             "AND NOT (pk AND upper(type)='INTEGER') AND name COLLATE NOCASE NOT IN (SELECT name FROM pragma_table_info(?1, 'backup'))", &.{table});
@@ -1787,12 +1750,7 @@ test "SqliteStore restore copies job_history by column name within the live sche
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Live schema: current Moonraker job_history, columns in this order.
-    // The backup has the same columns in the same order, and the test checks
-    // that user and filename do not swap. restoreDatabase refuses a backup
-    // only when it lacks a read-path or required NOT NULL column. The copy by
-    // name (see the reordered-columns test below) keeps reordered columns from
-    // swapping values.
+    // Verify matching-schema restore preserves `user`/`filename` column mapping.
     var live_buf: [512]u8 = undefined;
     const live_path = try std.mem.printSentinel(&live_buf, "{s}/live.db", .{root}, 0);
     var live = try SqliteStore.open(io, live_path);
@@ -1828,12 +1786,7 @@ test "SqliteStore restore copies job_history by column name within the live sche
     try testing.expectEqualStrings("default", colBytes(stmt, 3));
     try testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(stmt));
 
-    // A backup that lacks instance_id (live NOT NULL, but with the 'default'
-    // default above, so copyTableByName accepts it) and has an extra
-    // future_col restores by name: future_col is dropped, instance_id takes
-    // its default, and user/filename land in their own columns. A backup
-    // that lacks a read-path column or a NOT NULL column without a default is
-    // refused; see the missing-columns tests below.
+    // Verify by-name restore drops extra `future_col` and defaults missing `instance_id`.
     {
         var drift_buf: [512]u8 = undefined;
         const drift_path = try std.mem.printSentinel(&drift_buf, "{s}/drift.db", .{root}, 0);
@@ -2898,10 +2851,7 @@ test "SqliteStore restore copies reordered job_history columns by name" {
     var live = try SqliteStore.open(io, try a.dupeSentinel(u8, live_path, 0));
     defer live.deinit();
     try createJobHistory(&live);
-    // Same column names/count as live, but filename/user swapped: a
-    // positional SELECT * restore would land each value in the wrong column,
-    // so restore copies by name and the values stay in their own columns.
-    // Quoted names and a table constraint are valid in a foreign schema.
+    // Reordered `filename`/`user` columns (with quoted names + constraint) must restore by name, not position.
     {
         var src = try SqliteStore.open(io, try a.dupeSentinel(u8, src_path, 0));
         try src.execSql(
@@ -3028,10 +2978,7 @@ test "SqliteStore restore validates the attached backup, not the live schema" {
 }
 
 test "fuzz SqliteStore restore: mutated backups never crash or mutate on error" {
-    // restoreDatabase ATTACHes an SQLite file that the operator supplies and
-    // copies its schema/data into the live DB. On error the live sentinel row
-    // must be unchanged; on success the store must stay readable with a row
-    // written by this test.
+    // Fuzz restoreDatabase: errors must leave sentinel row intact; successes must stay writable/readable.
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var arena = std.heap.ArenaAllocator.init(testing.allocator);

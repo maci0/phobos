@@ -141,14 +141,10 @@ pub fn remoteOwnerRepo(remote: []const u8) struct { owner: []const u8, repo: []c
     return .{ .owner = owner, .repo = repo };
 }
 
-/// Moonraker's updater set: `system` only when `enable_system_updates` is true
-/// (default true), plus moonraker, klipper, and each `[update_manager <name>]`.
-/// A section with a bad option is reported to `info`, and no source of its name
-/// is left: a built-in one would lack the refused pin or channel.
-/// `arena` owns the result and every config string in it; the caller frees
-/// them together by freeing the arena (nothing is freed individually, so an
-/// error part-way leaks nothing beyond the arena). Default sources keep their
-/// static strings.
+/// Build Moonraker's updater set: `system` (if `enable_system_updates`,
+/// default true), `moonraker`, `klipper`, and `[update_manager <name>]`. Bad
+/// options report to `info` and omit that source completely. `arena` owns the
+/// result and config strings (default sources keep static strings).
 pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.ConfigParser, info: ?*ServerInfo) ![]Source {
     var list: std.ArrayList(Source) = .empty;
     const system_on = try booleanOption(cfg, "update_manager", "enable_system_updates", true);

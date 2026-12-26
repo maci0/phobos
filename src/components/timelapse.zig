@@ -286,11 +286,8 @@ pub const Timelapse = struct {
         return Io.Dir.cwd().openDir(self.io, self.frame_path, .{ .iterate = true });
     }
     fn settingsCopy(self: *Timelapse, a: Allocator) !Settings {
-        // Dupe the string fields under mutex: they point into
-        // settings_arena, which handleSettings replaces (freeing the old
-        // arena) under the same mutex. Copying the Settings value first
-        // and duping after unlock raced that free -- a use-after-free read
-        // of the old strings.
+        // Dupe strings under `mutex` before `handleSettings` can free/replace
+        // `settings_arena` (copying then duping after unlock would UAF).
         var s: Settings = blk: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -1070,13 +1067,10 @@ fn extraArguments(a: Allocator, text: []const u8) ![]const []const u8 {
     return result.toOwnedSlice(a);
 }
 
-/// API-origin `extraoutputparams` become ffmpeg argv. Without this check an
-/// authenticated client could pass `-i <file>`, a bare output path, or a
-/// file-reading filtergraph (`movie=...`, `drawtext=textfile=...`) and turn
-/// the render into arbitrary local file read/write. Config-file values are
-/// operator-trusted and skip this; every other source goes through the
-/// allowlist. Only simple value/flag output options survive, values may not
-/// contain path separators, and filter values may not reference files.
+/// Allowlist API-origin `extraoutputparams` passed to ffmpeg (config values
+/// are operator-trusted and skip this): permits only simple output flags/values
+/// without path separators and file-free filtergraphs, blocking arbitrary file
+/// read/write (`-i`, bare paths, `movie=`, `drawtext=textfile=`).
 fn validateExtraArguments(args: []const []const u8) !void {
     const value_options = [_][]const u8{ "vf", "filter", "metadata", "preset", "crf", "threads", "tune", "movflags", "b", "maxrate", "bufsize", "g", "bf", "qscale", "qp", "q", "r", "s", "pix_fmt", "profile", "level", "aspect", "frames" };
     const flag_options = [_][]const u8{ "shortest", "copyts" };
@@ -1125,11 +1119,10 @@ fn validateExtraArguments(args: []const []const u8) !void {
     if (expect_value) return error.InvalidParams;
 }
 
-/// API-origin filtergraphs may use only pure transform filters. A denylist
-/// misses file-access filters whose option names vary (`subtitles=`,
-/// `lut3d=`, `psnr=stats_file=`, `sendcmd=f=`, `haldclut=`, ...), so parse
-/// each filter name and allowlist instead. Like ffmpeg, only quotes keep a
-/// comma or semicolon from ending a filter: parentheses do not.
+/// Allowlist pure transform filters in API filtergraphs (denylists miss
+/// varying file-access options like `subtitles=`, `lut3d=`, `psnr=stats_file=`,
+/// `sendcmd=f=`, `haldclut=`). Matches ffmpeg quoting: only quotes protect
+/// `,`/`;`, not parentheses.
 fn unsafeFilterValue(value: []const u8) bool {
     const allowed = [_][]const u8{ "scale", "crop", "pad", "fps", "format", "setsar", "setdar", "transpose", "hflip", "vflip", "rotate", "null", "copy", "trim", "setpts", "settb", "eq", "hue", "negate", "fade", "unsharp", "gblur", "boxblur", "yadif", "deinterlace" };
     var quoted = false;

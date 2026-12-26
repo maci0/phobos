@@ -1,105 +1,32 @@
 # Read performance capture, 2026-10-22
 
-The candidate is phobos 0.2.2 development with ReleaseFast, a 64 KiB Klippy
-reader and the standard startup allocator. It is not the published v0.2.2
-asset. The environment JSON holds the source parent, every Zig source blob, the
-binary hashes, the compiler version, the seed hash and the reference versions.
-No dependency was added. The earlier [study](../optimization-20261022/) remains
-unchanged.
+Candidate: unpublished phobos `0.2.2` dev build (`ReleaseFast`, 64 KiB Klippy reader, standard startup allocator; no added deps). Full source parent, Zig source blobs, binary/seed SHA-256s, compiler, and reference versions live in environment JSON. Earlier [study](../optimization-20261022/) unchanged.
 
-Only the candidate and Moonraker appear in the active charts. `all-builds.json`
-also retains the earlier ReleaseSmall baseline where measured. Compare only
-rows with the same fixture, rate, duration, collectors and environment.
-Each table reports the median of three trial statistics. Whiskers show trial
-minima/maxima, not confidence intervals or pooled request percentiles.
-Lower CPU time, latency and RSS are better. Higher successful throughput is
-better, but paced throughput measures meeting the offered rate, not capacity.
+Active charts show candidate vs Moonraker (`all-builds.json` retains `ReleaseSmall` baseline). Compare only matching fixture/rate/duration/collector/environment rows. Tables = 3-trial medians; whiskers = min–max (not CIs or pooled percentiles). Lower CPU/latency/RSS better; paced throughput measures meeting offered rate.
 
 ## Fixtures and fidelity
 
-Fresh processes get separate copies of the same frozen SQLite seed containing
-266 legacy history jobs, seven null end times and a synthetic 64 KiB database
-item. Empty-history processes get only the synthetic item. No probe opens the
-production database. History preflights compare six cases, including offsets,
-ascending order, unlimited reads, time filters and a huge offset. Content checks
-validate the database item and config reply before timing. Body retention is
-disabled in Vegeta after these checks; zero `bytes_in` means retained body bytes,
-not zero wire traffic. Responses are fully drained.
-
-The independent mix cycles server info, config, machine system info, database
-namespaces, a 20-job history page and access info. It does not query Klippy.
-The focused config workload queries a large synthetic Klippy config response;
-the stub executes nothing and does not reproduce a continuous status flood.
+Fresh isolated copies of frozen SQLite seed (266 legacy history jobs, 7 null end times, synthetic 64 KiB DB item; empty fixture gets 64 KiB item only; production DB untouched). Preflights verify 6 history queries, DB item, and config reply before timing; Vegeta uses `-max-body=0` (drains full responses; `bytes_in: 0` = retained bytes). `independent` cycles server info, config, system info, DB namespaces, 20-job history, and access info (no Klippy). Config workload queries a large synthetic stub response (no status flood).
 
 ## Physical Forge-X
 
-The installed Forge-X 1.4.2 Moonraker uses API 1.4.0 and Python 3.11.10.
-Both servers run sequentially inside its chroot on loopback 7126. Production
-on 7125 is paused during load and restored afterward. All server threads pin
-to Cortex-A7 CPU 1. The Python stdlib fixed-arrival generator pins to CPU 0;
-SSH carries monitoring and results outside the timed path. No hardware control,
-heating, print, board restart, swap adjustment or firmware restart is issued.
+Forge-X 1.4.2 chroot Moonraker (API 1.4.0, Python 3.11.10) vs candidate sequentially on loopback 7126 (prod 7125 paused/restored). Server on Cortex-A7 CPU 1, Python fixed-arrival generator on CPU 0 (SSH off timed path; no hardware/print/heat/reboot/swap changes).
 
-HTTP trials last 12 seconds at 50/s info, 75/s independent mix, 10/s history
-and 10/s 64 KiB database reads. Keepalive, at most eight workers and a three
-second timeout apply to both servers. Latency starts at the scheduled arrival,
-including queueing. Process counters and RSS are sampled about every 100 ms
-during load; lifetime/idle samples are roughly 250 ms. VmHWM can retain an
-earlier preflight peak and is not a per-workload peak. Health guards require
-Klippy ready, complete/standby state, idle, zero targets and at least 16 MiB
-board MemAvailable. Existing board swap is recorded separately from probe swap.
+HTTP (12 s, keepalive, <=8 workers, 3 s timeout, latency includes queueing): 50/s info, 75/s independent, 10/s history, 10/s 64 KiB DB. Sampling: ~100 ms load, ~250 ms idle/lifetime (`VmHWM` includes preflights). Health guard: Klippy ready, complete/standby, idle, zero targets, >=16 MiB `MemAvailable`; pre-existing swap recorded separately.
 
-Each repetition also opens 21 fresh full-object WebSocket subscriptions over
-12 seconds at 1.75/s, with at most two workers. Live Klippy's subscription tick
-is 250 ms. An interval of 4/7 seconds samples seven tick phases, repeated three
-times; the earlier 1 Hz generator sampled one phase and remains archived.
-Scheduled and worker-start latencies use CLOCK_MONOTONIC. An additional metric
-subtracts Klippy's eventtime from the decoded reply's CLOCK_MONOTONIC_RAW time,
-matching its live chelper clock. That metric includes Klippy encoding, transport,
-server work and client decoding. It is not Fluidd page-loading time. Live source
-hashes record the timer and clock implementation. An initial mixed-clock run
-failed a harness assertion; its completed HTTP rows and reason are archived.
+Subscriptions: 21 fresh full-object WS subscriptions over 12 s at 1.75/s (<=2 workers; 4/7 s spacing samples 7 phases of Klippy's 250 ms tick × 3; earlier 1 Hz run archived). Scheduled/start latencies use `CLOCK_MONOTONIC`; post-snapshot latency subtracts Klippy `eventtime` from `CLOCK_MONOTONIC_RAW` (matching live chelper clock; includes Klippy encode, transport, server, client decode; not Fluidd page load; live source hashes recorded; earlier mixed-clock assertion failure archived).
 
 ## Isolated native KVM
 
-The remote benchmark PC has a Ryzen 9 5950X. The local host that repeats the study
-has a Ryzen 9 9950X.
-Each private KVM guest has four vCPUs, 4 GiB preallocated locked RAM and no
-network card. The remote disk is 8 GiB; the local disk is 16 GiB. Moonraker is
-pinned to `900848584374` and its msgspec JSON backend is enabled.
-Python/SQLite/kernel versions are recorded.
-Baseline, candidate and reference run sequentially from fresh databases.
+Remote Ryzen 9 5950X (8 GiB guest disk) and local Ryzen 9 9950X (16 GiB guest disk): private 4-vCPU KVM guest, 4 GiB locked RAM, no NIC, Moonraker `900848584374` (`msgspec` enabled).
 
-A cgroup reserves the complete L3 group on host CPUs 8-15/24-31, including SMT
-siblings. User/system slices exclude those CPUs. Guest vCPUs 0/1/2/3 pin to
-physical cores 10/11/12/13; the emulator uses CPU 8. Scheduling is SCHED_OTHER
-with nice -20, without idle polling. Inside the guest the server uses CPU 1,
-generator CPUs 2/3 and stub/controller CPU 0. VM swap is forbidden. Existing
-frequency policies stay unchanged. Fixed frequency and literal zero steal
-are not claimed; every window retains guest steal ticks, host run-queue delay,
-affinity, RAM locking, swap, quota and frequency observations. No trial is
-discarded for interference or an unfavorable result. Kernel/interrupt/thermal
-and memory-bus effects can still influence timings.
+cgroup reserves L3 group CPUs 8–15, 24–31 (excluded from user/system slices); vCPUs 0–3 pinned to CPUs 10–13 (`SCHED_OTHER` nice -20, no idle poll; emulator CPU 8); guest server CPU 1, Vegeta 2–3, stub/controller 0; swap forbidden; host governor untouched. Retains all steal, run-queue delay, affinity, memlock, swap, quota, and frequency observations without discarding noisy trials.
 
-Rich-fixture rates are 5,000/s info, 1,200/s independent mix, 200/s history,
-200/s database and 50/s config. The empty fixture runs the 1,200/s mix. Each
-trial lasts at least 10 seconds and offers at least 2,000 requests: the config
-trial lasts 40 seconds, all others 10. The minimum count was chosen before
-the final runs to give p99 more than five tail observations. Earlier 10-second
-config trials remain archived and are not used for cross-duration speedups.
-
-Each process gets endpoint/history preflights, two seconds to settle, five
-seconds idle and a two-second 200/s mix warmup. Backend/workload orders vary by
-repetition. Vegeta uses eight workers, keepalive and a two-second timeout.
-The guest stops children and remounts its private disk read-only on completion.
-The manager stops QEMU, removes its CPU partition and restores exact prior
-slice limits. Cleanup JSON records these checks. The remote sudo rule and
-sleep inhibitor remain in place at the user's request.
+Rich rates: 5,000/s info, 1,200/s independent, 200/s history, 200/s DB, 50/s config (empty: 1,200/s independent). Trials run >=10 s and >=2,000 reqs (config 40 s, others 10 s, giving >5 p99 tail samples; earlier 10 s config trials archived and excluded from cross-duration speedups). Per process: preflights -> 2 s settle -> 5 s idle -> 2 s 200/s warmup; varied orders; Vegeta 8 workers, keepalive, 2 s timeout. Clean guest read-only remount and host cgroup/slice restoration recorded in cleanup JSON (remote sudo rule + sleep inhibitor retained per user request).
 
 ## Reproduction and limits
 
-The existing [harness](../../../tools/perf_harness/README.md) documents generator,
-sampling, affinity and plotting commands. To regenerate a plot set:
+Harness: [`tools/perf_harness/README.md`](../../../tools/perf_harness/README.md). Regenerate plots (repeat for `vm-rich`, `vm-empty`):
 
 ```sh
 uv run --locked python tools/perf_harness/plot_perf.py \
@@ -108,15 +35,4 @@ uv run --locked python tools/perf_harness/plot_perf.py \
   --title 'phobos development vs Moonraker, Forge-X Cortex-A7'
 ```
 
-Repeat for `vm-rich` and `vm-empty`. Plot-input hashes identify measured sources.
-Private seeds, job bodies, logs, profiles and binary load captures remain in
-ignored scratch storage. Numeric rejected/earlier studies are retained under
-`experiments/`, including an invalid local FIFO/idle-poll run that starved a
-host kernel worker. No valid study uses those scheduling settings.
-
-These captures do not measure maximum capacity, printing, uploads, device
-drivers, the file backend, long soaks or notification-flood throughput. Other
-ARM/AArch64 profiles pass build/ABI verification; only the compatible ARM32
-floating-point probes and Cortex-A7 daemon run on this physical printer.
-API identity, the Python stub, supported optional components, CAN empty-list
-fallback and deliberate no-op machine power commands remain unchanged.
+Private seeds/bodies/logs/profiles/captures stay in `.scratch/`. Earlier/rejected numeric runs (incl. an invalid local FIFO+idle-poll run that starved a host kernel worker) remain in `experiments/`. Does not measure saturation, printing, uploads, drivers, file backend, soaks, or notification floods; only ARM32 FP probes and Cortex-A7 ran on hardware.

@@ -1,31 +1,9 @@
 # Ten profiling rounds
 
-These are diagnostic optimized builds with symbols and frame pointers, not
-release benchmark timings. CPU profiles sample owned processes at 997 Hz for
-20 seconds. Fixed-arrival drivers run longer than the trace. Uninstrumented
-paired trials pin server and generator threads to separate cores but do not
-reserve an exclusive CPU partition or fix frequency. Three alternating pairs
-retain every result. Lower CPU, latency and RSS are better. Requested allocation
-bytes and mmap lengths are not RSS. Trial maxima are sampled, not exact peaks.
+Diagnostic optimized builds with symbols and frame pointers (not release benchmarks): 997 Hz CPU samples over 20 s, fixed-arrival drivers, paired core-pinned runs without exclusive CPU partition or fixed frequency (3 alternating pairs, all results kept). Lower CPU/latency/RSS better; requested bytes/mmap != RSS; trial maxima are sampled.
 
-`rounds.json` records all ten audits and tests. CPU sample summaries retain
-the 30 largest leaf and inclusive counts. Inclusive counts overlap. Numbered
-paired files preserve the measured process and generator results. Intermediate
-variants remain visible: direct SMP startup, the first SQL parser extension
-and generic Unicode substring search regressed and were rejected. The accepted
-round 5 variant is `scalar`; the accepted round 7 variant is `exact`.
+`rounds.json` logs all 10 rounds; CPU summaries keep top 30 leaf/inclusive counts (inclusive overlap). Rejected regressions retained: direct SMP startup, initial SQL parser extension, generic Unicode substring search. Accepted: round 5 `scalar`, round 7 `exact`.
 
-Round 8's default-limit 200/s sessions correctly encounter HTTP 503; these are
-overload diagnostics, not successful timing trials. Its accepted allocation
-stress uses a private 100-connection limit. Session JSON preserves offered
-arrival times and start delay. Round 9 validates large WebSocket replies;
-outbound TLS is tested separately, not profiled. Round 10 ran alongside a
-compiler and supports CPU attribution only. Optional unloaded components were
-not individually profiled. No additional code change was justified in rounds
-8 through 10.
+Round 8: default 50-conn cap returns HTTP 503 at 200/s (overload diagnostic, not timing trial); allocation stress used private 100-conn cap. Round 9 validates large WS replies (outbound TLS tested separately). Round 10 ran alongside a compiler (CPU attribution only). Rounds 8–10 justified no further code changes; unloaded optional components unprofiled.
 
-All fixtures use private databases and fake Klippy sockets. Fixture console
-commands never reach hardware. Final uninstrumented release comparisons in
-the parent report use separate isolated VMs and the physical Forge-X printer.
-Private fixture databases, process logs and full raw traces remain in ignored
-scratch storage.
+All fixtures use private DBs and fake Klippy sockets (no hardware). Final uninstrumented release comparisons use isolated VMs and physical Forge-X; raw traces/logs/DBs stay in `.scratch/`.

@@ -1,12 +1,8 @@
-//! Forge-X Feather update adapter.
-//!
-//! Mirrors `forge-x` `feather_updates.py`: a bounded snapshot of one
-//! `[update_manager <key>]` source, plus status/update/reset decisions.
-//! Update and reset refuse unless the printer is idle. They do not reboot
-//! the host. Reset runs `git reset --hard HEAD` and `git clean -fd` only
-//! through the injectable command runner. Update runs `machine.update.client`
-//! through that same runner. Tests install a recorder, so neither path
-//! spawns git on the machine running the tests.
+//! Forge-X Feather update adapter (`feather_updates.py`): bounded snapshot of
+//! one `[update_manager <key>]` source + idle-only status/update/reset
+//! decisions (no host reboot). Reset (`git reset --hard HEAD` + `git clean -fd`)
+//! and update (`machine.update.client`) run via the injectable runner (tests
+//! install a recorder).
 
 const std = @import("std");
 const update_manager = @import("update_manager.zig");

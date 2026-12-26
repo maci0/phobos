@@ -1,12 +1,7 @@
-//! MQTT 3.1, 3.1.1 and 5 client over `std.Io.net`.
-//!
-//! A synchronous client: connect (which waits for CONNACK), publish, subscribe,
-//! ping, and a `readOne` step that decodes a single inbound packet, dispatches
-//! PUBLISH frames to a callback and answers the QoS 1 and QoS 2 handshakes.
-//! The owning component (`mqtt.zig`) drives `readOne` from a background task and
-//! sends `ping` every half keepalive interval. Writes are serialized on
-//! `write_mtx`, so a reader-thread acknowledgement never interleaves with a
-//! foreground publish. Packet wire format lives in `mqtt_proto.zig`.
+//! Synchronous MQTT 3.1/3.1.1/5 client over `std.Io.net` (codec in
+//! `mqtt_proto.zig`). `mqtt.zig` drives `readOne` (dispatching PUBLISH + QoS
+//! 1/2 ACKs) from a background task and pings every half keepalive; `write_mtx`
+//! serializes writes so reader ACKs never interleave with foreground publishes.
 
 const std = @import("std");
 const proto = @import("mqtt_proto.zig");
@@ -379,11 +374,9 @@ pub const MqttClient = struct {
         return proto.readPacket(self.inIface(), self.gpa, &self.body_scratch, max_packet_len);
     }
 
-    /// Read and dispatch one inbound packet. A PUBLISH goes to on_publish and is
-    /// then answered with PUBACK (QoS 1) or PUBREC (QoS 2). To complete the
-    /// QoS 2 flows, PUBREL is answered with PUBCOMP and PUBREC with PUBREL. ACKs
-    /// complete their registered packet ids; protocol and transport failures
-    /// wake every pending caller. Returns the handled type.
+    /// Read/dispatch one packet: PUBLISH → `on_publish` + PUBACK (QoS 1) /
+    /// PUBREC (QoS 2); PUBREL → PUBCOMP; PUBREC → PUBREL; ACKs complete waiters;
+    /// protocol/transport errors wake all waiters. Returns handled type.
     pub fn readOne(self: *MqttClient) !proto.PacketType {
         errdefer self.cancelPending();
         const pkt = try self.readPacket();
@@ -1282,12 +1275,9 @@ test "fuzz readOne: arbitrary broker bytes after CONNACK never crash the client"
     }.run, .{});
 }
 
-// The broker sends a Smith-built sequence of well-formed QoS 0/1/2 PUBLISH and
-// PUBREL packets, with packet ids from a small pool. Random bytes almost never
-// form such a sequence, so without this test the inbound QoS 2 dedup table
-// (`inbound_qos2` via `readOne`), redelivery suppression and PUBREL release are
-// not fuzzed. Invariants: the dedup table holds no duplicate nonzero ids and
-// deliveries never exceed packets sent.
+// Fuzz `readOne` inbound QoS 2 dedup (`inbound_qos2`) with Smith-built QoS
+// 0/1/2 PUBLISH + PUBREL packets from a small id pool: no duplicate nonzero
+// ids and deliveries <= packets sent.
 test "fuzz readOne QoS2 sequence: deliveries dedup and PUBREL always releases" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {

@@ -17,11 +17,8 @@ from pathlib import Path
 
 
 def _epoch() -> int:
-    """Return SOURCE_DATE_EPOCH, or 0 if it is not set.
-
-    The fixed 0, and not the time of HEAD, makes the files and their times
-    identical when this runs in another checkout or at another time. In CI,
-    build-release.sh sets the variable.
+    """Return SOURCE_DATE_EPOCH (default 0 for reproducible builds; CI sets via
+    build-release.sh).
     """
     raw = os.environ.get("SOURCE_DATE_EPOCH")
     if raw is None or raw == "":
@@ -34,8 +31,7 @@ def _epoch() -> int:
 
 
 def _zip_datetime(epoch: int) -> tuple[int, int, int, int, int, int]:
-    # ZIP stores local time in steps of 2 seconds, from 1980 to 2107. Move a
-    # value outside this range into it, so that it cannot raise an error.
+    # Clamp to ZIP 2-second DOS timestamp range (1980..2107).
     clamped = min(max(epoch, 0), 4102444799)  # 2099-12-31T23:59:59Z
     dt = datetime.fromtimestamp(clamped, tz=UTC)
     if dt.year < 1980:
@@ -135,12 +131,7 @@ def package_zip(
 
 
 def sqlite_notice(root: Path) -> bytes:
-    """Return the LICENSE and the third-party notices for the release ZIP.
-
-    The stripped binary contains neither the GPL text nor the public-domain
-    dedication of SQLite. Both must be in the ZIP, so that its users can read
-    them without a checkout.
-    """
+    """Return LICENSE + third-party notices (stripped binaries omit GPL/SQLite text)."""
     sqlite_ver, sqlite_hash = sqlite_version_and_hash(root)
     notice = (
         b"Third-party notices\n"
@@ -186,9 +177,8 @@ def sqlite_version_and_hash(root: Path) -> tuple[str, str]:
             expected[parts[1]] = parts[0]
     if "sqlite3.c" not in expected:
         raise ValueError("sqlite3.c checksum not found in SHA256SUMS")
-    # The hash in the SBOM and in the notice must be the one of the bytes that
-    # are compiled, not only the one in SHA256SUMS. So check both vendored files
-    # here. scripts/build-release.sh does the same before it compiles them.
+    # Re-verify vendored SQLite bytes before recording SBOM/notice hash
+    # (mirrors build-release.sh).
     for name, want in expected.items():
         if name not in ("sqlite3.c", "sqlite3.h"):
             raise ValueError(f"unexpected entry in SHA256SUMS: {name}")
@@ -218,13 +208,8 @@ def sbom_document(
     asset_hashes: dict[str, str],
     repository: str = "maci0/phobos",
 ) -> dict:
-    """Return the CycloneDX 1.5 SBOM of the release. Equal input, equal output.
-
-    The components are phobos itself, SQLite, which is its only vendored code
-    from others (the public-domain dedication is in sqlite3.h), and the pinned
-    Zig toolchain, because its standard library and musl are linked into every
-    static binary (see scripts/setup-ci-zig.sh). Each release file has an entry
-    with its hash, so that a scanner can match the entries with the files.
+    """Build deterministic CycloneDX 1.5 SBOM (phobos, vendored SQLite, pinned
+    Zig/musl, hashed assets).
     """
     require_repository(repository)
     sqlite_ver, sqlite_hash = sqlite_version_and_hash(root)
@@ -346,9 +331,7 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         checksums.append(f"{zipped_hash}  {zipped.name}\n")
         asset_hashes[zipped.name] = zipped_hash
         metadata.append(entry)
-    # The binaries that are published without a ZIP have no license text with
-    # them. So the same notice is also a release file of its own, and is in
-    # SHA256SUMS and the SBOM like the others.
+    # Ship standalone LICENSE notice alongside raw binaries (also in SHA256SUMS/SBOM).
     notice = output / f"phobos-v{version}-LICENSE.txt"
     notice.write_bytes(sqlite_notice(root))
     notice.chmod(0o644)

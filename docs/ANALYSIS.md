@@ -1,8 +1,6 @@
 # G-code analysis
 
-phobos can run [klipper_estimator](https://github.com/Annex-Engineering/klipper_estimator) to estimate
-print times and to write them into G-code files. This is off by default. If you have installed the
-program yourself, turn it on like this:
+phobos optionally runs [klipper_estimator](https://github.com/Annex-Engineering/klipper_estimator) to estimate and embed print times into G-code. Off by default; enable for a preinstalled binary with:
 
 ```ini
 [analysis]
@@ -11,81 +9,44 @@ enable_auto_analysis: true
 auto_dump_default_config: true
 ```
 
-The last two options are false by default.
+The last two default to `false`.
 
-- With `enable_auto_analysis`, phobos analyzes a G-code file when it is uploaded, before the print
-  starts, and when you ask for a metadata rescan. If the estimator fails, phobos logs a warning and
-  reads the metadata of the original file. A file that has already been processed carries a mark at its
-  end and is not processed again. Just reading metadata never starts the estimator.
-- phobos asks the estimator for a default configuration when Klippy becomes ready and none exists. With
-  `auto_dump_default_config`, it renews the existing one each time Klippy becomes ready.
+- `enable_auto_analysis`: analyzes G-code on upload, before print start, and on metadata rescan. On estimator failure, logs a warning and reads original metadata. Already-processed files have an end marker and are skipped; metadata reads never trigger analysis.
+- Requests default config when Klippy becomes ready and none exists; `auto_dump_default_config` refreshes it on every Klippy ready.
 
-phobos starts the program once at startup to check it. The estimator then connects to phobos at the
-configured address and port, or at loopback if phobos listens on all addresses. Allow local read
-access if it is refused. phobos does not pass an API key on the command line.
+Startup probes the estimator once. The estimator connects to phobos at the configured address/port (or loopback if bound to all interfaces); permit local read access. No API key is passed on the CLI.
 
 ## Optional installation
 
-phobos can also download the program. Set these options as well:
-
+To download automatically, also set:
 - `download_estimator: true`
-- `estimator_version`, the exact tag of a release: a version number, with a leading `v` if the tag has
-  one. Never use a name that can move to another version.
-- `estimator_sha256`, the 64 hexadecimal characters of the checksum for your platform. Get it from a
-  source other than the download.
+- `estimator_version`: exact release tag (include leading `v` if present; never a mutable ref).
+- `estimator_sha256`: 64-hex SHA-256 for your platform from an independent source.
 
-If the installed program already has this checksum, nothing is downloaded. Otherwise phobos gets the
-file from the GitHub releases of Annex-Engineering/klipper_estimator, 64 MiB at most and within 60
-seconds. It checks the checksum before it makes the file executable, asks the program for its version
-and then renames it into place. If a check fails, the previous program stays and phobos does not
-start. Turn the options off again or correct the version and checksum to recover.
+If the installed binary matches the checksum, download is skipped. Otherwise phobos downloads from `Annex-Engineering/klipper_estimator` GitHub Releases (<=64 MiB, 60 s timeout), verifies SHA-256 before `chmod +x`, checks `--version`, and atomically renames into place. Any failure keeps the previous binary and blocks startup (disable options or fix version/checksum to recover).
 
-`[analysis] platform` is `auto`, `linux`, `rpi` or `osx`. `auto` means `rpi` on ARM and `linux`
-elsewhere. The program is stored at
-`<data_path>/tools/klipper_estimator/klipper_estimator_<platform>`.
-
-`estimator_config` can name a file under the config root. Without it, phobos uses
-`<data_path>/tools/klipper_estimator/default_estimator_cfg.json`. `estimator_timeout` is a whole number
-of seconds, 600 by default. More than one year counts as one year.
+- `[analysis] platform`: `auto` (`rpi` on ARM, `linux` elsewhere), `linux`, `rpi`, or `osx`. Stored at `<data_path>/tools/klipper_estimator/klipper_estimator_<platform>`.
+- `estimator_config`: optional path under `config` root; defaults to `<data_path>/tools/klipper_estimator/default_estimator_cfg.json`.
+- `estimator_timeout`: integer seconds, default 600 (capped at 1 year).
 
 ## Endpoints and files
 
-phobos asks the program for its `--version` once and remembers the answer until the runner is replaced.
+`--version` is queried once and cached until the runner is replaced.
 
-`server.analysis.estimate` takes a `filename` under gcodes and optionally an `estimator_config` under
-config. It returns the first object in the estimator's `sequences` array.
+- `server.analysis.estimate`: takes `filename` (`gcodes` root) and optional `estimator_config` (`config` root); returns the first object in `sequences`.
+- `server.analysis.process`: scans last 64 KiB for processed marker; returns `prev_processed`, `version`, `bypassed` (`force: true` reprocesses). Before replacing the original, verifies under Core that file, size, timestamps, and directory are unchanged and no print has it loaded; any failure keeps the original.
+- `server.analysis.dump_config`: requires Klippy ready; validates JSON object output, writes atomically to requested or default config, returns `dest_root`, `dest_config_path`, `klipper_estimator_config`.
 
-`server.analysis.process` looks for an existing mark in the last 64 KiB of the file. It reports
-`prev_processed`, `version` and `bypassed`, and `force: true` processes the file again. Before phobos
-replaces the original, it checks under Core that the file, its size, its timestamps and its directory
-have not changed and that no print has the file loaded. If anything fails, the original stays.
-
-`server.analysis.dump_config` needs Klippy to be ready. It checks that the answer is a JSON object and
-writes it atomically to the requested file or to the default configuration. The reply has `dest_root`,
-`dest_config_path` and `klipper_estimator_config`.
-
-For an estimate or processing, phobos copies the G-code and the configuration into a private directory
-under `<data_path>/tools/klipper_estimator` and gives the estimator the paths of these copies. The
-directory must be outside every root that clients can write to. Otherwise the request returns
-`Forbidden`. Files are opened through checked directory handles.
+For estimation/processing, G-code and config are copied into a private directory under `<data_path>/tools/klipper_estimator` (must be outside all client-writable roots, else `Forbidden`) and opened via checked directory handles.
 
 ## For programs that embed phobos
 
-A program that embeds phobos can call `App.setAnalysisRunner` before it serves requests.
-[`analysis.Runner`](../src/components/analysis.zig) holds a context that belongs to that program and a
-callback that receives `std.Io`, an allocator and the arguments.
+Embedders may call `App.setAnalysisRunner` before serving requests. [`analysis.Runner`](../src/components/analysis.zig) holds a caller context and callback taking `(std.Io, Allocator, args)`:
+- Return stdout allocated from that allocator; honor cancellation and reap child processes before returning.
+- Allocator is always long-lived `smp_allocator` (never per-request); output is copied into the request after return.
+- Stdout <= `analysis.max_output_bytes` (1 MiB), valid UTF-8.
+- Embedder owns backend address/auth; only the built-in daemon runner uses the local address above.
 
-- The callback returns stdout in memory from that allocator. It must react to cancellation and wait for
-  its child process before it returns.
-- The allocator is always the lasting `smp_allocator` and never that of a request. phobos copies the
-  output into the request only after the callback is done.
-- Stdout may have `analysis.max_output_bytes` (1 MiB) and must be UTF-8.
-- The program is responsible for the address of its backend and for authentication. Only the daemon's
-  own runner uses the local address described above.
+Commands serialize under a mutex off Core, with timers: 10 s for version/config, `estimator_timeout` for estimate/process. A callback ignoring cancellation breaks timeout and shutdown bounds.
 
-Commands run one at a time under a mutex, while Core is free. A timer ends them: the version and
-configuration checks after ten seconds, estimates and processing after `estimator_timeout`. A runner
-that ignores cancellation keeps neither this deadline nor the one for shutdown.
-
-Tests use local replacement programs and private temporary directories. They prove nothing about a
-physical printer or about whether a release can be downloaded.
+Tests use local fake binaries and temp dirs and do not verify physical printers or remote downloads.

@@ -1,149 +1,81 @@
 # Standard library choices
 
-Use the installed Zig 0.17.1 sources when choosing an API. Prefer `std.Io` for I/O,
-standard containers and codecs for primitives, and builtins for typed conversions and
-memory operations. Keep Moonraker protocol rules at their callers. These choices apply
-to first-party Zig modules, build code and `disk_usage.c`; vendored libraries keep
-their upstream implementations.
+Consult installed Zig 0.17.1 sources when picking APIs. Prefer `std.Io` for I/O, stdlib containers/codecs for primitives, and builtins for typed conversions/memory ops; keep Moonraker protocol rules at callers. Applies to first-party Zig modules, build code, and `disk_usage.c` (vendored code stays upstream).
 
 ## API for each operation
 
 | Operation | Implementation |
 | --- | --- |
-| Files, directories, copies, atomic replacement | `std.Io.File` and `std.Io.Dir` |
-| Root-contained paths and symlinks | `Dir.realPathFile` for link resolution, followed by directory-relative opens with `follow_symlinks = false` |
-| Virtual files with a zero stat size | `File.readerStreaming` and bounded `Reader.allocRemaining` |
+| Files, dirs, copies, atomic replace | `std.Io.File`, `std.Io.Dir` |
+| Root-contained paths & symlinks | `Dir.realPathFile` + dir-relative opens (`follow_symlinks = false`) |
+| Zero-stat virtual files (`/proc`, `/sys`) | `File.readerStreaming` + bounded `Reader.allocRemaining` |
 | TCP, Unix sockets, DNS, peer addresses | `std.Io.net` |
-| HTTP and server WebSockets | `std.http` |
-| TLS and certificate validation | `std.crypto.tls.Client` and `std.crypto.Certificate.Bundle` |
-| Clocks, deadlines and cancellation | `std.Io.Clock`, `Event`, `Future`, `operateTimeout` |
-| Secret entropy and cryptography | `io.randomSecure`, `std.crypto` |
-| Process arguments and execution | `std.mem.concat`, `util/process.zig` `run` over `std.process.spawn` with `std.Io.Select` cancellation, without shell interpolation |
-| Bounded temperature and G-code stores | `std.Deque.initCapacity` with eviction before `pushBackAssumeCapacity` |
-| Klippy message delimiters | `Reader.streamDelimiterLimit` and `Writer.writeByte` |
-| MQTT remaining lengths | `Reader.takeLeb128` and `Writer.writeLeb128`, with the four-byte MQTT limit |
-| HTTP percent decoding | `std.Uri.Component.toRawMaybeAlloc`; form queries also replace `+` with a space |
-| Calendar rules and UTC formatting | `std.time.epoch` and `std.fmt` |
-| JSON parsing and serialization | `std.json` |
-| Release archives | `std.zip.Iterator` and `Entry.extractTo`, with `Writer.hashed(Crc32)` verification and checked staging directories |
-| Request arguments | `json/params.zig` over standard numeric parsers and ASCII helpers |
-| Text searches, case conversion, hex and Base64 | `std.mem`, `std.ascii`, `std.fmt`, `std.base64` |
-| Test directories and allocation failures | `std.testing.tmpDir` and `checkAllAllocationFailures` |
-| ZIP archives | Native `std.zip` headers and readers, `std.compress.flate.Compress`, `std.hash.Crc32` and `std.Io.File.Writer` |
+| HTTP & server WebSockets | `std.http` |
+| TLS & cert validation | `std.crypto.tls.Client`, `std.crypto.Certificate.Bundle` |
+| Clocks, deadlines, cancellation | `std.Io.Clock`, `Event`, `Future`, `operateTimeout` |
+| Entropy & crypto | `io.randomSecure`, `std.crypto` |
+| Subprocesses | `std.mem.concat`, `util/process.zig` `run` over `std.process.spawn` + `std.Io.Select` cancel (no shell) |
+| Bounded temp & G-code stores | `std.Deque.initCapacity` (evict before `pushBackAssumeCapacity`) |
+| Klippy delimiters | `Reader.streamDelimiterLimit`, `Writer.writeByte` |
+| MQTT remaining lengths | `Reader.takeLeb128`, `Writer.writeLeb128` (4-byte MQTT cap) |
+| HTTP percent decoding | `std.Uri.Component.toRawMaybeAlloc` (+ `'+' -> ' '` for form queries) |
+| Calendar & UTC formatting | `std.time.epoch`, `std.fmt` |
+| JSON | `std.json` |
+| Release archives | `std.zip.Iterator`, `Entry.extractTo`, `Writer.hashed(Crc32)`, checked staging dirs |
+| Request params | `json/params.zig` over stdlib numeric parsers & ASCII helpers |
+| Search, case, hex, Base64 | `std.mem`, `std.ascii`, `std.fmt`, `std.base64` |
+| Test temp dirs & OOM tests | `std.testing.tmpDir`, `checkAllAllocationFailures` |
+| ZIP archive writing | Native `std.zip` structs, `std.compress.flate.Compress`, `std.hash.Crc32`, `std.Io.File.Writer` |
 
 ## Readers and writers
 
-The installed `std.zip` module reads and extracts archives, but does not write them.
-`zip_writer.zig` writes bounded ZIP32 streams with those native structures and codecs,
-so it needs no filesystem-stat ABI and no compression adapter. Large source files
-stream through one reusable DEFLATE workspace.
-
-An I/O reader's internal buffer must not alias the output buffer of a read. Use
-`File.readStreaming` for a one-shot byte read. Keep persistent network readers alive
-across messages so pipelined bytes remain available.
-
-`File.reader` defaults to positional reads. An allocating writer can use the file's
-stat size, so it can mistake `/proc` or `/sys` content for an empty file.
-`readerStreaming` explicitly disables that size assumption. Bound the read and return
-an owned slice rather than returning an `ArrayList.items` allocation.
-
-The standard LEB128 reader permits extended encodings. MQTT restricts a remaining
-length to four bytes. The limited reader looks one byte ahead, so it cannot consume
-packet data into a temporary buffer that is then discarded.
+- `std.zip` extracts but does not write; `zip_writer.zig` writes bounded ZIP32 streams using native headers/codecs (no stat ABI or compression adapter), streaming large files through one reusable DEFLATE workspace.
+- Reader internal buffers must not alias output buffers. Use `File.readStreaming` for one-shot reads; keep persistent network readers alive across messages so pipelined bytes are not lost.
+- `File.reader` uses positional reads and may trust stat size 0 on `/proc`/`/sys`; `readerStreaming` disables that assumption. Bound reads and return owned slices (not `ArrayList.items`).
+- Standard LEB128 permits extended lengths; MQTT caps remaining length at 4 bytes. The bounded reader peeks 1 byte so packet payload is never consumed into a discarded temp buffer.
 
 ## Processes and outbound requests
 
-`std.process.run` applies its timeout while draining output, then waits for the child
-without a deadline. `util/process.zig` cancels the whole operation at the deadline so
-closing stdout and stderr cannot leave a service or Git command hung. On a deadline or
-a cancellation the command's process group gets SIGTERM and up to one second to exit
-before SIGKILL, so Git removes its lock files.
-
-With systemd and supervisord, a service action requires a unit that phobos found. The
-providers `simple` and `none` accept only fixed names. A request cannot add service
-names or script paths. Failed commands and expired deadlines reach the service caller
-before state or notifications change. The conversion of a timeout caps the native
-duration at i64 nanoseconds, which leaves room in the timestamp for large finite
-values from the configuration.
-
-Device and snapshot HTTP requests use `Client.request`, native body writers and
-response readers. `Client.fetch` assumes a failed body reader always has a specific
-`bodyErr`, which can be null after cancellation. The shared `http_get.requestToWriter`
-helper preserves a generic read failure in that case.
-
-`Request.receiveHead` follows a redirect to whatever scheme it names. Where the body
-is installed, `http_get.receiveHeadKeepingTls` replaces it and refuses a redirect from
-https to http. Requests ask for identity encoding and reject encoded responses. The
-future that owns a request joins before the client, the buffers or the request storage
-are released.
+- `std.process.run` only times out while draining pipes, then waits unboundedly for exit. `util/process.zig` cancels the whole wait at the deadline, sending `SIGTERM` to the process group with <=1 s grace before `SIGKILL` (allowing Git lock cleanup).
+- Systemd/supervisord actions require discovered units; `simple`/`none` accept fixed names only (requests cannot inject names/scripts). Command failures and timeouts return before state/notifications update. Timeout conversion caps at `i64` nanoseconds to avoid timestamp overflow on large config values.
+- Device/snapshot HTTP uses `Client.request` + native body writers/readers (`Client.fetch` assumes non-null `bodyErr` on failed body reads, which can be null after cancellation; `http_get.requestToWriter` preserves a generic read error).
+- `Request.receiveHead` follows cross-scheme redirects; `http_get.receiveHeadKeepingTls` refuses `https -> http` downgrades where bodies are installed. Requests ask for identity encoding and reject encoded responses. Request-owning futures join before releasing client/buffers/storage.
 
 ## Platform adapters
 
-These operations have no equivalent higher-level API in the installed library. Keep
-their declarations local and typed. Replace them when a suitable standard API becomes
-available and passes both host and ARM checks.
+Operations lacking a higher-level Zig 0.17.1 API stay local and typed; replace once stdlib support passes host + ARM checks.
 
 | Adapter | Reason |
 | --- | --- |
-| Serial configuration in `serial.zig` | `std.Io` has no termios configuration operation. Use `std.posix.tcgetattr` and `tcsetattr`, including Linux baud bits. Do not assume `ispeed`/`ospeed` fields exist on MIPS. |
-| System identity in `machine.zig` | No higher-level uname or effective-UID operation. `process.getUserInfo` resolves names to IDs, not IDs to names. |
-| V4L2 layouts in `machine.zig` and `video_modes.zig` | No standard V4L2 declarations. Typed local structures cover capabilities, formats and frame sizes; device control uses `std.Io.operate(.device_io_control)`. |
-| SocketCAN setup in `canbus.zig` | No CAN address variant or socket constructor in `std.Io.net`. Typed libc socket/bind calls create the handle; transfers, deadlines and close use `std.Io`. |
-| GPIO input layout in `gpio_input.zig` | No GPIO declaration. Local Linux ABI v1 structs and `std.os.linux.IOCTL.IOWR` provide edge requests and initial values through `io.operate(.device_io_control)`; event reads and cancellation use `std.Io.File`. |
-| Disk capacity in `disk_usage.c` | No `std.Io` filesystem-capacity operation. ARM C translation produces an opaque `statvfs` type because its platform header has a bitfield. The C header owns its ABI. |
-| Local refresh hours, PanelDue timestamps and timelapse output names in `local_time.c` | `std.Tz` parses TZif tables but does not evaluate POSIX footers or expose local-time conversion. `localtime_r` applies host timezone and future DST rules; C owns `struct tm` and `time_t`. PanelDue uses English ctime fields; timelapse uses bounded `strftime`. |
-| Directory watches in `file_observer.zig` | No `std.Io` filesystem observer. The local adapter uses typed Linux inotify setup, masks and event layout; reads, deadlines, close and worker cancellation use `std.Io`. |
-| SQLite bindings in `sqlite_c.zig` | No standard SQLite driver. Bound values stay valid until the bindings are cleared, so they bind with `SQLITE_STATIC` (a null destructor) and SQLite makes no copy. |
-| Network address enumeration | `std.Io.net.Interface` maps names and indices but does not enumerate addresses. The `ip -json` fallback remains. |
-| Deadline socket sends in `util/socket_deadline.zig` | `operateTimeout` applies its deadline to the wait for writability, then `std.Io.Threaded` sends in blocking mode. `net_send` sends without blocking but needs a peer address, which connected Unix sockets reject. `std.c.sendmsg` with `MSG_DONTWAIT` sends what fits; waiting, deadlines and cancellation use `std.Io`. |
-| SIGTERM handler in `main.zig` | `std.Io` has no signal operation. `std.posix.sigaction` installs a handler that only calls `shutdown(2)` on the listening socket, which ends the accept loop; a second SIGTERM kills the process. `server.restart` ends the loop the same way and then uses `std.process.replace` with the process's own arguments. |
-| WebSocket client frames | The standard server codec requires masked input and writes unmasked output. Client masking and bounded frame validation remain local. |
+| Serial (`serial.zig`) | No `std.Io` termios; uses `std.posix.tcgetattr`/`tcsetattr` + Linux baud bits (do not assume `ispeed`/`ospeed` on MIPS). |
+| System identity (`machine.zig`) | No uname/euid API (`process.getUserInfo` maps name->ID, not ID->name). |
+| V4L2 (`machine.zig`, `video_modes.zig`) | No stdlib V4L2 structs; typed local layouts with `std.Io.operate(.device_io_control)`. |
+| SocketCAN (`canbus.zig`) | No CAN addr/socket in `std.Io.net`; libc socket/bind only; I/O, deadlines, close via `std.Io`. |
+| GPIO input (`gpio_input.zig`) | Local Linux ABI v1 structs + `std.os.linux.IOCTL.IOWR` via `io.operate(.device_io_control)`; reads/cancel via `std.Io.File`. |
+| Disk capacity (`disk_usage.c`) | No `std.Io` statvfs; ARM C translation produces opaque `statvfs` due to header bitfields, so C owns the ABI. |
+| Local time (`local_time.c`) | `std.Tz` skips POSIX TZif footers and local conversion; `localtime_r` handles host TZ/future DST (C owns `struct tm`/`time_t`; English ctime for PanelDue, bounded `strftime` for timelapse). |
+| Dir watches (`file_observer.zig`) | No `std.Io` watcher; typed Linux inotify setup/masks/events, `std.Io` reads/deadlines/close/cancel. |
+| SQLite (`sqlite_c.zig`) | No stdlib driver; bound values outlive bindings so `SQLITE_STATIC` avoids copies. |
+| Network addresses | `std.Io.net.Interface` maps name/index only; keeps `ip -json` fallback. |
+| Deadline socket sends (`util/socket_deadline.zig`) | `operateTimeout` only bounds writability wait before blocking send; `net_send` rejects connected Unix sockets needing peer addr; `std.c.sendmsg` (`MSG_DONTWAIT`) sends non-blockingly while `std.Io` handles waits/deadlines/cancel. |
+| SIGTERM (`main.zig`) | No `std.Io` signals; `std.posix.sigaction` handler only calls `shutdown(2)` on listener to exit accept loop (second SIGTERM kills). `server.restart` exits identically then calls `std.process.replace`. |
+| WebSocket client frames | Stdlib server codec expects masked input / unmasked output; client masking + bounded frame validation stay local. |
 
-Zig 0.17.1 has `std.Build.addTranslateC` and no `@cImport`. Translation does not
-remove the ARM header and sentinel limitations above.
+Zig 0.17.1 provides `std.Build.addTranslateC` (no `@cImport`), which does not solve the ARM header/sentinel issues above.
 
 ## File observer
 
-The file observer starts only in the daemon. `[file_manager] file_system_observer`
-selects `inotify` (default) or `none`. Any other value fails startup. The watch paths
-below `/proc/self/fd` come from checked directory handles, so a watch cannot be
-installed outside a root. Core serializes watch-table changes, updates of registered
-roots, cache invalidation and notifications. Native reads run outside Core. Shutdown
-cancels and joins the read before freeing roots or connections.
+Daemon-only; `[file_manager] file_system_observer` accepts `inotify` (default) or `none` (other values fail startup). Watches install via `/proc/self/fd` on checked dir handles (cannot escape root). Core serializes watch-table edits, root updates, cache invalidation, and emits; native reads run off Core; shutdown cancels/joins reads before freeing roots/connections.
 
-Watches are bounded to 512 directories, pending actions to 128, owned relative names
-to 128 KiB and each native read to 16 KiB. Completed writes and directory changes
-coalesce for 250 ms, and unmatched moves become deletions after one second. Atomic
-replacement reports the final file, and `.thumbs`, `.git` and configured excludes
-produce no observer events. Inode aliases share their first installed watch.
+Limits: 512 watched dirs, 128 pending actions, 128 KiB relative names, 16 KiB read buffer. Writes/dir changes coalesce 250 ms; unmatched moves become deletes after 1 s. Atomic replace reports final file; `.thumbs`/`.git`/excludes suppressed; inode aliases share first watch.
 
-A tree over these limits at startup is served unwatched with a warning. If the limits
-are reached later, the kernel queue overflows or something else replaces a root,
-observation stops with a warning and the API sends its notifications directly again.
-Restart phobos to observe later external changes.
+Oversized trees at startup run unwatched with a warning; runtime overflow/limit/root-replacement stops watching with a warning and falls back to API-only notifications until restart.
 
 ## File operations
 
-File operations retain an open root handle and check every path component. Native
-canonicalization handles nested links and `..`. A target inside the root is reopened
-relative to the retained root without following unchecked links. Whether a regular
-file exists is decided with `Resolved.stat`, also when its data cannot be read. The
-checks of components and links and the returned file kind still govern the result, and
-directory, missing and escaping paths report false.
+Every op retains an open root handle and validates each component without following links (`Dir.realPathFile` resolves links/`..`, then reopens relative to root with `follow_symlinks = false`). `Resolved.stat` checks regular-file existence even when unreadable (dirs, missing, escaping -> false).
 
-The `resolve_beneath` option alone is insufficient because the installed Linux backend
-ignores it. The private root walker uses `Dir.Iterator`: `Dir.Walker` reopens
-directories with symlink following enabled and cannot accept a checked child handle.
-The private walker follows checked in-root directory links. Listings visit each
-canonical directory once; copies expand each alias and reject ancestor cycles and
-links into the output tree. Traversal permits 4096 directory visits, including the
-root, then returns a parameter error. Canonical paths do not identify bind-mount
-aliases. Those remain subject to the visit limit because `File.Stat` exposes no device
-ID.
-
-Disk capacity uses `fstatvfs` on the checked directory handle. Unlink, rename and
-atomic replacement operate on the final entry itself rather than following its link
-target.
+`resolve_beneath` alone is ignored by the installed Linux backend. Private root walker uses `Dir.Iterator` (`Dir.Walker` follows symlinks and cannot take checked child handles), follows checked in-root dir links, visits canonical dirs once for listings, expands aliases for copies while rejecting ancestor/output-tree cycles, and caps traversal at 4,096 dir visits incl. root (also bounds bind-mount aliases since `File.Stat` lacks device ID). Disk capacity uses `fstatvfs` on checked dir handle; unlink/rename/replace act on the final entry itself.
 
 ```mermaid
 flowchart TD
@@ -156,311 +88,81 @@ flowchart TD
     Component -->|leaf| Operation[Read or mutate through checked parent]
 ```
 
-Copies and uploads use `File.Atomic` replacement. Uploads accept one file and keep it
-staged until the multipart form is parsed and the final destination and conversion are
-validated. Fields may follow the file. A truncated form or a failed conversion
-preserves the existing destination. `finishUpload` and `prepareUpload` call
-`publishUpload` before returning, and `publishUpload` writes metadata after
-`replaceUpload`. At that point the file is already published, so a metadata error is
-logged and does not fail the upload. A later print-start error does not undo the
-replacement either. Directory copies preserve completed entries if a later entry
-fails.
+Copies and uploads use `File.Atomic`. Single-file uploads stay staged until full multipart parse, target validation, and conversion succeed (fields may follow file; failure keeps destination). `finishUpload`/`prepareUpload` call `publishUpload`, which writes metadata after `replaceUpload` (post-publish metadata/print-start errors log without reverting). Dir copies keep already-completed entries on later failure. Loaded G-code is write-protected only while Klippy is ready and `print_stats` is printing/paused. Linked listed files show read-only permissions.
 
-A loaded G-code file is protected from mutation only while Klippy is ready and
-`print_stats` is printing or paused. Listed linked files have read-only permissions.
-
-Metadata parsing uses a per-file arena backed by the stable file-manager allocator,
-then copies the resulting JSON into the response allocator. Extended directory
-listings retain metadata and thumbnail data, but not the two buffers of 256 KiB in
-which the start and the end of each file were read. A scratch arena backed by the
-response arena would retain those buffers until the whole request ended.
+Metadata parses in a per-file arena backed by the long-lived file-manager allocator, copying only resulting JSON into the response arena so extended listings never retain two 256 KiB read buffers per file.
 
 ## Protocol and ownership code
 
 ### Request arguments
 
-HTTP query and JSON-RPC handlers share `json/params.zig`. Optional readers use
-defaults only for absent keys. Present invalid values, including null, return 400.
-Boolean arguments accept booleans or case-insensitive `true`/`false` strings. Numeric
-arguments follow Moonraker's decimal conversions, including integer truncation and
-boolean numbers. Text arguments require strings rather than Python representations of
-objects. String lists accept arrays of strings or trimmed comma-separated text.
-Handler-specific validation follows conversion.
-
-Raw JSON readers preserve null, including database values and an optional read key. A
-request over HTTP clears the spool by leaving out `spool_id`. An explicit null is a
-conversion error there, while the Klipper remote method accepts an integer or null.
-Usernames must be non-empty single DataStore keys without dots. Creating a username
-with a dot returns 400 instead of writing a nested user record.
+HTTP query and JSON-RPC share `json/params.zig`. Absent keys take defaults; present invalid values (including `null`) return 400. Bools accept bools or case-insensitive `true`/`false`; numbers follow Moonraker decimal rules (int truncation, bool numbers); text requires strings; string lists accept string arrays or trimmed CSV. Raw JSON readers preserve `null` (DB values, optional read key). HTTP clears `spool_id` by omitting it (`null` errors; Klipper remote method accepts int or `null`). Usernames must be non-empty single keys without dots (dots return 400).
 
 ### Grammars and templates
 
-Keep application grammars that have no standard implementation: Moonraker
-configuration, RSS/XML and RFC 2822 syntax, G-code comments, multipart separators,
-PanelDue checksums, the supported template language, and MQTT packet fields. Use
-standard tokenizers, numeric parsers, searches, writers and calendar rules inside
-those grammars. RSS input must be valid UTF-8 before any feed fields are captured.
-Opaque ETag bytes that are not UTF-8 are omitted from the JSON-backed cache. Their
-response body remains usable, and later requests fetch without that conditional tag.
+Retain local grammars lacking stdlib support (Moonraker config, RSS/XML, RFC 2822, G-code comments, multipart boundaries, PanelDue checksums, templates, MQTT fields), backed by stdlib tokenizers/parsers/calendar/writers. RSS requires valid UTF-8; non-UTF-8 ETags are dropped from JSON cache while keeping body usable. Config globs (`*`/`?`) stay local (`std.Io.Dir` has no glob); template title casing keeps custom word-start rules; case-insensitive search uses `std.ascii.findIgnoreCase`.
 
-Configuration globs support `*` and `?` through a local matcher, because `std.Io.Dir`
-provides iteration but no glob operation. Template title casing keeps its own
-word-start rules over `std.ascii`. Case-insensitive searches use
-`std.ascii.findIgnoreCase`.
-
-Sensor templates evaluate with `std.heap.FixedBufferAllocator`: temporary state uses
-at most 64 KiB on the handler stack, and nested execution shares a 10,000-step budget.
-Exceeding either limit fails the render without publishing partial measurements. Only
-successful numeric results and their copied keys enter the caller's arena. Template
-replacements check size growth with `std.math` before `std.mem.replaceOwned`, whose
-size calculation can overflow on 32-bit targets.
-
-Power batch responses copy each device's state before the next device request can
-release Core and change that state.
+Sensor templates evaluate in a 64 KiB stack `FixedBufferAllocator` with a 10,000-step shared budget (overflow fails render without partial writes; only successful numeric results/keys enter caller arena). Replacements overflow-check size via `std.math` before `std.mem.replaceOwned` (32-bit safety). Power batch responses copy each device's state before releasing Core for the next device.
 
 ### Serial ports, WLED and TD-1
 
-Serial deadline reads and writes use `std.Io.Select` and join canceled operations
-before returning their borrowed buffers. Pseudo-terminal tests cover silent reads and
-a write that fills the peer's queue. Physical UART timing remains unverified.
-
-WLED startup queries `{"v":true}` before its configured initial state. An owned worker
-retries only pending strips every two seconds for 120 seconds, unless a request
-reaches the strip first. It stops before context teardown. HTTP commands make at most
-three attempts, with a 100 ms pause between failed attempts. Unsupported serial baud
-rates fail when a strip is added.
-
-Each serial strip owns a persistent port and a joined reader, which drains replies,
-validates bounded JSON lines and wakes a pending state query. Commands serialize
-through the strip's mutex while Core is released, and pinned connections survive
-concurrent strip replacement. Klippy registers `set_wled` and `set_wled_state` through
-App's existing remote queue. Protocol tests use loopback HTTP and pseudo-terminals,
-not physical strips.
-
-TD-1 discovery starts immediately and runs every five seconds. It owns at most 64
-persistent readers, each stopped and joined outside Core before removal. A reader
-retrieves `errors.txt` before exposing `td: null`, receives at most 4 KiB across 64
-blocks, and acknowledges each block. Protocol reads and writes share absolute
-five-second deadlines.
-
-Continuous CSV updates and error text enter the device map under Core. External text
-must be UTF-8. `[td1] baudrate` defaults to 115200 and rejects unsupported rates at
-configuration load. Scan times match Moonraker's UTC `datetime.isoformat() + "Z"`,
-including microseconds and offset. Device reboot is queued to its reader and waits
-outside Core for the `change settings` / `RGB_Enabled = True` / `done` exchange. Board
-and host reboot APIs remain deliberate no-ops. Protocol and teardown tests use
-pseudo-terminals, and physical TD-1 timing remains unverified.
+- **Serial**: deadline reads/writes use `std.Io.Select` and join canceled ops before releasing borrowed buffers (PTY-tested; real UART timing unverified).
+- **WLED**: startup queries `{"v":true}` before `initial_state`; owned worker retries pending strips every 2 s for 120 s (stops before teardown). HTTP commands: <=3 attempts, 100 ms backoff. Invalid serial baud fails on strip add. Serial strips own persistent port + joined reader (validates bounded JSON lines, wakes state queries); strip mutex serializes off Core; pinned connections survive strip replacement. Registers `set_wled`/`set_wled_state` via App remote queue (loopback/PTY-tested, no real hardware).
+- **TD-1**: discovery runs immediately and every 5 s; <=64 persistent readers (stopped/joined off Core before removal). Fetches `errors.txt` before exposing `td: null` (<=4 KiB across 64 acked blocks; 5 s absolute deadlines). CSV updates/errors enter device map under Core (UTF-8 validated). `[td1] baudrate` defaults to 115200 (invalid fails config). Timestamps match Moonraker UTC `isoformat() + "Z"`. Device reboot queues to reader and waits off Core for `change settings` / `RGB_Enabled = True` / `done`; board/host reboots are no-ops (PTY-tested, real hardware unverified).
 
 ### Spoolman, announcements and notifiers
 
-Spoolman HTTP requests race a native `Io.Select` timer, which cancels and joins the
-request after ten seconds. Response data is copied out only after the task finishes.
-Bodies, reason text and headers must be UTF-8. Invalid text returns the unavailable
-response. External JSON passes the depth guard before serialization. The v1 proxy
-preserves upstream status and HTTP reason text, and v2 prefers the JSON `message`
-field.
-
-WebSocket keepalive uses `Io.operateTimeout` on the underlying reader and writer,
-including TLS, with a ping every twenty seconds and one interval to receive a matching
-pong. Startup status emission takes Core. Changes of the active spool emit while Core
-is held, and repeated selections do not emit.
-
-Announcement refreshes check their stop event before starting the next feed download,
-so shutdown does not wait through every configured feed timeout.
-
-Notifier records validate ASCII word-character service URL prefixes and the
-case-insensitive `text`, `html` and `markdown` body formats before registration.
-Klipper's `notify` method resolves configured names through the notifier handler.
-Delivery still fails with `AppriseNotAvailable`, because the transport and full
-template rendering are not implemented.
+- **Spoolman**: HTTP races 10 s `Io.Select` timer (cancel + join before copying body); bodies/reasons/headers must be UTF-8 (invalid -> unavailable); external JSON depth-guarded; v1 preserves upstream status/reason, v2 prefers JSON `message`. WS keepalive uses `Io.operateTimeout` (incl. TLS): 20 s ping, 1 interval for matching pong. Startup emits under Core; active-spool changes emit under Core (duplicates suppressed).
+- **Announcements**: refresh checks stop event between feeds so shutdown skips remaining feed timeouts.
+- **Notifiers**: validates ASCII word-char service URL prefixes and case-insensitive `text`/`html`/`markdown` formats. Klipper `notify` resolves configured names; delivery returns `AppriseNotAvailable` (no transport/full templates).
 
 ### Updates and Git
 
-Update, recovery, rollback and Feather Git commands serialize through an owned
-`std.Io.Mutex` outside Core. An atomic busy flag rejects competing mutations and
-refreshes, and the printing flag blocks both too. Status requests suppress requested
-refreshes while busy or printing and throttle them to one per minute. Notifications
-take Core only after releasing the command mutex.
+Update/recover/rollback/Feather Git commands serialize on an owned `std.Io.Mutex` off Core; atomic busy + printing flags block competing mutations/refreshes. Status suppresses refreshes while busy/printing and throttles to 1/min; notifications acquire Core after releasing command mutex.
 
-The daemon copies its startup environment once for Git commands, excluding every
-`GIT_*` override while retaining HOME, proxy and SSH-agent settings. Fixture Git
-commands use an explicit empty environment. Inherited `GIT_DIR`, `GIT_WORK_TREE` and
-index/config overrides cannot redirect a fixture command into another checkout. Git
-text used in JSON must pass `std.unicode.utf8ValidateSlice`. Invalid version or log
-output uses the existing unavailable-status fallback.
-
-Update tests create native temporary repositories whose `origin` points to the same
-local fixture. Refresh assertions check the resulting tracking ref, and the test suite
-does not fetch the project's remote.
+Daemon copies startup env once for Git, stripping `GIT_*` overrides while keeping `HOME`/proxy/SSH-agent; test fixtures use empty env so ambient `GIT_DIR`/`GIT_WORK_TREE` cannot redirect them. Git text in JSON validates UTF-8 (invalid falls back to unavailable status). Update tests use local temp repos pointing `origin` at local fixtures (never remote checkout).
 
 ### Addresses and small codecs
 
-Base32, UUID layout and CIDR prefix matching remain small local codecs. The standard
-library has no matching complete API. Address comparison for trusted clients
-intentionally ignores ports; `IpAddress.eql` also compares the port. Webcam UUID5
-hashing streams the namespace, prefix and name through `std.crypto.hash.Sha1.update`.
-Power URL credentials use `std.Uri.Component.formatEscaped`, and URL constructors free
-partial results when a later allocation fails.
-
-Webcam URL rewriting uses `std.Uri` to preserve encoded credentials, queries and
-fragments. Native UDP connect selects the routed source address through
-`socket.address` without sending a datagram. DNS runs with a joined deadline outside
-Core. Linux TCP listener snapshots use bounded streaming file reads because the
-installed library has no listener-enumeration API.
+Base32, UUID layout, and CIDR prefix matching remain local. Trusted-client IP comparisons intentionally ignore ports (`IpAddress.eql` includes port). Webcam UUID5 streams namespace+prefix+name through `Sha1.update`; power URL credentials use `std.Uri.Component.formatEscaped` with `errdefer` cleanup. Webcam URL rewriting uses `std.Uri` (preserving creds/query/fragment); UDP connect picks routed source IP via `socket.address` without sending; DNS runs with joined deadline off Core; Linux TCP listener snapshots use bounded streaming reads.
 
 ### JSON
 
-Owned JSON snapshots still require a recursive copy and matching cleanup.
-`std.json.Value.jsonParseFromValue` returns its source unchanged, so it cannot detach
-a snapshot from a request arena. Inputs must pass the existing depth guard before
-copying or serialization.
-
-HTTP, JSON-RPC and notification payloads use `json/value.zig.StringifyValue`. Plain
-ASCII uses vector comparisons and `@reduce`. Long valid UTF-8 strings use a 1 KiB
-output buffer, and their 34 mandatory escapes are generated at compile time by
-`std.json.Stringify.encodeJsonStringChars`. Vector masks, `@ctz` and fixed-width
-copies process ordinary byte runs. Targets without byte vectors use a scalar loop.
-Buffered writers receive escaped vectors directly through
-`std.Io.Writer.writableSliceGreedy` and `advance`, while small and unbuffered writers
-keep the 1 KiB staging path. Exact-size and draining-writer tests cover the edges of
-reserving and flushing, and nested-value fuzzing exercises allocating and fixed
-writers.
-
-Other options and invalid UTF-8 use the standard encoder. Punctuation and scalar
-formatting remain in `std.json.Stringify`. Differential tests cover every byte,
-vector/buffer boundaries, Unicode, options and writer/allocation failures.
-
-`json/parse.zig` adapts the standard token source for long ASCII string values. It
-reserves their encoded-length bound once, decodes ordinary runs with portable vectors
-and shrinks the owned token. Object keys, Unicode escapes, UTF-8, structure, numbers
-and other tokens retain the standard scanner/parser. Simple ASCII escapes are
-validated by the adapter. Its complete-input value transition uses the checked Zig
-0.17 scanner fields. Differential byte, malformed-input and fuzz tests and tests of
-decoded-length limits, ownership and allocation failures guard that coupling.
-
-SQLite JSON records and history columns use its caller-arena entry point. Documents
-shorter than the long-token threshold use the standard parser directly. Validated
-plain strings bulk-copy once, and escaped strings retain the vector decoder.
-Unicode-escape screening uses standard scalar searches with a preceding-byte check,
-avoiding a generic substring search in the sampled config path.
-
-Console snapshots iterate the standard deque directly and reserve the requested array
-length. Their three-field JSON maps use public `ObjectMap.entries` capacity and
-`reIndex` before `putAssumeCapacity`, avoiding geometric growth slack while preserving
-the standard map's index invariants. Wrapped ordering, count slicing and allocation
-failures retain request-arena ownership.
+- Owned snapshots require deep copy + matching free (`Value.jsonParseFromValue` aliases input); depth-guard first.
+- `json/value.zig.StringifyValue`: SIMD + `@reduce` for plain ASCII; long valid UTF-8 uses comptime-generated 34-escape table (`encodeJsonStringChars`), vector masks/`@ctz`/fixed copies (scalar fallback without byte vectors), writing directly via `Writer.writableSliceGreedy`+`advance` on buffered writers or 1 KiB stack staging on small/unbuffered writers; stdlib handles other options, invalid UTF-8, punctuation, and scalars (differential + fuzz tested).
+- `json/parse.zig`: adapts stdlib token source for long ASCII string values (single encoded-length reservation, SIMD unescaped runs, shrink; plain strings bulk-copy, Unicode-escape screen uses scalar search + prev-byte check; keys/Unicode/structure/numbers/short docs stay stdlib). Complete-input value transition uses checked Zig 0.17 scanner fields (guarded by differential, malformed, limit, ownership, OOM, and fuzz tests). Used by SQLite JSON/history caller-arena decoding.
+- Console snapshots iterate deque directly, reserving requested count and pre-sizing 3-field `ObjectMap.entries` + `reIndex` + `putAssumeCapacity` (no geometric slack, request-arena owned).
 
 ### Klippy connection
 
-Klippy frames receive one complete `std.json` parse and depth check on the reader.
-Response waiters retain the parsed arena, then copy the result into their caller's
-allocator before releasing it. The reader uses a 64 KiB standard I/O buffer. Method
-frames dispatch under Core, and present null methods are rejected. Handshake ID
-matching uses a typed envelope. Tests cover owned replies, allocation failure, large
-pipelined frames and continuous pushes during requests.
+Frames get one `std.json` parse + depth check on the 64 KiB reader; waiters keep parsed arena, copy into caller allocator, and free it. Method frames dispatch under Core (null methods rejected); handshake ID uses typed envelope. Status updates emit one per-client filtered frame (generic notifications share a prebuilt frame), preserving pins, Core order, and frame write deadlines.
 
-Each Klippy status update produces one notification per interested client, filtered by
-its object and field subscriptions. Status frames are serialized after filtering, and
-generic notifications share a prebuilt frame. Connection pins, Core ordering and the
-existing per-frame write deadline remain in force.
-
-Klippy requests release Core before they write and while they wait for a reply. Socket
-writes use a stream writer with one absolute five-second deadline for the complete ETX
-frame. Each bridge shuts down the client socket when its Klippy connection ends,
-without waiting for the client's close response. Remote calls use a native `Io.Group`
-with a semaphore limiting active tasks to 16, independently of the 16-request queue.
-Each task owns its request until it finishes. Shutdown cancels and joins the group
-before component teardown, then drains pending requests with `getOneUncancelable`,
-including under cancellation and queue-mutex contention. Queues also drain when the
-worker could not start.
+Requests release Core during write+wait; writes use a single 5 s absolute deadline for the full ETX frame. Bridge tears down client sockets on Klippy disconnect without waiting for client close. Remote calls use `Io.Group` + semaphore (16 active, independent of 16-item queue); shutdown cancels/joins group before teardown and drains queues via `getOneUncancelable` (even under cancel/contention or failed worker start).
 
 ### Allocators, threads and SQLite
 
-The entry point uses `std.process.Init.gpa`. Zig 0.17 selects its checked allocator in
-Debug and ReleaseSafe, and `std.heap.c_allocator` for this libc-linked program in
-ReleaseFast and ReleaseSmall. Component and request allocators remain explicit. The
-entry point does not override that choice.
+Entry uses `std.process.Init.gpa` (checked in Debug/ReleaseSafe; `c_allocator` in ReleaseFast/ReleaseSmall via libc); component/request allocators stay explicit. Daemon owns `std.Io.Threaded` on all targets with 1 MiB worker stacks and startup env propagation (tested with real child process).
 
-The daemon owns its `std.Io.Threaded` backend on all targets. Its worker stacks use
-the listener's 1 MiB bound. The backend receives the startup environment so child
-processes retain PATH and other configured variables. A real child-process test checks
-environment propagation, including generated values.
-
-The SQLite store keeps the statements that run often prepared after their first use
-(`Query` in `src/store/sqlite_store.zig`) and uses them under its operation mutex.
-Results are never cached. Statements reset after reads and allocation failures, and
-table-name bindings are cleared promptly. SQLite's `prepare_v2` schema invalidation
-remains active, and teardown finalizes the statements before closing the database.
-Tests check new namespaces, table creation/deletion, preparation counts and allocation
-failures.
+SQLite lazily prepares hot statements (`Query` in `src/store/sqlite_store.zig`) under its op mutex, never caches results, resets on read/OOM, clears table-name bindings promptly, keeps `prepare_v2` schema invalidation, and finalizes before close.
 
 ### HTTP server
 
-TCP listeners set `TCP_NODELAY` and a 60 s `TCP_USER_TIMEOUT` through
-`std.c.setsockopt`, because the installed `std.Io.net` exposes no socket-option
-setter. The timeout drops a peer that stops reading a response or vanishes, which
-would otherwise hold its handler. Linux inherits both options on accepted connections,
-including WebSocket upgrades. Tests read them back on accepted IPv4 and IPv6 sockets
-through the typed `std.c.getsockopt` binding. Transfers, deadlines, close and
-cancellation still use `std.Io`.
+TCP listeners set `TCP_NODELAY` and 60 s `TCP_USER_TIMEOUT` via `std.c.setsockopt` (inherited on accepted/WS sockets; verified via `getsockopt` on IPv4/IPv6; drops dead/stalled peers; transfers/deadlines/close/cancel stay `std.Io`).
 
-HTTP and JSON-RPC serialize handler results before releasing Core, because results can
-borrow mutable component strings. Transport screening runs after method, transport,
-argument and authentication checks for each request, including batch items. A failed
-upstream request can replace the reserved `_method` value with an owned status/message
-object immediately before returning `UpstreamRequestFailed`. Reserved values that a
-client supplies are always replaced.
+HTTP/JSON-RPC serialize handler results before releasing Core (results may borrow mutable strings). Transport screening runs after method/transport/arg/auth checks per item (incl. batches). Failed upstream requests replace reserved `_method` with owned status/message before returning `UpstreamRequestFailed` (client-supplied reserved values always overwritten).
 
 ### WebSocket sessions
 
-WebSocket authentication state is initialized before registry insertion and published
-atomically. Notification fan-out excludes unauthenticated sessions. Listener capacity
-waits remain cancelable and close the accepted stream if canceled before a handler
-starts.
+Auth state initializes before registry insert and publishes atomically; unauthenticated sessions excluded from fan-out; listener capacity waits are cancelable and close canceled streams.
 
-WebSocket batches dispatch connection-bound methods per item. Status subscriptions
-replace the connection's previous object/field map; initial responses and pushes are
-pruned to it. Klippy's aggregate is rebuilt from active connections and internal
-heater objects. Subscription requests serialize separately from Core and use a
-twenty-second deadline. Handshake ids are read with the JSON parser, so whitespace and
-nested unrelated `id` fields cannot change response matching.
+Batches dispatch connection-bound methods per item. Subscriptions replace per-connection object/field maps (pruning initial reply and pushes) and rebuild Klippy aggregate from active connections + internal heaters; subscription calls serialize off Core with a 20 s deadline. Handshake IDs parse via JSON parser (immune to whitespace/nested `id`).
 
-Successful persisted logout and deletion revoke matching WebSocket sessions and
-disconnect matching `/klippysocket` bridges. User strings remain owned by the serve
-loop. Registry comparison and replacement hold its mutex, while the authentication
-gate is atomic. Revoked callers expose no authenticated user. Upgrade authentication,
-registry insertion and identify run under Core, ordered with credential changes.
-Network writes happen afterward. Klippy method frames and parsed results pass the JSON
-depth bound before they can reach handlers or serializers.
+Persisted logout/deletion revokes matching WS sessions and disconnects `/klippysocket` bridges; user strings stay owned by serve loop; registry compare/replace holds registry mutex while auth gate is atomic. Upgrade auth, registry insert, and identify run under Core (ordered with credential changes) before network writes. Klippy method frames/results pass depth guard before handlers/serializers.
 
-Clients of the local socket `comms/moonraker.sock` are sessions of the same kind.
-`src/transport/local_socket.zig` listens through `std.Io.net.UnixAddress` and gives
-the stream to `ws.serveTerminated`.
+Local Unix socket `comms/moonraker.sock` (`src/transport/local_socket.zig`) uses `std.Io.net.UnixAddress` -> `ws.serveTerminated`.
 
-The frames of a `/websocket` session go through its queue in `src/server/outbox.zig`.
-What the socket does not take at once waits there, and a client that takes nothing for
-five seconds is disconnected. The upgrade response and the frames of a `/klippysocket`
-bridge use one absolute five-second budget per complete frame instead.
-`socket_deadline.write` sends buffered headers, payload vectors and repeated slices
-without resetting that deadline or blocking past it, whether the peer stops reading or
-reads slowly. A timeout shuts down both socket directions.
+`/websocket` frames go through `src/server/outbox.zig` (5 s stall -> disconnect). Upgrade responses and `/klippysocket` frames use one 5 s absolute deadline per complete frame via `socket_deadline.write` (sends headers/iovecs/repeated slices without resetting deadline; timeout shuts down both directions).
 
-Inbound WebSocket frames use the native server codec with a lazily grown input buffer
-capped at 10 MiB. The announced length is checked before allocation, and consuming a
-large message restores the original small buffer when the remaining buffered input
-fits. Pongs are discarded before checking the following frame's capacity because the
-native reader otherwise skips them internally.
+Inbound WS frames grow lazily up to 10 MiB (pre-checked against announced length; shrinks back to small buffer when trailing input fits; pongs discarded before capacity check). Fragmented messages share the 10 MiB aggregate cap, validate sequencing, allow interleaved ping/pong, grow geometrically, and release assembly storage per message or on close/OOM.
 
-Fragmented messages share the same 10 MiB aggregate limit. The adapter validates
-fragment sequencing and presents each fragment to the native complete-frame reader for
-masking and payload decoding. Ping and pong frames may interrupt a message without
-becoming part of it. Assembly storage grows geometrically within the limit and is
-released before the next message. After a close or an allocation failure, session
-cleanup releases partial storage.
-
-Agent RPC waits use native semaphores with absolute deadlines outside Core. Connection
-ids carry no pointers. Registry pins keep a selected connection alive across a write.
-Response correlation checks the owning connection and copies the frame before waking
-its waiter. Owned WebSocket task groups cancel and join before the session's writer
-and registry entry are removed. Dynamic Klippy registrations use a separately locked
-map and are replayed by the normal handshake.
+Agent RPC waits use semaphores with absolute deadlines off Core; connection IDs carry no pointers; registry pins protect writes; replies verify owning connection and copy before waking waiter; WS task groups cancel/join before removing writer/registry entry; dynamic Klippy registrations use a separate locked map replayed on handshake.

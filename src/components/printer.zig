@@ -1,42 +1,13 @@
-//! Printer (`printer.*`) endpoints proxied to Klippy over UDS:
-//!   POST /printer/print/{start,pause,resume,cancel} → printer.print.*
+//! Printer (`printer.*`) endpoints proxied to Klippy over UDS (mirrors
+//! `klippy_apis.py` + `klippy_connection.py`):
+//!   POST /printer/print/{start,pause,resume,cancel}        → printer.print.*
 //!   POST /printer/{restart,firmware_restart,emergency_stop} → printer.*
 //!
-//!   POST /printer/print/start       → printer.print.start   (param: filename)
-//!   POST /printer/print/pause       → printer.print.pause
-//!   POST /printer/print/resume      → printer.print.resume
-//!   POST /printer/print/cancel      → printer.print.cancel
-//!   POST /printer/restart           → printer.restart
-//!   POST /printer/firmware_restart  → printer.firmware_restart
-//!   POST /printer/emergency_stop   → printer.emergency_stop
-//!
-//! In real Moonraker these endpoints are registered by `klippy_apis.py`
-//! (see components/klippy_apis.py:56-71) and ultimately funnel a gcode/restart
-//! request through `KlippyConnection.request`. That method begins with:
-//!
-//!     if not self.is_connected():
-//!         raise ServerError("Klippy Host not connected", 503)
-//!
-//! (vendor/moonraker/moonraker/components/klippy_connection.py:605-607).
-//!
-//! Phobos has a real Klippy connection (klippy_connection.zig). Moonraker
-//! registers Klipper's endpoints when Klippy connects (`_request_endpoints`).
-//! Phobos registers those above and the standard ones (`proxy_specs`) STATICALLY
-//! so they always appear in the API surface, and adds the others that Klipper
-//! names when it connects (`ExtraEndpoints`). Each handler proxies the request to Klippy when
-//! connected, and returns Moonraker's exact disconnected error (a 503
-//! `ServerError` "Klippy Host not connected") only when Klippy is absent or
-//! disconnected.
-//!
-//! Disconnected-error surfacing:
-//!   * HTTP   → status 503, body {"error":{"code":503,"message":"Klippy Host not connected"}}
-//!     (AuthorizedRequestHandler.write_error: {"code": status, "message": reason}).
-//!   * JSON-RPC → {"error":{"code":503,"message":"Klippy Host not connected"}}
-//!     (JsonRPC.execute_method maps ServerError.status_code verbatim unless it is
-//!     404 → -32601 or 401 → -32602; 503 stays 503, common.py:846-852).
-//!
-//! When Klippy is down the handlers return `error.KlippyDisconnected`, which the
-//! transports map to the 503 shape above (see transport/http.zig / jsonrpc.zig).
+//! Static routes (`proxy_specs`) register standard Klipper endpoints at startup
+//! for API-surface parity; extra endpoints reported by Klippy `list_endpoints`
+//! are added dynamically (`ExtraEndpoints`). When Klippy is absent/disconnected,
+//! handlers return `error.KlippyDisconnected`, mapped by HTTP and JSON-RPC
+//! transports to 503 `{"error":{"code":503,"message":"Klippy Host not connected"}}`.
 
 const std = @import("std");
 const registry = @import("../server/registry.zig");
@@ -175,10 +146,9 @@ fn klippyParams(alloc: std.mem.Allocator, params: std.json.Value) !std.json.Valu
 pub const ProxyEndpoint = struct {
     parent: *PrinterCtx = undefined,
     endpoint: []const u8 = "",
-    /// Read-only proxy (objects/query, objects/list, info, ...): dispatched
-    /// off-Core on BOTH transports (the dispatcher + REST path skip the lock for
-    /// the matching route/method), so the Klippy round-trip uses the no-Core path
-    /// and concurrent reads run in parallel. Writes keep Core for ordering.
+    /// Read-only proxy (`objects/query`, `objects/list`, `info`, ...): runs
+    /// off-Core on both transports so concurrent reads run in parallel; writes
+    /// stay on Core for ordering.
     off_core: bool = false,
 
     /// Generic proxy handler: forward the request verbatim to Klippy and return
@@ -327,11 +297,8 @@ pub fn addEndpoints(ctx: *anyopaque, alloc: std.mem.Allocator, result: std.json.
     }
 }
 
-/// The standard set of Klipper-proxied endpoints Moonraker registers from
-/// Klippy's `list_endpoints` (minus RESERVED_ENDPOINTS). These match the
-/// documented `vendor/moonraker/docs/external_api/printer.md` surface and the set a real Klippy
-/// reports. Each is registered with `is_remote=true`: GET|POST HTTP route, one
-/// plain dotted JSON-RPC method (`printer.<dotted endpoint>`).
+/// Standard Klippy `list_endpoints` set (minus `RESERVED_ENDPOINTS`, matching
+/// `printer.md`), registered `is_remote=true` (GET|POST HTTP + dotted JSON-RPC).
 const ProxySpec = struct { path: []const u8, endpoint: []const u8, off_core: bool = false };
 const proxy_specs = [_]ProxySpec{
     .{ .path = "/printer/info", .endpoint = "info", .off_core = true },

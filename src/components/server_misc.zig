@@ -1,18 +1,9 @@
-//! Miscellaneous server endpoints from Moonraker's core server:
-//!
-//!   POST /server/restart          (server.restart)
-//!   POST /server/logs/rollover    (server.logs.rollover)
-//!
-//! server.restart (server.py _handle_server_restart):
-//!   Response: "ok" (a bare string, as the Python handler returns a `str`).
-//!   The restart follows 100 ms later, as in Moonraker. Unlike Moonraker,
-//!   phobos refuses it during a print and while an update runs.
-//!
-//! server.logs.rollover (loghelper.py _handle_log_rollover):
-//!   Optional param: application (str): "moonraker" or "klipper"
-//!   Response: {"rolled_over": [...], "failed": {...}}
-//!   phobos has no log file and no Klipper service unit, so each requested
-//!   application fails with Moonraker's text for that case.
+//! Core server misc endpoints (`server.py` / `loghelper.py`):
+//! - `POST /server/restart` (`server.restart`): returns `"ok"`, restarts after
+//!   100 ms; unlike Moonraker, refuses during active print or update.
+//! - `POST /server/logs/rollover` (`server.logs.rollover`, optional
+//!   `application`: `"moonraker"`|`"klipper"`): returns `{rolled_over, failed}`
+//!   (both fail with Moonraker's text since phobos has no log file/Klipper unit).
 
 const std = @import("std");
 const registry = @import("../server/registry.zig");

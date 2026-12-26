@@ -1,14 +1,7 @@
-//! FileStore: an atomic-rename JSON DataStore backend.
-//!
-//! One file per namespace: `<dir>/<namespace>.json` holds a JSON object mapping
-//! each top-level record key to its record value. `std.Io.File.Atomic` publishes
-//! each complete namespace. Data is synced before replacement; failed writes
-//! leave the previous namespace in place and clean up the temporary file.
-//!
-//! Pure Zig with no C dependency: the alternative to the SQLite backend for
-//! deployments that don't need Moonraker `moonraker-sql.db` compatibility. The
-//! dotted-key path semantics are shared with the other backends via
-//! `datastore.zig` (`parseKey`/`getPath`/`insertPath`/`deletePath`).
+//! Pure-Zig atomic JSON DataStore backend: one `<dir>/<namespace>.json` file
+//! per namespace published via `std.Io.File.Atomic` (synced before replace;
+//! failures preserve prior file and clean up temps). Shares dotted-key path
+//! semantics with SQLite via `datastore.zig`.
 
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
@@ -229,12 +222,9 @@ pub const FileStore = struct {
 
     pub const readWhole = getNamespace;
 
-    /// History page over the `history` namespace file. The whole file is still
-    /// loaded, because this backend has no per-row store, but a list request
-    /// does not get a copy of the whole namespace: keys are parsed once, sorted
-    /// numerically, and only the selected page's values are returned (they
-    /// borrow the loaded object in `arena`). Mirrors SqliteStore.getHistoryPage
-    /// limits: start applies only with a positive limit; keys are hex ids.
+    /// History page from `history.json`: parses file once, sorts hex keys
+    /// numerically, and returns only the requested page borrowing `arena`
+    /// (mirrors `SqliteStore.getHistoryPage`: `start` applies only when `limit > 0`).
     pub fn getHistoryPage(self: *FileStore, arena: std.mem.Allocator, page: ds.HistoryPage) Error!?[]ds.HistoryJob {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -269,10 +259,7 @@ pub const FileStore = struct {
         return out;
     }
 
-    /// Largest hex job id in the `history` file. The one-file-per-namespace
-    /// backend still parses the file (there is no per-row store), but the
-    /// sort and page copy of getHistoryPage are skipped. A caller that needs
-    /// only the maximum pays O(file), as for any load, without O(n log n).
+    /// Largest hex job id in `history.json` in O(file) without sorting/paging.
     pub fn getHistoryMaxJobId(self: *FileStore, arena: std.mem.Allocator) Error!?u64 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

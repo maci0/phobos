@@ -87,10 +87,8 @@ pub const Webcam = struct {
         {
             return error_text.fail(error.InvalidParams, "Invalid value for 'rotation': {d}", .{self.rotation});
         }
-        // aspect_ratio must be "N:M" format (webcam.py): exactly one colon,
-        // digits on both sides, and neither side zero ("0:3"/"3:0" is not a
-        // ratio a renderer can use). Single-colon is checked without parsing:
-        // a second colon fails the digit scan of the right side.
+        // `aspect_ratio` must be `"N:M"` (`webcam.py`): single colon, digits
+        // on both sides, neither zero (extra colons fail the right-side scan).
         const ratio = self.aspect_ratio;
         const invalid = error_text.fail(error.InvalidParams, "Invalid value for 'aspect_ratio': {s}", .{ratio});
         const colon = std.mem.findScalar(u8, ratio, ':') orelse return invalid;
@@ -405,17 +403,13 @@ pub const WebcamCtx = struct {
         rotation: i64 = 0,
     };
 
-    /// Load a config-sourced webcam. Moonraker `WebCam.from_config`: source is
-    /// `config`, so later POST/DELETE of this name is forbidden. The uid is
-    /// `uuid5(instance_uuid, "moonraker.webcam.<name>")`. A second add of the
-    /// same name keeps the first record when that uid already matches.
-    /// A stored cam with a different uid is replaced.
+    /// Load a config webcam (`source = "config"`, blocking POST/DELETE; uid =
+    /// `uuid5(instance_uuid, "moonraker.webcam.<name>")`). Keeps existing
+    /// record on matching uid; replaces stored cam with different uid.
     pub fn addFromConfig(self: *WebcamCtx, spec: ConfigCam) !void {
         if (spec.name.len == 0 or spec.stream_url.len == 0) return error.InvalidParams;
-        // New config names count against the same cap as POST/DB cams;
-        // replacements (same name, or a DB cam hidden by this one) reuse
-        // the slot. Without this a config with thousands of `[webcam …]`
-        // sections grows `cams`/`order` past max_webcams at startup.
+        // New config webcams count against `max_webcams` (same as POST/DB);
+        // same-name or shadowed DB replacements reuse the slot.
         const replacing = self.findByName(spec.name) != null;
         if (!replacing and self.cams.count() >= max_webcams) return error.ServiceUnavailable;
         const gpa = self.gpa;
@@ -1575,10 +1569,8 @@ test "fuzz Webcam.validate: never panics on arbitrary field values" {
 }
 
 test "webcam POST: new uids replay byte-for-byte under a pinned Io.random (DST)" {
-    // Production draws webcam uids from OS entropy via `io.random`; nothing
-    // else in the create path is nondeterministic, so pinning that one
-    // vtable entry must make the created uid (and its collision retry)
-    // reproduce exactly. Guards against a future direct entropy read.
+    // Pin `io.random` to verify deterministic uid generation + collision retry
+    // (guards against bypassing `io.random` with direct OS entropy).
     const Fill = struct {
         calls: usize = 0,
         fn random(raw: ?*anyopaque, buf: []u8) void {

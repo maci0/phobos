@@ -1,12 +1,7 @@
-//! Unicode simple case mapping (Unicode 15.0, matching Python `str` case
-//! operations used by Moonraker templates/feeds) and code-point helpers.
-//!
-//! Zig's stdlib has no Unicode case mapping, so `std.ascii` operations alone
-//! silently leave non-ASCII letters unchanged. These helpers decode UTF-8
-//! code points, apply the same simple (1:1) mappings plus the full mappings
-//! for the code points Python expands (e.g. sharp s to SS), and preserve
-//! invalid bytes verbatim so callers never lose data on non-UTF-8 input.
-//! Protocol tokens that must stay ASCII should keep using `std.ascii`.
+//! Unicode 15.0 case mapping (matching Python `str` ops for templates/feeds)
+//! and code-point helpers. Applies 1:1 + Python expansion mappings (e.g. ß→SS)
+//! and preserves invalid bytes verbatim. ASCII-only protocol tokens should keep
+//! using `std.ascii`.
 
 const std = @import("std");
 
@@ -222,13 +217,9 @@ pub fn capitalize(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.
     return mapAlloc(alloc, text, .capitalize);
 }
 
-/// True when `text` case-folds to the (lowercase ASCII) `token` under
-/// Python `str.lower()` or `str.upper()`, whichever matches.
-/// Allocation-free counterpart of `std.ascii.eqlIgnoreCase` for protocol
-/// tokens compared against user-supplied text: ASCII folding misses
-/// spellings Python maps onto the token, e.g. "false" with a long s
-/// uppercases to "FALSE" and "off" with the ff ligature to "OFF", while
-/// the Kelvin sign lowers to "k". Invalid bytes never match a token byte.
+/// Allocation-free check whether `text` matches lowercase ASCII `token` under
+/// Python `str.lower()` or `str.upper()` (handles e.g. long-s, ff ligature,
+/// Kelvin sign). Invalid bytes never match.
 pub fn eqlFoldToken(text: []const u8, token: []const u8) bool {
     return eqlFoldMode(text, token, .lower) or eqlFoldMode(text, token, .upper);
 }
@@ -434,12 +425,8 @@ pub fn trimEnd(text: []const u8) []const u8 {
     return text[0..end];
 }
 
-/// Longest prefix of `text` fitting in `max_bytes` without splitting a
-/// multi-byte UTF-8 sequence (cut back to the sequence start). The prefix
-/// must itself validate, because callers store it as text. Only walking back
-/// from a continuation byte would keep an invalid byte already inside the
-/// prefix (e.g. `"a\xffb"` cut at 2 would give `"a\xff"`). Invalid interior
-/// bytes are cut off at their position.
+/// Longest valid UTF-8 prefix of `text` fitting in `max_bytes`, stopping before
+/// any split multi-byte sequence or invalid interior byte.
 pub fn truncateUtf8(text: []const u8, max_bytes: usize) []const u8 {
     const end = @min(text.len, max_bytes);
     var boundary: usize = 0;
@@ -473,13 +460,10 @@ pub fn decimalDigit(cp: u21) ?u8 {
     return null;
 }
 
-/// ASCII spelling of a Python numeric string (`int()`/`float()` input):
-/// Nd digits become '0'..'9' and underscores are dropped (callers validate
-/// their placement first). Python accepts only ASCII '.'/'e'/signs, so
-/// fullwidth punctuation is left to fail the parse.
-/// Returns null when the text is already plain ASCII (no allocation
-/// needed) or holds any other non-ASCII code point, so callers fall back
-/// to the original slice and reject it. `out` must hold `text.len` bytes.
+/// Normalize Python numeric string into `out` (`>= text.len`): maps Unicode
+/// Nd digits to ASCII `'0'..'9'` and drops `_` (callers validate placement);
+/// leaves ASCII `.`/`e`/signs. Returns null if already ASCII or containing
+/// disallowed non-ASCII (caller falls back to original slice).
 pub fn asciiDigits(text: []const u8, out: []u8) ?[]const u8 {
     var written: usize = 0;
     var i: usize = 0;

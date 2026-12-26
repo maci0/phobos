@@ -57,17 +57,13 @@ pub const oneshot_timeout_s: i64 = 5; // ONESHOT_TIMEOUT
 /// Bound on live oneshot tokens retained after lazy pruning; a client minting
 /// faster than the 5s expiry would otherwise grow `oneshot` without limit.
 pub const max_oneshot_tokens: usize = 128;
-/// Bound on retained user accounts. Creation is privileged and IP-paced,
-/// but neither is a lifetime cap: a steady trickle (or a hand-edited store
-/// row set loaded at startup) would grow `users` and its persisted mirror
-/// without limit. At cap, new creation is refused (existing accounts,
-/// including the API user, are unaffected).
+/// Cap on retained user accounts so steady creation or preloaded store rows
+/// cannot grow `users`/storage unboundedly. Refuses new accounts at cap;
+/// existing accounts (including API user) are unaffected.
 pub const max_users: usize = 256;
-/// Bounded replay ledger for `handleUserPost` Idempotency-Key values:
-/// a lost-response retry of account creation returns tokens for the
-/// account the first attempt created (password re-verified) instead of
-/// `UserExists`, which would strand the client with no credential.
-/// FIFO; keys past the window fall back to `UserExists`.
+/// Bounded FIFO replay ledger for `handleUserPost` Idempotency-Key: a
+/// lost-response retry returns tokens after password re-verification instead
+/// of `UserExists`; keys past the window fall back to `UserExists`.
 const max_user_create_replays: usize = 128;
 pub const default_login_timeout_days: i64 = 90; // login_timeout default
 
@@ -258,11 +254,10 @@ pub const JwtClaims = struct {
     iat: i64,
 };
 
-/// Parse and verify a JWT against `public_key`. Validates header (typ/alg), the
-/// Ed25519 signature, and the claims (token_type, iss, aud, exp if check_exp).
-/// `now` is the current unix time. The caller supplies the public key resolved
-/// from the token's `kid`; signature verification is therefore tied to the
-/// stored key. All strings borrow from `alloc`-decoded buffers.
+/// Parse and verify a JWT against caller-supplied `public_key` (resolved from
+/// `kid`), checking header (typ/alg), Ed25519 signature, and claims
+/// (token_type, iss, aud, exp if `check_exp`) at `now`. Returned strings borrow
+/// from `alloc`-decoded buffers.
 pub fn decodeJwt(
     alloc: std.mem.Allocator,
     token: []const u8,
@@ -352,13 +347,9 @@ pub const User = struct {
         return owned;
     }
 
-    /// Free only the value fields. The username (== hashmap key) is owned and
-    /// freed by the map, never here.
-    ///
-    /// Secret-bearing fields (the pbkdf2/api-key digest in `password`, its
-    /// `salt`, and the Ed25519 `jwt_secret` seed) are wiped before release so
-    /// the material does not linger in freed heap; this also makes account
-    /// deletion a true erasure of the secret, not just a logical unlink.
+    /// Free value fields only (username hashmap key is freed by the map).
+    /// Wipes secrets (`password`, `salt`, `jwt_secret`) before freeing so
+    /// deleted credentials do not linger on the heap.
     fn freeValues(self: *User, alloc: std.mem.Allocator) void {
         std.crypto.secureZero(u8, @constCast(self.password));
         std.crypto.secureZero(u8, @constCast(self.salt));
@@ -475,13 +466,9 @@ fn addrBytes(ip: IpAddress) AddrBytes {
             ab.len = 4;
         },
         .ip6 => |a| {
-            // A v4-mapped IPv6 address (::ffff:127.0.0.1) is the same host
-            // as its IPv4 form. Canonicalize it so trusted-client matching
-            // cannot be bypassed (or spuriously denied) by spelling the
-            // same peer in the other family: the default loopback trust
-            // must match a dual-stack socket peer either way, and a
-            // v4-mapped spelling of an untrusted address must not slip
-            // past an IPv4 CIDR deny. Non-mapped IPv6 keeps 16 bytes.
+            // Canonicalize v4-mapped IPv6 (::ffff:a.b.c.d) to IPv4 so trusted-
+            // client checks match consistently across dual-stack families and
+            // cannot bypass IPv4 CIDRs. Non-mapped IPv6 keeps 16 bytes.
             if (std.Io.net.Ip4Address.fromIp6(a)) |v4| {
                 @memcpy(ab.buf[0..4], &v4.bytes);
                 ab.len = 4;
@@ -1134,14 +1121,9 @@ fn appendLoginFailure(c: *AuthCtx, key: []const u8, now: i64) !void {
 /// holding the oldest timestamp so the table stays bounded. Caller holds
 /// `mutex`. Best-effort: on OOM the failure is logged and not recorded.
 fn recordLoginFailure(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8, now: i64) void {
-    // One operator-visible line per failed authentication, in Moonraker's
-    // access-log spirit: attempted username and source IP, never a secret.
-    // The WS JSON-RPC path has no access line at all, and the HTTP access
-    // line carries no attempted username, so without this a brute-force run
-    // is invisible in the journal except as generic 401s. Control bytes in
-    // either field are escaped by the sink (`main.logFn`), so a crafted
-    // username cannot forge a log line. Caller holds `mutex` (the log sink
-    // takes only the stderr lock, never Core/auth state, so no deadlock).
+    // Log one line per auth failure (attempted username + source IP, never
+    // secrets) so WS/HTTP brute-force is visible in logs. `main.logFn` escapes
+    // control bytes. Safe under `mutex`: sink locks stderr only.
     if (remote_ip) |ip| {
         std.log.warn("login failed for user '{s}' from {s}", .{ username, ip });
     } else {
@@ -1242,21 +1224,14 @@ fn loginOrCreate(
     };
 
     if (new_user) {
-        // Account creation mints a full credential (and a PBKDF2 hash);
-        // throttle it per IP (username bucket would be fresh per name)
-        // so a caller who can reach creation at all (today only a
-        // privileged principal) cannot mint accounts unboundedly, and
-        // the per-IP bucket is shared with failed logins.
+        // Throttle account creation (PBKDF2 + credential mint) per IP, shared
+        // with failed logins, since username buckets are fresh per new account.
         if (remote_ip) |ip| {
             if (ipThrottled(c, ip, nowSecondsInt(c.io))) return error.TooManyAttempts;
         }
-        // Lost-response retry of the same logical creation (transport-
-        // injected `_idempotency_key`): the account already exists, so
-        // re-verify the presented password against it and hand back
-        // tokens instead of `UserExists` (which would strand a client
-        // that never received the first response). The ledger binds the
-        // key to the username the first attempt created; a key reused
-        // for another name, or a wrong password, keeps `UserExists`.
+        // Lost-response retry (`_idempotency_key`): if key matches the created
+        // username and password verifies, return tokens instead of `UserExists`;
+        // mismatched username or wrong password still returns `UserExists`.
         const idem = (webreq.optional([]const u8, params, @import("../jsonrpc.zig").idempotency_key_key) catch null) orelse "";
         if (c.users.getPtr(username)) |existing| {
             if (idem.len != 0) {
@@ -1633,12 +1608,9 @@ pub fn handlePostApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     return .{ .string = response };
 }
 
-/// GET /access/oneshot_token → mint a single-use token bound to the caller IP.
-/// The token authenticates its bearer as the user who asked for it, never as
-/// a reserved identity. Fluidd asks for one before each upload and download
-/// of a user who logged in from an untrusted address. A caller without an
-/// identity is refused: only an internal caller has none, and it must not
-/// gain the API user's.
+/// GET /access/oneshot_token → mint single-use IP-bound token for the calling
+/// user (used by Fluidd before untrusted uploads/downloads), never a reserved
+/// identity. Refuses absent identity so internal callers cannot inherit API user.
 pub fn handleOneshot(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c = ctxOf(ctx);
     c.mutex.lockUncancelable(c.io);
@@ -1745,17 +1717,11 @@ fn lastForwardedHop(xff: []const u8) []const u8 {
     return last;
 }
 
-/// `use_xheaders` false keeps the socket peer. True matches Tornado: the last
-/// `X-Forwarded-For` hop wins, then `X-Real-Ip` overwrites it. The socket peer
-/// is reported as the proxy whenever a forwarded header was present, even
-/// when the claimed client equals the socket peer. `authenticateRequest`
-/// only enforces the trusted-proxy check when `proxy_ip` is set, so
-/// suppressing it on an exact string match would let any client that can
-/// make its claimed forwarded address byte-equal its socket peer skip
-/// that check entirely (e.g. IPv6 forms that parse to the same address
-/// but compare unequal as strings, or a proxy that echoes the peer).
-/// Reporting the proxy whenever forwarded headers are present forces the
-/// check against the real socket peer in every proxied-shape request.
+/// With `use_xheaders` false, keeps socket peer. When true (Tornado parity),
+/// last `X-Forwarded-For` hop wins, then `X-Real-Ip` overrides it. Always
+/// reports socket peer as `proxy_ip` whenever forwarded headers are present
+/// (even if claimed IP matches peer) so `authenticateRequest` enforces the
+/// trusted-proxy check on every proxied-shape request.
 pub fn resolveClientAddr(socket_peer: []const u8, x_real_ip: ?[]const u8, x_forwarded_for: ?[]const u8, use_xheaders: bool) ClientAddr {
     if (!use_xheaders) return .{ .client = socket_peer };
     var client = socket_peer;
@@ -1805,13 +1771,10 @@ pub fn validateApiKey(c: *AuthCtx, key: []const u8) bool {
     return c.enable_api_key and constEql(32, key, &c.api_key);
 }
 
-/// WS identify credential probe with login-throttle accounting: a failed
-/// JWT/API-key guess at identify counts as a failed login from `remote_ip`
-/// (username bucket unknown, so IP bucket only), and a throttled IP is
-/// refused before the constant-time compare. Without this, a WS client
-/// could brute-force the 32-hex api key at line rate on a fresh socket per
-/// guess, bypassing the /access/login throttle entirely. `remote_ip`
-/// null (in-memory/tests) falls back to the unthrottled check.
+/// WS identify credential check with IP-bucket login throttling: refuses
+/// throttled IPs before constant-time compare and counts failed JWT/API-key
+/// guesses against `remote_ip` (prevents per-socket brute-force bypassing
+/// `/access/login`). Null `remote_ip` (in-memory/tests) skips throttling.
 pub fn validateIdentifyCredential(c: *AuthCtx, alloc: std.mem.Allocator, remote_ip: ?[]const u8, jwt_token: ?[]const u8, api_key: ?[]const u8) ?[]const u8 {
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);

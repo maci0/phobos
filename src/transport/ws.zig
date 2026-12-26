@@ -1,14 +1,8 @@
-//! WebSocket transport (handed off by `transport/http` on upgrade).
-//! Registers each socket in `Connections` with monotonic `u64` id. Reads masked
-//! text JSON-RPC frames; requests start in order and overlap while waiting
-//! (replies may reorder; see `Requests`).
-//!
-//! Auth mirrors `WebSocket.prepare`: upgrade runs HTTP auth; failure marks
-//! `need_auth` (auth-required methods return -32602 until `server.connection.identify`
-//! or `access.login`). Connection-bound methods (`server.connection.identify`,
-//! `server.websocket.id`, `printer.objects.subscribe`, `access.login`) run here;
-//! others use the shared `Dispatcher` under `Core`. Input buffer grows lazily
-//! up to 10 MiB and shrinks back after large messages.
+//! WebSocket transport (handed off by `transport/http`). Registers sockets in `Connections`
+//! with monotonic `u64` id; masked JSON-RPC requests start in order and overlap while waiting (`Requests`).
+//! Auth mirrors `WebSocket.prepare`: failed upgrade sets `need_auth` (-32602 until `identify`/`access.login`).
+//! Connection-bound methods (`identify`, `websocket.id`, `printer.objects.subscribe`, `access.login`)
+//! run locally; others use `Dispatcher` under `Core`. Input buffer grows lazily up to 10 MiB and shrinks back.
 
 const std = @import("std");
 const Io = std.Io;
@@ -54,13 +48,9 @@ fn callerOf(conn: *const Connection) jsonrpc.Caller {
     return .{ .transport = .WEBSOCKET, .user = if (need_auth) null else conn.user, .remote_ip = conn.remote_ip, .need_auth = need_auth, .connection_id = conn.id };
 }
 
-/// Core WS request handling, independent of sockets so it is unit- and
-/// fuzz-testable. Parses `request_json`; the connection-bound methods are
-/// serviced here against `conn`, everything else goes to the shared
-/// dispatcher, which takes the Core lock itself per-method. Returns owned
-/// response bytes, empty when there is nothing to send.
-///
-/// `alloc` should be a per-request arena; the returned slice lives in it.
+/// Socket-independent WS request handler (unit/fuzz testable): routes connection-bound
+/// methods against `conn` and delegates others to `Dispatcher` (takes Core per method).
+/// Returns owned reply bytes in per-request `alloc` (empty if silent).
 pub fn dispatchMessage(
     srv: *WsServer,
     conn: *Connection,
@@ -288,9 +278,7 @@ pub const WsServer = struct {
     extensions: ?*ExtensionsCtx = null,
 };
 
-/// Accept the upgrade in `req`, whose server writes to `srv.writer`, and serve
-/// the connection. The caller owns the registry entry and removes it after
-/// this function returns, which is when the connection's last request ended.
+/// Accept upgrade in `req` and serve session; caller owns and removes registry entry on return.
 pub fn serveWebSocket(srv: *WsServer, req: *std.http.Server.Request, key: []const u8, conn: *Connection) void {
     var web_socket: std.http.Server.WebSocket = undefined;
     // Notifications use it while this task is blocked in a read.
@@ -392,9 +380,7 @@ const flush_grace: Io.Duration = .fromSeconds(1);
 /// socket or a frame was bad.
 const End = enum { closed, eof, failed };
 
-/// Read messages until the session ends. This task waits neither for a request
-/// nor for room in the socket, so it sees an emergency stop or a ping whatever
-/// the connection is doing.
+/// Read loop: never waits on requests or socket writes so emergency stops/pings are seen immediately.
 fn readMessages(requests: *Requests, ws: *std.http.Server.WebSocket) End {
     const srv = requests.srv;
     const conn = requests.conn;
@@ -439,10 +425,7 @@ fn readFailed(requests: *Requests, err: anyerror) End {
     if (requests.srv.reader) |reader| if (reader.err) |cause| if (cause == error.Canceled) requests.cancel();
     if (err == error.ConnectionClose) return .closed;
     if (err == error.EndOfStream) return .eof;
-    // Clean EOF/close is the normal end of a session; anything else
-    // (oversize/unmasked frame, dropped socket) ends it too, but
-    // silently -- with no line naming the connection, an operator
-    // cannot tell a client bug or a network drop from a server fault.
+    // Log abnormal session closes (clean EOF/close stays silent) so operators can distinguish client/network faults.
     std.log.warn("read from connection {d} failed: {s}", .{ requests.conn.id, @errorName(err) });
     return .failed;
 }
@@ -492,15 +475,9 @@ const Message = struct {
     }
 };
 
-/// The requests of one connection. Tasks take messages in the order received,
-/// one at a time: a task holds the turn (`server/turn.zig`) until its request
-/// only waits, and then another task may take the next message. A request that
-/// changes the connection's identity keeps the turn until it ends, so later
-/// messages are authorized with the result.
-///
-/// An emergency stop goes ahead of all that on a task of its own, authorized
-/// with the identity the connection has when it arrives. Without one, it waits
-/// for the changes of identity that arrived before it.
+/// Per-connection request scheduler: tasks take messages in order, passing `turn` (`server/turn.zig`)
+/// once blocked (identity-changing requests hold turn until done). Emergency stops run on their own
+/// overtaking task using current identity (waiting only for prior identity changes if unauthenticated).
 const Requests = struct {
     srv: *WsServer,
     conn: *Connection,
@@ -647,9 +624,7 @@ const Requests = struct {
         return message;
     }
 
-    /// Start a task for the first queued message, unless a limit is reached; a
-    /// running task then takes the turn when its request ends. Caller holds the
-    /// mutex, and nobody the turn.
+    /// Spawn a task for the head queued message if under limits (caller holds mutex, no active turn).
     fn startTask(self: *Requests) void {
         if (self.canceled or self.tasks == max_tasks) return;
         const extra = self.tasks != 0;

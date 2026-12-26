@@ -2,14 +2,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Expand a leading `~/` (or bare `~`) against `home`. Both the POSIX
-/// `/` (every Moonraker config, including ones written on Windows and
-/// read on Linux) and the platform separator are accepted after `~`, so
-/// a `~\` config still expands on POSIX and a `~/` config still expands
-/// on Windows. Returns `path` unchanged when it does not start with
-/// `~`; `error.MissingHomeDirectory` when `home` is null and expansion
-/// is needed. Caller owns the result only when it is not `path` itself
-/// (join/dupe allocate).
+/// Expand leading `~`, `~/`, or `~\` against `home` (accepts both `/` and
+/// platform separator across OSes). Returns `path` unchanged if no leading `~`,
+/// `error.MissingHomeDirectory` if `home` is null. Caller owns allocated result
+/// only when it differs from `path`.
 pub fn expandHome(alloc: Allocator, path: []const u8, home: ?[]const u8) ![]const u8 {
     if (std.mem.eql(u8, path, "~")) return try alloc.dupe(u8, home orelse return error.MissingHomeDirectory);
     if (path.len > 1 and path[0] == '~' and (path[1] == '/' or std.Io.Dir.path.isSep(path[1])))

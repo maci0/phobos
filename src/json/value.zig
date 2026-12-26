@@ -246,18 +246,12 @@ test "StringifyValue fits every exact output buffer at vector boundaries" {
 }
 
 test "StringifyValue escapes land exactly on the compiled lane width" {
-    // The output must equal std.json's at whatever width this binary was
-    // built with (shipped x86_64/aarch64 baseline and cortex_a7: 16; native
-    // host: 32; no-vector profiles: scalar tail). Fixed 16/32 boundary lists
-    // cannot place a special on the last/first lane of a binary built for
-    // another width, so derive positions from the compiled width. A null width
-    // uses 16 to place specials around the start of the scalar tail.
+    // Derive boundary positions from compiled SIMD width (baseline/cortex_a7=16, host=32, scalar=null->16)
+    // so specials hit first/last lane and match std.json at every target width.
     const a = std.testing.allocator;
     const width = std.simd.suggestVectorLength(u8) orelse 16;
     var text: [4096]u8 = @splat('x');
-    // Valid UTF-8 (é is 2 bytes) of at least string_buffer_size with a special
-    // byte, so plainAscii is false and writeLongString takes the lane path
-    // whenever a vector width exists and the writer buffer is large enough.
+    // Valid UTF-8 (`é`) >= string_buffer_size with a special byte forces `writeLongString` lane path.
     const len = @max(2049, 3 * width + 65);
     for ([_]u8{ '\n', '"', '\\', 0 }) |special| {
         for ([_]usize{ width - 1, width, width + 1, 2 * width - 1, 2 * width, len - 1 }) |position| {
@@ -291,12 +285,7 @@ test "StringifyValue escapes land exactly on the compiled lane width" {
 }
 
 test "plainAscii rejects every special lane in an a-filled string" {
-    // 'x' filler (used by the boundary tests above) masks a plainAscii
-    // lane fault that compares a special byte against 'x': every batch
-    // is rejected for the filler itself and the scalar path still
-    // escapes correctly. Fill with 'a' so only the planted special can
-    // reject the batch; a lane that misses it takes the plain fast
-    // path and emits the special raw, failing the std.json compare.
+    // Fill with 'a' (not 'x') so only the planted special rejects the `plainAscii` batch.
     const a = std.testing.allocator;
     const width = std.simd.suggestVectorLength(u8) orelse 16;
     var text: [4096]u8 = @splat('a');
@@ -356,19 +345,9 @@ test "StringifyValue drains small and unbuffered writers without changing UTF-8"
 }
 
 test "StringifyValue buffered flush lands escapes on the buffer boundary" {
-    // writeBufferedString batches plain lanes into a 1024-byte buffer and
-    // must flush before a lane that leaves < width+6 (lane) or < 6 (scalar
-    // tail) bytes free, or the 6-byte escape copy overruns the buffer.
-    // Reach it with a small writer buffer: with writer.buffer.len <
-    // width+6, writeLongString falls back here, while valueAlloc's
-    // growing buffer takes the long path instead. Fill with plain bytes
-    // plus one special whose 6-byte escape (0x01) must land straddling
-    // each flush point reached at the compiled width: used steps by
-    // width per lane batch, so positions at buffer.len-width-1 ..
-    // buffer.len-1 cover the lane guard (width+6) and the tail guard
-    // (6) on every target width (16 baseline, 32 native, scalar-only
-    // tail). The expected side is the raw std.json.Value, so a flush
-    // fault that corrupts or drops bytes fails the exact compare.
+    // Small writer buffer (< width+6) forces `writeBufferedString` (1024 B staging);
+    // place a 6-byte escape (0x01) across `buffer.len-width-1..buffer.len-1` to test
+    // lane (width+6) and scalar-tail (6) flush guards against raw `std.json.Value`.
     const a = std.testing.allocator;
     const width = std.simd.suggestVectorLength(u8) orelse 16;
     const buf_len = string_buffer_size;
@@ -400,17 +379,8 @@ test "StringifyValue buffered flush lands escapes on the buffer boundary" {
 }
 
 test "StringifyValue scalar tail flushes before a six-byte escape at the buffer end" {
-    // writeBufferedString's scalar tail copies a full 6-byte escape with
-    // no bounds check beyond its own flush guard, so the guard must
-    // flush whenever fewer than 6 bytes remain. Suppress the lane scan
-    // (writer buffer < width + 6 forces writeLongString to fall back
-    // here) and then feed scalar bytes: the string is non-ASCII so
-    // plainAscii cannot take the fast path, and every position before
-    // the special is a plain byte. Place a 6-byte escape so it starts
-    // exactly at buffer.len - 6, buffer.len - 5, and buffer.len - 1:
-    // the first fits without a flush, the other two must flush first
-    // or the copy runs past the fixed buffer. On a no-vector target
-    // the same test runs through the tail alone.
+    // Test `writeBufferedString` scalar-tail 6-byte escape flush guard at
+    // `buffer.len - 6` (fits), `- 5`, and `- 1` (must flush first) using non-ASCII input.
     const a = std.testing.allocator;
     const buf_len = string_buffer_size;
     var text: [8192]u8 = @splat('a');
@@ -616,10 +586,8 @@ pub fn errorResponse(alloc: std.mem.Allocator, id: std.json.Value, code: i64, me
     return aw.toOwnedSlice();
 }
 
-/// Replace invalid UTF-8 sequences with U+FFFD so hand-built Value
-/// strings always serialize as JSON strings, never as std.json byte
-/// arrays. Valid text is returned unchanged (no allocation); invalid
-/// text returns an alloc-owned slice the caller must free with `alloc`.
+/// Replace invalid UTF-8 with U+FFFD so `std.json` never encodes strings as byte arrays.
+/// Returns `s` unallocated if valid; otherwise caller frees with `alloc`.
 pub fn sanitizeString(alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
     if (std.unicode.utf8ValidateSlice(text)) return text;
     var out: std.ArrayList(u8) = .empty;
@@ -653,13 +621,8 @@ fn dupeSanitized(alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}!
     return @constCast(sanitized);
 }
 
-/// Recursively copy a JSON Value into `alloc`, owning all strings/keys, so the
-/// copy is independent of the source's lifetime. Bounded inputs only (callers
-/// that accept untrusted JSON must `exceedsDepth`-guard first: this recurses per
-/// nesting level like the serializer). Strings/keys are sanitized to valid
-/// UTF-8 (U+FFFD for invalid sequences) so copies never serialize as byte arrays.
-/// Keys that become equal by sanitizing keep the last value, like duplicate
-/// keys in parsed JSON.
+/// Deep-copy a JSON Value into `alloc` (depth-guard untrusted input with `exceedsDepth` first).
+/// Sanitizes strings/keys to valid UTF-8 (U+FFFD); colliding sanitized keys keep last value.
 pub fn deepCopy(alloc: std.mem.Allocator, val: std.json.Value) error{OutOfMemory}!std.json.Value {
     return switch (val) {
         .string => .{ .string = try dupeSanitized(alloc, val.string) },
@@ -720,17 +683,10 @@ pub fn free(alloc: std.mem.Allocator, val: std.json.Value) void {
     }
 }
 
-/// Maximum JSON nesting depth phobos accepts for stored/echoed values. Real
-/// Moonraker data (config, gcode metadata, UI settings) is shallow (< 10). The
-/// cap exists because `std.json.Stringify` recurses once per nesting level: in
-/// safe builds its 256-level nesting stack overflows (index out of bounds), in
-/// ReleaseSmall/Fast deep input overflows the thread stack. Reject over-deep
-/// values on ingest so they can never reach the serializer.
+/// Max JSON nesting depth accepted (prevents `std.json.Stringify` 256-level stack overflow on ingest).
 pub const max_value_depth = 100;
 
-/// True if `v` nests deeper than `max` levels. Recurses at most `max + 1` frames
-/// (early-out on the first over-deep branch), so the check itself can't overflow
-/// the stack on adversarial input, unlike serialization, which would.
+/// True if `v` nests deeper than `max` (recurses at most `max + 1` frames, early-out).
 pub fn exceedsDepth(v: std.json.Value, max: usize) bool {
     switch (v) {
         .array => |a| {

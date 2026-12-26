@@ -1,39 +1,15 @@
 #!/usr/bin/env bash
-# Check that a phobos database backup can be restored.
-#
-# Usage:
-#   scripts/verify-backup-restore.sh <backup-file> [expected-namespace ...]
-#
+# Verify a phobos DB backup is restorable (read-only; stdlib python3 only; no daemon/Klippy needed).
+# Usage: scripts/verify-backup-restore.sh <backup-file> [expected-namespace ...]
 # Examples:
 #   scripts/verify-backup-restore.sh "$HOME/printer_data/backup/database/backup_20260101-120000"
 #   scripts/verify-backup-restore.sh /path/to/backup moonraker history authorized_users
 #
-# Exit 0 means that the backup is good. With any other exit status, do not rely
-# on it. Without expected namespaces the script lists every namespace it finds
-# and requires at least one. Run it after every backup, after every upgrade and
-# on a schedule (see "Verification" in docs/BACKUP_RESTORE.md).
-#
-# The script needs only python3 with its standard library, and no running
-# phobos, port or Klippy. It never writes to the data directory or the backup.
-#
-# SQLite backups: the rows of the namespaces are copied into a scratch database
-# in a mktemp directory, which is removed on exit. The checks are those of
-# SqliteStore.restoreDatabase, which refuses a backup whose job_history or
-# job_totals lacks a column that phobos reads. The script also refuses a table
-# from which phobos could not copy the rows by column name.
-#
-# Archives of the file backend: the records are read one at a time and must be
-# JSON, as in FileStore.restoreDatabase. The limits are those of FileStore: 64
-# MiB per namespace, and 64 times that per archive. A damaged or hostile
-# archive is therefore refused and never loaded into memory as a whole.
-#
-# A backup without any namespace is refused, because an empty scheduled backup
-# is almost always a mistake. phobos itself still restores one: the snapshot that
-# it takes before a restore can be empty, and restoring that snapshot undoes an
-# accidental restore. To check such a snapshot, set PHOBOS_VERIFY_ALLOW_EMPTY=1.
-# The script then only warns.
-#
-# scripts/check.sh runs it in CI on generated backups of both backends.
+# Exit 0 = valid; non-zero = do not trust. Without expected namespaces, lists all found and requires >=1.
+# Mirrors SqliteStore/FileStore.restoreDatabase checks (integrity + foreign_key_check + history column checks;
+# file-backend streaming JSON validation capped at 64 MiB/namespace, 64x per archive).
+# Rejects empty backups unless PHOBOS_VERIFY_ALLOW_EMPTY=1 (downgrades to warning for empty pre-restore snapshots).
+# See "Verification" in docs/BACKUP_RESTORE.md; exercised in CI by scripts/check.sh.
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
@@ -72,9 +48,7 @@ if [[ ! -r "$backup" ]]; then
   exit 1
 fi
 
-# A backup contains the API key, JWT seeds and password hashes, and phobos
-# creates it with mode 0600. Only warn about a looser mode, because a copy on
-# another machine may need 0644.
+# Warn only on mode looser than 0600 (backups hold plaintext secrets, but off-device copies may use 0644).
 perms="$(stat -c %a "$backup" 2>/dev/null || stat -f %Lp "$backup" 2>/dev/null || echo '')"
 if [[ -n "$perms" ]]; then
   # Group/other access bits (last two octal digits) must be zero.
@@ -91,15 +65,12 @@ path = os.environ["BACKUP_FILE"]
 expected = os.environ.get("EXPECTED_NS", "").split()
 allow_empty = os.environ.get("PHOBOS_VERIFY_ALLOW_EMPTY", "") not in ("", "0")
 
-# As FileStore.max_file and max_backup in src/store/file_store.zig: 64 MiB per
-# namespace record, and 64 times that per archive. The daemon also refuses a
-# size that is exactly the limit.
+# Match FileStore.max_file (64 MiB) and max_backup (64x) in src/store/file_store.zig (exact limit rejected).
 MAX_FILE = 64 * 1024 * 1024
 MAX_BACKUP = MAX_FILE * 64
 MAGIC = b"phobos-db-backup-v1\n"
 
-# As SqliteStore.legacy_tables: the history tables of a migrated Moonraker
-# database, which the daemon creates when the live database has none.
+# Match SqliteStore.legacy_tables (migrated Moonraker history tables).
 HISTORY_TABLES = {
     "job_history": """CREATE TABLE job_history (
         job_id INTEGER PRIMARY KEY ASC,
@@ -172,9 +143,7 @@ if head == MAGIC:
             if len(payload) < byt_len:
                 fail("file-backend archive: truncated record payload")
             ns = ns_raw.decode("utf-8", "surrogateescape")
-            # As FileStore.fileName: '/', '\\' (for tools on Windows that read
-            # the same directory) and NUL can lead out of the store directory
-            # on some host, so the daemon refuses them.
+            # Match FileStore.fileName: reject '/', '\\', and NUL to prevent path traversal.
             if "/" in ns or "\\" in ns or "\x00" in ns:
                 fail(f"file-backend archive: namespace {ns!r} escapes the store dir")
             if ns in seen:
@@ -196,9 +165,7 @@ if head == MAGIC:
         print("verify-backup-restore: warning: file-backend archive holds no namespaces (empty store; restorable by the daemon, but not a usable restore point; PHOBOS_VERIFY_ALLOW_EMPTY=1 was given)", file=sys.stderr)
 else:
     kind = "sqlite"
-    # With mode=ro and immutable=1, SQLite never writes to the backup, neither
-    # for WAL recovery nor for a journal or checkpoint. Quote the path so that
-    # '?' or '#' in a file name cannot add URI parameters.
+    # mode=ro&immutable=1 prevents any WAL/journal write; quote path so '?'/'#' cannot inject URI params.
     uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro&immutable=1"
     try:
         src = sqlite3.connect(uri, uri=True)
@@ -214,10 +181,7 @@ else:
         fail(f"integrity_check failed to run: {exc}")
     if rows != ["ok"]:
         fail(f"integrity_check reported problems: {rows[:3]}")
-    # integrity_check only proves that the B-trees are intact. The daemon also
-    # runs foreign_key_check (SqliteStore.verifyIntegrityIn/verifyIntegrity) and
-    # refuses rows whose parent is missing, which a backup written with
-    # foreign_keys=OFF can hold.
+    # Run foreign_key_check too (matching SqliteStore.verifyIntegrity) to catch orphan rows from foreign_keys=OFF.
     try:
         fk_rows = src.execute("PRAGMA foreign_key_check").fetchone()
     except sqlite3.Error as exc:
@@ -227,13 +191,8 @@ else:
     cols = [r[1] for r in src.execute("PRAGMA table_info(namespace_store)")]
     if cols != ["namespace", "key", "value"]:
         fail(f"namespace_store shape mismatch (columns {cols!r}); current phobos would refuse this restore")
-    # As the column checks of SqliteStore.restoreDatabase. A backup with a
-    # history table must have every column the daemon reads, and must supply
-    # each NOT NULL column without a default. instance_id is
-    # required even though some migrated live tables default it, so that a
-    # verified backup also restores into a database without that default. A
-    # generated instance_id is refused: the daemon's INSERT names the column
-    # and SQLite rejects writes to generated columns.
+    # Match SqliteStore.restoreDatabase column checks: require all read columns, all non-default NOT NULL columns,
+    # and non-generated `instance_id` (INSERT names it explicitly, which fails on generated columns or tables lacking default).
     history = {}
     with contextlib.closing(sqlite3.connect(":memory:")) as schema_db:
         for table, create in HISTORY_TABLES.items():
@@ -258,16 +217,10 @@ else:
     if not namespaces:
         print("verify-backup-restore: warning: backup contains no namespaces (empty store; restorable by the daemon, but not a usable restore point; PHOBOS_VERIFY_ALLOW_EMPTY=1 was given)", file=sys.stderr)
     expected_count = src.execute("SELECT COUNT(*) FROM namespace_store").fetchone()[0]
-    # Restore into a scratch database as the daemon does: attach the backup
-    # read-only and copy namespace_store in one transaction. The scratch
-    # database is a file, so a large backup need not fit into memory.
+    # Mirror daemon restore into a file-backed scratch DB (no full-DB RAM requirement) in one transaction.
     try:
         with tempfile.TemporaryDirectory(prefix="phobos-verify-") as td:
-            # isolation_level=None is autocommit. Otherwise the INSERTs below
-            # would leave a transaction open, and the BEGIN for the namespaces
-            # would fail. ATTACH only parses the file: URI below as a URI when
-            # the main connection has uri=True (SQLITE_OPEN_URI), or when the
-            # library was built with SQLITE_USE_URI.
+            # isolation_level=None avoids implicit open tx before BEGIN; uri=True enables file: URI in ATTACH.
             scratch = sqlite3.connect(
                 "file:" + urllib.parse.quote(os.path.join(td, "scratch.db")),
                 uri=True, isolation_level=None)
@@ -276,8 +229,7 @@ else:
                     "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
                     " value record NOT NULL, PRIMARY KEY (namespace, key))")
                 scratch.execute("ATTACH DATABASE ? AS backup", (uri,))
-                # Copy the history tables by column name, as the daemon does, so
-                # that rows it cannot insert fail here and not in an emergency.
+                # Copy history tables by column name to catch insert errors before an emergency.
                 for table, columns in history.items():
                     scratch.execute(HISTORY_TABLES[table])
                     cols = ", ".join(f'"{c}"' for c in columns)

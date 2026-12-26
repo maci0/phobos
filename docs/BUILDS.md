@@ -1,108 +1,56 @@
 # Linux build profiles
 
-`scripts/build-release.sh` builds static musl binaries with Zig 0.17.1 and
-`ReleaseFast`. The published v0.2.2 files used `ReleaseSmall`. You can still choose
-`ReleaseSmall` in a direct Zig build when a small file matters more than speed.
+`scripts/build-release.sh` builds static musl binaries with Zig 0.17.1 and `ReleaseFast` (v0.2.2 used `ReleaseSmall`, still selectable in direct Zig builds when size beats speed).
 
-SQLite and libc are inside the executable. It needs no glibc, no musl library and no
-dynamic loader on the host. Whether a particular printer can run it still depends on the
-CPU instructions, the execution mode and interfaces of the Linux kernel, the
-configuration, and the device permissions.
+SQLite and libc are linked statically (no host glibc, musl, or dynamic loader required). Runtime compatibility still depends on CPU ISA, Linux kernel execution mode/interfaces, config, and device permissions.
 
 ## Profiles and minimum CPU features
 
 | Profile | Zig target | Zig CPU | Minimum CPU and floating point |
 | --- | --- | --- | --- |
-| `armv6-hardfp` | `arm-linux-musleabihf` | `arm1176jzf_s` | ARM1176JZF-S class ARMv6 with VFPv2; hardware floating-point arguments |
-| `armv7-soft` | `arm-linux-musleabi` | `generic+has_v7+aclass+soft_float` | ARMv7-A; software floating-point operations and integer-register arguments; no FPU requirement for phobos |
-| `armv7-softfp-c` | `arm-linux-musleabi` | `generic+has_v7+aclass+vfp3` | ARMv7-A with VFPv3-D32; C uses hardware floating point with integer-register arguments, while Zig retains software helpers |
-| `armv7-hardfp` | `arm-linux-musleabihf` | `generic+has_v7+aclass+vfp3d16` | ARMv7-A with VFPv3-D16; hardware floating-point arguments; no NEON requirement |
-| `cortex-a7-hardfp` | `arm-linux-musleabihf` | `cortex_a7` | Cortex-A7 CPU features, including NEON and VFPv4; current Forge-X build profile |
-| `aarch64` | `aarch64-linux-musl` | `baseline` | Baseline AArch64 with floating point and Advanced SIMD |
-| `x86_64` | `x86_64-linux-musl` | `baseline` | Baseline x86-64, including SSE2 |
-| `ad5x-mipsel` | `mipsel-linux-musleabihf` | `mips32r5+fp64+nan2008` | Little-endian MIPS32r5, o32 hard float, 64-bit FPU registers and NaN2008; experimental AD5X profile |
+| `armv6-hardfp` | `arm-linux-musleabihf` | `arm1176jzf_s` | ARM1176JZF-S ARMv6 + VFPv2; hardware FP args |
+| `armv7-soft` | `arm-linux-musleabi` | `generic+has_v7+aclass+soft_float` | ARMv7-A; software FP, integer-register args; no FPU needed |
+| `armv7-softfp-c` | `arm-linux-musleabi` | `generic+has_v7+aclass+vfp3` | ARMv7-A + VFPv3-D32; C uses hardware FP w/ integer args, Zig uses soft helpers |
+| `armv7-hardfp` | `arm-linux-musleabihf` | `generic+has_v7+aclass+vfp3d16` | ARMv7-A + VFPv3-D16; hardware FP args; no NEON |
+| `cortex-a7-hardfp` | `arm-linux-musleabihf` | `cortex_a7` | Cortex-A7 (NEON + VFPv4); Forge-X profile |
+| `aarch64` | `aarch64-linux-musl` | `baseline` | Baseline AArch64 (FP + Advanced SIMD) |
+| `x86_64` | `x86_64-linux-musl` | `baseline` | Baseline x86-64 (SSE2) |
+| `ad5x-mipsel` | `mipsel-linux-musleabihf` | `mips32r5+fp64+nan2008` | Little-endian MIPS32r5, o32 hard float, FP64, NaN2008; experimental AD5X |
 
-The generic ARMv7 profiles select the instruction set (`has_v7`) and the Application
-profile (`aclass`) separately. The `v7a` feature of Zig 0.17 also adds NEON and VFPv3-D32,
-which the software and D16 profiles do not require.
+Generic ARMv7 profiles set `has_v7` and `aclass` separately because Zig 0.17's `v7a` implies NEON and VFPv3-D32.
 
-The ARM32 profiles need a Linux kernel that can run 32-bit ARM programs. The hardware
-floating-point profiles also need kernel support for the FPU context. An AArch64 binary
-needs an AArch64 kernel. A 64-bit kernel runs an ARM32 binary only when the CPU and the
-kernel enable AArch32. Whether the distribution calls itself `armel` or `armhf` makes no
-difference to these static executables.
+ARM32 binaries require a 32-bit-capable Linux kernel (64-bit kernels need CPU/kernel AArch32 support); hardfp also requires kernel FPU context support. AArch64 requires a 64-bit kernel. Distro `armel` vs `armhf` naming does not matter for static binaries.
 
-This table does not promise a minimum kernel version. The build checks the ELF format and
-the target. It does not run foreign binaries, and it does not prove that a board has every
-optional kernel interface. Measurements on real hardware, with their exact kernels, are in
-[PERFORMANCE.md](PERFORMANCE.md).
+No minimum kernel version is guaranteed; release validation checks ELF/ABI only and does not execute foreign binaries or verify optional kernel interfaces. Real-hardware measurements with kernel versions: [PERFORMANCE.md](PERFORMANCE.md).
 
 ### What was verified
 
-For v0.2.3, all seven release files passed the ELF, ABI, static-link and checksum checks.
-CI ran the complete test suites and the smoke checks of the release files on native x86-64
-and AArch64. All five ARM32 files ran inside the Forge-X 1.4.2 chroot with real Klippy,
-full subscriptions to 262 objects, private Fluidd database keys, directory capacity,
-history, and temperature stores that advanced. Separate C/Zig floating-point probes passed
-for all five. The Cortex-A7 file was installed on the printer.
-[Verification](perf/optimization-20261023/verification.json) records the hashes of the
-files and what each check covers.
-
-The Cortex-A7 and x86-64 files of v0.15.0 were [compared with Moonraker](PERFORMANCE.md) on a
-printer and in a virtual machine on 2026-12-26. Other printer models are not certified.
-
-For v0.2.1, all five ARM32 files passed the following checks inside the Forge-X 1.4.2 chroot
-on Cortex-A7 with Linux 5.4.61: startup, object queries to real Klippy, comparisons of
-SQLite history and floating-point values on a copied database, and directory statistics.
-The [smoke record](perf/arm32-smoke-v0.2.1.json) has the exact hashes. The ARMv6 file ran on
-ARMv7 there, which does not certify it on native ARMv6 hardware. The v0.2.1 AArch64 file was
-built and its ELF format checked, but it was not run. The native AArch64 CI of today is a
-separate check and not a test on a printer.
+- **v0.2.3**: all 7 profiles passed ELF/ABI/static/checksum checks; native CI ran full suites + smoke tests on x86-64 and AArch64; all 5 ARM32 binaries ran inside Forge-X 1.4.2 chroot with real Klippy (262-object subscriptions, private Fluidd DB keys, dir capacity, history, advancing temperature stores) plus C/Zig FP probes; Cortex-A7 installed on printer ([verification.json](perf/optimization-20261023/verification.json)).
+- **v0.15.0**: Cortex-A7 and x86-64 benchmarked vs Moonraker on printer and VM on 2026-12-26 ([PERFORMANCE.md](PERFORMANCE.md)). Other models uncertified.
+- **v0.2.1**: all 5 ARM32 binaries passed Forge-X 1.4.2 chroot smoke tests on Cortex-A7 / Linux 5.4.61 (startup, Klippy queries, SQLite history/FP checks, dir stats; [arm32-smoke-v0.2.1.json](perf/arm32-smoke-v0.2.1.json)). Running ARMv6 on ARMv7 does not certify native ARMv6; v0.2.1 AArch64 was ELF-checked only (native AArch64 CI is not a printer test).
 
 ## Soft, softfp and hardfp
 
-Soft and softfp use the ARM base calling convention, in which floating-point arguments
-travel through integer registers. Hardfp uses VFP registers for them and is a different
-ABI. Because the executable is static, its ABI does not depend on the libraries of the
-installed distribution.
+Soft and softfp pass FP args in integer registers (base ABI); hardfp uses VFP registers. Static linkage decouples binary ABI from distro libraries.
 
-`-Dsoftfp=true` is an option for the C code only. It passes `-mfloat-abi=softfp` to SQLite,
-to both C shims of phobos, and to the local-time C test fixture. It accepts only
-little-endian `arm-linux-musleabi` with VFPv3-D32 and rejects `soft_float`. It does not
-change how Zig compiles floating-point code: with the pinned compiler, Zig arithmetic for
-`musleabi` still calls software helpers such as `__aeabi_dadd`, while the same arithmetic
-in C uses VFP instructions.
+`-Dsoftfp=true` applies to C code only (SQLite, both C shims, local-time C test fixture), passing `-mfloat-abi=softfp`. Accepts only little-endian `arm-linux-musleabi` with VFPv3-D32 and rejects `soft_float`. Zig code on `musleabi` still calls software helpers (`__aeabi_dadd`) while C uses VFP instructions (`VMOV`/`VADD.F64`).
 
-The name `armv7-softfp-c` describes this mixture. It does not promise that every
-floating-point operation uses the hardware, or that this profile is faster than the others.
-The profile is built without full LTO. With Zig 0.17, full LTO moves the floating-point
-arguments of C calls to VFP registers while the Zig callers keep the base calling
-convention. The other release profiles use full LTO.
+`armv7-softfp-c` disables full LTO because Zig 0.17 full LTO moves C FP args to VFP registers while Zig callers keep base ABI; all other release profiles use full LTO.
 
-For example, `double add(double a, double b) { return a + b; }` compiled with these C flags
-gives `VMOV` from integer registers, `VADD.F64`, and `VMOV` back:
+Example C verification:
 
 ```sh
 zig cc -target arm-linux-musleabi -mcpu=generic+has_v7+aclass+vfp3 \
   -mfloat-abi=softfp -O2 -S float_probe.c -o float_probe.s
 ```
 
-Without the explicit softfp flag, the tested C code used software helpers. The name of a CPU
-feature alone does not tell you the floating-point mode. Use `armv7-soft` if the host has no
-FPU. Use `armv7-hardfp` as the generic hardware profile, which needs only D16.
+Without `-mfloat-abi=softfp`, C emitted software helpers. Use `armv7-soft` without an FPU, or `armv7-hardfp` (needs only D16) as generic hardware profile.
 
 ## Build and validate artifacts
 
-You need a checkout, Zig 0.17.1, Bash, GNU `readelf` (binutils), and `sha256sum` (GNU
-coreutils) or BSD `shasum -a 256`. The helper finds the checkout through `build.zig.zon` and
-takes the version in the file names from there.
+Requires Zig 0.17.1, Bash, GNU `readelf` (binutils), and `sha256sum` (or BSD `shasum -a 256`). Version comes from `build.zig.zon`.
 
-On macOS, install binutils first, for example with `brew install binutils`, because there is
-no replacement for `readelf`. The helper also finds the names that Homebrew uses
-(`gtimeout`, `grealpath`, `greadelf`), so you do not have to add `gnubin` to `PATH`. Without
-`timeout` the builds run without a time limit, and the helper warns about it. `realpath -m`
-exists only in the GNU version. Without it the helper creates the output directory and
-resolves it, or starts from `$PWD` when there is no `realpath` or `grealpath`.
+On macOS, install binutils (`brew install binutils`) for `readelf`; the script auto-detects Homebrew `gtimeout`/`grealpath`/`greadelf` (warns and runs unbounded if `timeout` is missing; falls back cleanly without GNU `realpath -m`).
 
 ```sh
 ZIG=/path/to/zig scripts/build-release.sh
@@ -110,155 +58,80 @@ ZIG=/path/to/zig scripts/build-release.sh armv7-soft armv7-softfp-c aarch64
 scripts/build-release.sh --verify-only
 ```
 
-The output goes to `.scratch/release-v<version>/`. Each profile has its own install prefix
-and build log under `profiles/<profile>/`. `--output DIR` chooses another place, which must
-be below the ignored `.scratch/` directory of this checkout.
+Writes to `.scratch/release-v<version>/` (`--output DIR` must stay under `.scratch/`), isolating per-profile prefixes/logs in `profiles/<profile>/`. Verifies ELF32/64, machine, static linkage, ARM FP ABI/FPU and MIPS ISA/FP ABI, emits ELF reports, `profiles.tsv`, `SHA256SUMS`, and verifies checksums (partial builds rewrite manifests for the selection). `--verify-only` re-checks without compiling, running, or requiring `timeout`.
 
-The helper checks ELF32 or ELF64, the machine type, static linkage, the ARM floating-point
-argument ABI and FPU requirements, and the MIPS instruction set and floating-point ABI of the
-AD5X build. It writes ELF reports, `profiles.tsv` and `SHA256SUMS`, and then checks every
-selected checksum. A build of selected profiles replaces the manifest with one for that
-selection.
+Env: `BUILD_JOBS` (default: all cores), `BUILD_TIMEOUT_SECONDS` (default: 600). Never publishes, deploys, runs QEMU, starts a server, or touches `zig-out/bin/phobos`.
 
-`--verify-only` repeats these checks and leaves the manifest as it is. It compiles and runs
-nothing, so it does not look for `timeout`.
-
-`BUILD_JOBS` limits the number of parallel compiler jobs. Without it, Zig uses all cores.
-`BUILD_TIMEOUT_SECONDS` limits each build (default 600 seconds). The helper does not publish
-or deploy anything, does not run QEMU, and starts no server. It does not change
-`zig-out/bin/phobos`.
-
-The file names follow the profile:
-
-| Profile | Asset name (`<version>` comes from `build.zig.zon`) |
+| Profile | Asset name (`<version>` from `build.zig.zon`) |
 | --- | --- |
 | `armv6-hardfp` | `phobos-v<version>-armv6-linux-musleabihf` |
 | `armv7-soft` | `phobos-v<version>-armv7-linux-musleabi-soft` |
 | `armv7-softfp-c` | `phobos-v<version>-armv7-linux-musleabi-softfp-c` |
 | `armv7-hardfp` | `phobos-v<version>-armv7-linux-musleabihf` |
-| `cortex-a7-hardfp` | `phobos-v<version>-arm-linux-musleabihf` (retained legacy filename) |
+| `cortex-a7-hardfp` | `phobos-v<version>-arm-linux-musleabihf` (legacy name) |
 | `aarch64` | `phobos-v<version>-aarch64-linux-musl` |
 | `x86_64` | `phobos-v<version>-x86_64-linux-musl` |
 | `ad5x-mipsel` | `phobos-v<version>-mipsel-linux-musleabihf` |
 
-The direct Cortex-A7 build is:
+Direct builds & option tests:
 
 ```sh
+# Cortex-A7
 zig build --seed=0 --cache-dir .scratch/zig-cache -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 \
   -Doptimize=ReleaseFast --prefix .scratch/cortex-a7
-```
 
-The mixed C softfp build needs the extra option:
-
-```sh
+# Mixed C softfp
 zig build --seed=0 --cache-dir .scratch/zig-cache -Dtarget=arm-linux-musleabi -Dcpu=generic+has_v7+aclass+vfp3 \
   -Dsoftfp=true -Doptimize=ReleaseFast --prefix .scratch/armv7-softfp-c
-```
 
-The checks of the build options have their own unit tests and bounded fuzz tests:
-
-```sh
+# Build-option unit + fuzz tests
 zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target native-native-musl build.zig
-```
 
-There is also an optional probe that tests floating-point calls on real hardware. It uses
-the same C flags and the same LTO rules as phobos. It compares four C `double` return values
-and one call with a floating-point argument and result with the values that Zig sees. Build
-it for the target:
-
-```sh
+# Optional C/Zig FP ABI hardware probe (same C flags/LTO as phobos; checks 4 double returns + 1 FP arg/return)
 zig build --seed=0 --cache-dir .scratch/zig-cache float-abi-probe -Dtarget=arm-linux-musleabi \
   -Dcpu=generic+has_v7+aclass+vfp3 -Dsoftfp=true \
   -Doptimize=ReleaseFast --prefix .scratch/armv7-softfp-c
 ```
 
-Copy `.scratch/armv7-softfp-c/bin/float-abi-probe` to matching ARM hardware and run it there
-without arguments. Do not run this ARM executable on the build host. Exit status 0 and
-matching hex pairs mean that all five checks passed.
-
-The build step never runs the probe, and a normal build of phobos does not build or install
-it.
+Run `.scratch/armv7-softfp-c/bin/float-abi-probe` only on matching target hardware (never build host); exit 0 + matching hex pairs = pass. Not built or run by default builds.
 
 ## AD5X MIPS
 
-The `ad5x-mipsel` profile has the same ELF ABI attributes as the BusyBox binary in the
-official [Z-Mod 1.7.4 AD5X archive](https://github.com/ghzserg/zmod/releases/tag/1.7.4). It
-needs MIPS32r5, little-endian o32, NaN2008 and FP64 hard float, and no MSA or other
-extension. phobos is a static musl binary and does not use the loader of the archive,
-`/lib/ld-linux-mipsn8.so.1`. A generic MIPS32r2 build or one with legacy NaN is not this
-profile. `file` and the ELF header call this family MIPS32r2. `readelf -A` shows the stricter
-MIPS32r5 requirement in the MIPS ABI attributes.
+`ad5x-mipsel` matches BusyBox ELF ABI attributes in [Z-Mod 1.7.4 AD5X](https://github.com/ghzserg/zmod/releases/tag/1.7.4): little-endian MIPS32r5, o32, NaN2008, FP64 hard float, no MSA/extensions. Static musl (ignores `/lib/ld-linux-mipsn8.so.1`). Generic MIPS32r2 or legacy NaN does not match (`file`/ELF header report MIPS32r2; `readelf -A` shows MIPS32r5). Added in unpublished v0.4.0; first released in v0.4.1.
 
 ```sh
 scripts/build-release.sh --output .scratch/ad5x-build ad5x-mipsel
 scripts/build-release.sh --verify-only --output .scratch/ad5x-build ad5x-mipsel
-```
 
-The file name ends in `mipsel-linux-musleabihf`. The profile was added in v0.4.0, which was
-never published. v0.4.1 is the first release with a MIPS file next to the other profiles. A
-build from source takes the version in its file name from `build.zig.zon`. The direct build
-is:
-
-```sh
+# Direct Zig build
 zig build --seed=0 --cache-dir .scratch/zig-cache -Dtarget=mipsel-linux-musleabihf -Dcpu=mips32r5+fp64+nan2008 \
   -Doptimize=ReleaseFast --prefix .scratch/ad5x-mips
 ```
 
-The helper checks the byte order, the o32 and NaN2008 flags, the MIPS32r5 instruction set,
-the FP64 hard-float attributes, the absence of extensions, static linkage, and the checksum
-of the finished file. Regression tests build real ELF files with a wrong byte order, NaN
-mode, floating-point ABI, instruction set or MSA requirement, and the helper must reject
-them. The serial code that all builds share uses the baud bits of Linux, because `termios` on
-MIPS has no speed fields.
+Validates endianness, o32/NaN2008, MIPS32r5, FP64 hard float, absence of extensions, static linkage, and checksum; regression tests verify malformed ELFs (wrong endianness/NaN/FP ABI/ISA/MSA) are rejected. Shared serial code uses Linux baud bits because MIPS `termios` lacks speed fields.
 
-These checks cover the build and the ABI. They do not certify the AD5X hardware. You can build
-the C/Zig floating-point probe with the same target and CPU arguments, but it must run on
-matching hardware before anyone can say that the ABI works there. The print macros and
-integration gaps of Z-Mod are described in the
-[README](../README.md#try-on-a-z-mod-ad5m-printer). A MIPS binary does not add a compatibility
-profile for Z-Mod. These commands do not install phobos on an AD5X or switch a printer over to
-it.
+Build/ABI checks do not certify AD5X hardware; `float-abi-probe` must pass on hardware first. Z-Mod gaps: [README](../README.md#try-on-a-z-mod-ad5m-printer). A MIPS build adds no Z-Mod profile and installs nothing.
 
 ## Board examples
 
-The table maps processor families to profiles that you can try. It is not a list of
-compatible printers and does not recommend an installation.
+Candidate profiles by CPU family (not a compatibility guarantee or recommendation):
 
-| Host family | Candidate profile and kernel condition |
+| Host family | Candidate profile & kernel condition |
 | --- | --- |
-| Raspberry Pi 1, original Zero and Zero W (ARM1176JZF-S) | `armv6-hardfp` with a 32-bit ARM kernel and VFP support |
-| Early Raspberry Pi 2 (Cortex-A7) | `cortex-a7-hardfp` or `armv7-hardfp` with a 32-bit ARM kernel |
-| Later Pi 2, Pi 3 and Zero 2 W (Cortex-A53 family) | `aarch64` with a 64-bit kernel; `armv7-hardfp` when AArch32 execution is enabled |
-| Pi 4 and Pi 5 (Cortex-A72 and Cortex-A76) | `aarch64` with a 64-bit kernel |
-| BIGTREETECH CB1 / CB1 eMMC (Allwinner H616, Cortex-A53) | `aarch64` with a 64-bit kernel; check the installed kernel and board image |
-| x86-64 Linux hosts | `x86_64` |
-| FlashForge AD5X with Z-Mod | `ad5x-mipsel`; experimental build, hardware/kernel execution and firmware integration unverified |
+| Raspberry Pi 1, Zero, Zero W (ARM1176JZF-S) | `armv6-hardfp` (32-bit ARM kernel + VFP) |
+| Early Raspberry Pi 2 (Cortex-A7) | `cortex-a7-hardfp` or `armv7-hardfp` (32-bit ARM kernel) |
+| Later Pi 2, Pi 3, Zero 2 W (Cortex-A53) | `aarch64` (64-bit kernel) or `armv7-hardfp` (AArch32 enabled) |
+| Pi 4, Pi 5 (Cortex-A72 / Cortex-A76) | `aarch64` (64-bit kernel) |
+| BIGTREETECH CB1 / CB1 eMMC (Allwinner H616, Cortex-A53) | `aarch64` (64-bit kernel; verify board image) |
+| x86-64 Linux | `x86_64` |
+| FlashForge AD5X + Z-Mod | `ad5x-mipsel` (experimental; hardware/kernel/firmware unverified) |
 
-The processors are taken from the
-[Raspberry Pi processor documentation](https://www.raspberrypi.com/documentation/computers/processors.html)
-and [BIGTREETECH's CB1 specifications](https://github.com/bigtreetech/docs/blob/master/docs/CB1.md).
-The [Klipper FAQ](https://www.klipper3d.org/FAQ.html#can-i-run-klipper-on-something-other-than-a-raspberry-pi-3)
-recommends Zero 2 W and Pi 3/4/5. It advises against Pi 1, Pi 2 and the original Zero, because
-they are too slow and prints can stall. Klipper also needs double-precision floating-point
-hardware on low-end hosts. A phobos build with software floating point does not change what
-Klipper needs.
+Sources: [Raspberry Pi processors](https://www.raspberrypi.com/documentation/computers/processors.html), [BIGTREETECH CB1](https://github.com/bigtreetech/docs/blob/master/docs/CB1.md). [Klipper FAQ](https://www.klipper3d.org/FAQ.html#can-i-run-klipper-on-something-other-than-a-raspberry-pi-3) recommends Zero 2 W and Pi 3/4/5, advising against Pi 1/2/original Zero (too slow) and noting Klipper needs hardware double-precision FP on low-end hosts (a soft-float phobos does not change Klipper's requirement).
 
 ## Moonraker ZIP packages
 
-`tools/release/prepare.py` also puts each verified binary in a ZIP file for the native update
-manager. Its name is `phobos-<target-suffix>.zip` and does not contain the version. For the
-Adventurer 5M (Cortex-A7) it is `phobos-arm-linux-musleabihf.zip`. The version is in the
-release URL and in `release_info.json`, and not in the name of the installed executable.
+`tools/release/prepare.py` wraps each verified binary into an unversioned `phobos-<target-suffix>.zip` (AD5M: `phobos-arm-linux-musleabihf.zip`) for native update manager. Version lives in the release URL and `release_info.json`, not the executable name.
 
-The archive has no subdirectories. It contains `phobos` (0755), `release_info.json`,
-`.version`, and `LICENSE`. `release_info.json` has the fields `project_owner`, `project_name`,
-`version`, and `asset_name`. phobos uses `asset_name` to pick the same architecture at the next
-update. The bytes of the binary are the same as in the raw file. ZIP timestamps and permissions
-are fixed, and the combined SHA256SUMS covers the raw files and the ZIP files.
+Flat archive containing `phobos` (`0755`, byte-identical to raw binary), `release_info.json` (`project_owner`, `project_name`, `version`, `asset_name` — used to preserve arch on updates), `.version`, and `LICENSE`, with fixed timestamps/permissions. Combined `SHA256SUMS` covers raw binaries and ZIPs.
 
-Unpack the verified ZIP into a directory of its own, such as `/data/phobos`. Never use `/data`
-itself, because Moonraker replaces the configured application directory during a ZIP update. The
-optional updater entry for Forge-X uses that directory and an explicit asset name. Making
-phobos the API server is a separate step. The
-[Forge-X installation guide](../README.md#run-on-a-forge-x-printer) shows how to start the
-installed binary inside the chroot and how to enable its boot service.
+Unpack into a dedicated directory (e.g. `/data/phobos`, never `/data`, since Moonraker replaces the configured app directory on ZIP updates). Starting and boot integration are separate steps ([Forge-X installation guide](../README.md#run-on-a-forge-x-printer)).

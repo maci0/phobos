@@ -72,11 +72,8 @@ pub const Sensor = struct {
     metadata: ?*sensor_config.Metadata = null,
 
     pub fn init(alloc: std.mem.Allocator, sensor_id: []const u8, cfg: SensorConfig) !Sensor {
-        // store_size bounds each history ring; zero would silently drop every
-        // sample (sampleHistory skips empty buffers) while measurements pile
-        // up unbounded in the other maps. Config entry rejects negatives the
-        // same way; direct callers get the same rule here. The ceiling stops
-        // a typo'd huge value pre-allocating gigabytes per parameter ring.
+        // Enforce positive, bounded `store_size`: 0 would drop samples while
+        // other maps grow; the ceiling prevents huge per-ring pre-allocations.
         if (cfg.store_size == 0 or cfg.store_size > max_store_size) return error.InvalidConfig;
         const metadata = if (cfg.config) |parser| try sensor_config.Metadata.create(alloc, parser, cfg.section orelse return error.InvalidConfig) else null;
         errdefer if (metadata) |m| m.destroy(alloc);
@@ -374,12 +371,9 @@ pub const SensorCtx = struct {
         if (!self.sensors.contains(sensor_id) and self.sensors.count() >= max_sensors) return error.ServiceUnavailable;
         var s = try Sensor.init(self.gpa, sensor_id, cfg);
         errdefer s.deinit(self.gpa);
-        // Replacing a sensor supersedes its prior history fields: drop the
-        // replaced sensor's fields (same id) before registering the new
-        // set, so re-registration cannot collide (DuplicateField) and
-        // stale fields cannot accumulate. On registration failure the
-        // errdefer drops the new fields; the prior sensor in the map stays
-        // (publish happens below).
+        // Drop prior sensor's history fields before registering replacements to
+        // avoid `DuplicateField`/stale fields (errdefer drops new on failure,
+        // preserving prior map entry).
         const history = self.history_ctx;
         var saved_fields: std.ArrayList(@import("history.zig").AuxField) = .empty;
         defer saved_fields.deinit(self.gpa);
@@ -432,16 +426,10 @@ pub const SensorCtx = struct {
         return self.sensors.getPtr(s.id).?;
     }
 
-    /// Feed an inbound MQTT message to every sensor subscribed to `topic`.
-    ///
-    /// With a `state_response_template`, the payload is rendered and each
-    /// `set_result(name, value)` records a measurement. Without one, each
-    /// numeric field of a JSON object payload becomes a measurement. Successful
-    /// messages replace the previous readings; sampling and notifications wait
-    /// for the timer tick.
-    ///
-    /// MUST be called under the Core lock; the MQTT
-    /// reader path wraps it via `core.run`.
+    /// Feed inbound MQTT message to sensors on `topic` (MUST hold Core; MQTT
+    /// reader wraps via `core.run`). Renders `state_response_template` via
+    /// `set_result(name, value)`, or reads numeric JSON fields when absent;
+    /// replaces readings immediately (sampling/notify wait for timer tick).
     pub fn ingestMqttMessage(self: *SensorCtx, topic: []const u8, payload: []const u8, a: std.mem.Allocator) void {
         var it = self.sensors.iterator();
         while (it.next()) |entry| {

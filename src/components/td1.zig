@@ -1,18 +1,11 @@
-//! machine.td1.* API component: Moonraker-compatible TD-1 filament sensor support.
+//! machine.td1.* component (mirrors `td1.py`):
+//!   GET  /machine/td1/data   → machine.td1.data
+//!   POST /machine/td1/reboot → machine.td1.reboot (TD-1 protocol, never host reboot)
 //!
-//! Mirrors the endpoints registered in
-//! `vendor/moonraker/moonraker/components/td1.py`:
-//!
-//!   GET  /machine/td1/data   (machine.td1.data)
-//!   POST /machine/td1/reboot (machine.td1.reboot)
-//!
-//! The TD-1 is a USB serial device (VID=0xE4B2, PID=0x0045) that reports
-//! filament TD (transmission distance) and color data. A background thread
-//! discovers ttys every five seconds and owns one persistent serial reader per
-//! device. Readers retrieve errors.txt before exposing nullable readings and
-//! record CSV updates under Core. Device reboot uses the TD-1 settings protocol,
-//! never host reboot commands. Every reader is stopped and joined on removal.
-//! Protocol tests use pseudo-terminals; physical device timing is unverified.
+//! USB serial sensor (VID=0xE4B2, PID=0x0045) reporting filament TD/color.
+//! Background thread polls ttys every 5 s and owns one joined serial reader per
+//! device (reads `errors.txt`, records CSV updates under Core). Tested with PTYs;
+//! physical device timing unverified.
 
 const std = @import("std");
 const sortedKeys = @import("power.zig").sortedKeys;
@@ -136,13 +129,10 @@ fn readTd1Ids(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8, name: 
     return null;
 }
 
-/// Enumerate TD-1 serial devices by scanning `tty_root` (e.g. /sys/class/tty)
-/// for ttys whose USB device matches the TD-1 vid/pid and has a serial number.
-/// Only USB tty names are probed: every scan would otherwise open several
-/// attribute paths for each of the kernel's 64 virtual consoles.
-/// Device paths are formed as `<dev_prefix>/<tty-name>` (e.g. /dev/ttyACM0).
-/// A failure to look (out of descriptors or memory) is an error, so that it
-/// cannot pass for unplugged devices.
+/// Scan `tty_root` (`/sys/class/tty`) for USB ttys matching TD-1 VID/PID with
+/// a serial number, forming `<dev_prefix>/<tty-name>`. Probes USB tty names
+/// only (skips virtual consoles); propagates FD/OOM errors rather than treating
+/// them as unplugged devices.
 pub fn findTd1Devices(io: std.Io, arena: std.mem.Allocator, tty_root: []const u8, dev_prefix: []const u8) ![]Td1Device {
     var list: std.ArrayList(Td1Device) = .empty;
     var dir = Dir.cwd().openDir(io, tty_root, .{ .iterate = true }) catch |err| switch (err) {

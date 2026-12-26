@@ -1,8 +1,6 @@
-//! TCP listener over `std.Io.net`, running on the `std.Io.Threaded` backend.
-//! Owns the accept loop and starts a task per connection. Socket I/O uses
-//! `std.Io`; TCP options and SO_REUSEADDR use typed libc because `std.Io.net`
-//! has no socket-option setter for them, and its `reuse_address` would also set
-//! SO_REUSEPORT, letting a second daemon bind the same port.
+//! TCP listener over `std.Io.net` / `std.Io.Threaded` (accept loop + per-connection tasks).
+//! Uses typed libc for `SO_REUSEADDR` and TCP options (`std.Io.net` lacks option setters, and
+//! `reuse_address` also sets `SO_REUSEPORT`, allowing two daemons on one port).
 
 const std = @import("std");
 const Io = std.Io;
@@ -23,10 +21,8 @@ const accept_retry_delay: Io.Duration = .fromSeconds(1);
 
 pub const ListenError = error{ SocketFailed, SocketOptionFailed, AddressInUse, AccessDenied, AddressUnavailable, Unexpected };
 
-/// A TCP listening socket with SO_REUSEADDR but not SO_REUSEPORT, like
-/// Moonraker's. std's `reuse_address` sets both, which lets a second daemon
-/// bind the same port and share the database, and std has no option for
-/// SO_REUSEADDR alone.
+/// Bind TCP socket with `SO_REUSEADDR` only (not `SO_REUSEPORT`, matching Moonraker;
+/// stdlib `reuse_address` sets both and would let a second daemon share the DB).
 fn listenExclusive(address: net.IpAddress) ListenError!net.Socket {
     const family: c_uint = switch (address) {
         .ip4 => std.c.AF.INET,
@@ -69,10 +65,8 @@ fn listenExclusive(address: net.IpAddress) ListenError!net.Socket {
     return .{ .handle = fd, .address = bound };
 }
 
-/// How long sent data may stay unacknowledged, or wait on a closed receive
-/// window, before the kernel drops the connection. HTTP response writes have no
-/// deadline of their own, so this frees the handler of a peer that stops
-/// reading or vanishes. A slow reader that makes progress is unaffected.
+/// Max time sent data may stay unacknowledged before kernel drops the peer (frees HTTP
+/// handlers stalled on dead/non-reading peers without affecting slow active readers).
 const stalled_peer_timeout_ms: c_uint = 60_000;
 
 fn setTcpOptions(socket: net.Socket, stalled_ms: c_uint) error{SocketOptionFailed}!void {
@@ -86,9 +80,8 @@ fn setTcpOptions(socket: net.Socket, stalled_ms: c_uint) error{SocketOptionFaile
     }
 }
 
-/// The connections on reserved handlers, oldest first. A new one replaces the
-/// oldest, so peers that send no request cannot keep the handlers. An emergency
-/// stop that was read is carried out even when its connection is dropped.
+/// Connections on emergency-stop reserve slots (oldest evicted on arrival; already-read
+/// emergency stops still complete even if dropped).
 const Reserve = struct {
     mutex: Io.Mutex = .init,
     streams: [Listener.reserved_conns]net.Stream = undefined,
@@ -130,9 +123,8 @@ pub const Listener = struct {
     /// Serves connections accepted while `max_concurrent_conns` are open, so an
     /// emergency stop does not wait for one of them to close. It must end soon.
     reserve_handler: ?CtxHandler = null,
-    /// Called when the accept loop ends, before the live connections are
-    /// canceled. A handler sees a cancellation once, so one that spent it on a
-    /// request needs another sign not to wait for the next request.
+    /// Invoked when the accept loop exits, before canceling live connections (gives handlers
+    /// that already consumed a request cancellation a signal not to await another request).
     on_stop: ?*const fn (ctx: *anyopaque) void = null,
     /// Called when connections are still open `join_limit` after a shutdown.
     /// Not canceled when they close meanwhile.
@@ -156,22 +148,15 @@ pub const Listener = struct {
         return self.server.socket.address.getPort();
     }
 
-    /// Upper bound on connection handlers running at once. `std.Io.Threaded`
-    /// grows its worker pool to the peak number of concurrent `concurrent` tasks
-    /// and never shrinks it, so with an unbounded accept loop a burst of slow
-    /// (e.g. Klippy-blocked) connections would raise the thread and fd count
-    /// without limit. With this bound, excess connections wait in the listen
-    /// backlog instead of starting a worker.
+    /// Max concurrent connection handlers (`std.Io.Threaded` never shrinks its worker pool,
+    /// so unbounded accepts would leak threads/FDs under bursts; excess waits in listen backlog).
     pub const max_concurrent_conns = 128;
 
     /// Handlers that `reserve_handler` may run above `max_concurrent_conns`.
     pub const reserved_conns = 8;
 
-    /// Per-handler stack size used by the daemon's owned Threaded backend. The
-    /// deepest handler path (streaming upload: 64 KB read + 32 KB write buffers
-    /// nested under the connection's 24 KB) needs about 120 KB at its peak, so
-    /// 1 MB is about 8 times that. Runtime initialization and the stack-stress
-    /// tests both use this constant, so the tests check the size in production.
+    /// Per-handler stack size for the daemon's Threaded backend (~8x deepest upload path of ~120 KB;
+    /// shared with stack-stress tests so tests verify production size).
     pub const handler_stack_size: usize = 1 << 20;
 
     fn connTaskCtxBounded(ctx: *anyopaque, io: Io, stream: net.Stream, handler: CtxHandler, sem: *Io.Semaphore, open: *std.atomic.Value(u32), reserve: ?*Reserve) void {
@@ -184,12 +169,9 @@ pub const Listener = struct {
         handler(ctx, io, stream);
     }
 
-    /// Accept loop: run `handler` with `ctx` for each connection on its own
-    /// task, at most `max_concurrent_conns` at once, plus `reserved_conns` with
-    /// a `reserve_handler`. A failed accept of one connection does not stop the
-    /// loop; descriptor or memory exhaustion waits `accept_retry_delay` first.
-    /// Returns when the listener shuts down or the loop is canceled, after
-    /// canceling and joining live connections.
+    /// Accept loop: spawn per-connection tasks up to `max_concurrent_conns` (+ `reserved_conns`
+    /// via `reserve_handler`). Transient accept failures continue (EMFILE/ENOMEM backs off
+    /// `accept_retry_delay`); exits after canceling and joining live connections.
     pub fn serveWith(self: *Listener, io: Io, ctx: *anyopaque, handler: CtxHandler) !void {
         var group: Io.Group = .init;
         var shut_down = false;

@@ -1,12 +1,7 @@
-//! Inotify file observer. Started by `file_manager.zig`, which supplies a
-//! `Host` (allocator, io, live roots/excludes/bus, symlink-safe directory
-//! opens and the observed-change notification). This module deliberately
-//! does not import the file manager: the manager owns `Resolved` path
-//! safety and the notification payload, the observer owns watch state and
-//! event coalescing. That keeps the dependency one-way (manager -> observer).
-//! The synchronous drive methods (`init`/`queue`/`process`/...) are `pub`
-//! because the integration tests live in `file_manager.zig` (they need a
-//! `FileCtx` host and a full TestServer); shipped code uses `start`/`stop`.
+//! Inotify file observer (owns watches + coalescing; `file_manager.zig` injects
+//! `Host` for roots/excludes/bus, `Resolved` dir opens, and notifications to
+//! keep dependency one-way). Sync methods are `pub` for `file_manager.zig`
+//! tests; shipped code uses `start`/`stop`.
 
 const std = @import("std");
 const file_roots = @import("file_roots.zig");
@@ -108,11 +103,9 @@ pub const Event = struct {
     }
 };
 
-/// Services the observer needs from its host (the file manager). Roots,
-/// excludes and the bus are read through callbacks so live replacement of
-/// the root slice (registered Klippy roots) stays visible; `gpa`/`io`
-/// never change for a started observer. Stored by value in the observer;
-/// `ctx` borrows the host object, which outlives the observer.
+/// Host callbacks from `file_manager`: live roots/excludes/bus (sees runtime
+/// Klippy root replacements) plus fixed `gpa`/`io`. Stored by value; `ctx`
+/// borrows the host (must outlive observer).
 pub const Host = struct {
     ctx: *anyopaque,
     gpa: std.mem.Allocator,
@@ -509,11 +502,9 @@ pub const Observer = struct {
         return .{ .deadline = .{ .raw = .fromNanoseconds(@as(i96, deadline) * std.time.ns_per_ms), .clock = .awake } };
     }
 
-    /// One batch failed. A malformed record drops only that batch. After any
-    /// other error events are lost and pending changes may wait for a close
-    /// that was already read, so rebuild every watch tree and have clients
-    /// refresh the roots. Directory walks run off Core so recovery never
-    /// freezes Klippy status fan-out or other clients.
+    /// Batch error recovery: malformed record drops only that batch; other
+    /// errors rebuild watch trees off Core (never blocking Klippy/clients) and
+    /// prompt client root refreshes.
     fn recoverBatch(self: *Observer, err: anyerror) void {
         if (err == error.Canceled) return;
         if (err == error.InvalidEvent) return std.log.warn("file observer batch dropped: {s}", .{@errorName(err)});

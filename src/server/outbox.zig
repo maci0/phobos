@@ -1,13 +1,8 @@
-//! The frames one WebSocket connection sends.
-//!
-//! `send` never waits for the client unless it is asked to: what the socket does
-//! not take at once is queued, and one task at a time writes the queue. So a
-//! notification costs a caller that holds Core no more than one send per client,
-//! whether or not the client reads. Frames leave in the order of the `send` calls.
-//!
-//! A client that takes nothing for `deadline_writer.write_timeout`, or falls
-//! further behind than the limits below, is disconnected. A client that takes
-//! every frame at once needs no memory here.
+//! Per-connection WebSocket frame queue. `send` queues non-blocking unless
+//! asked to wait, preserving FIFO order with one writer task so Core-locked
+//! notifications never block on slow clients. Clients stalling past
+//! `deadline_writer.write_timeout` or exceeding queue limits are disconnected;
+//! fast clients allocate nothing.
 
 const std = @import("std");
 const Io = std.Io;

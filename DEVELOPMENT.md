@@ -1,401 +1,242 @@
 # Development Guide
 
-How to build, test and extend phobos. [`TODO.md`](TODO.md) has the current status and
-the open work.
+Build, test, and extension guide for phobos. Current status and open work: [`TODO.md`](TODO.md).
 
 ## 0. Non-negotiable rules
 
-1. **No AI attribution** in commits, code comments, docs, or PRs.
-   Commit with `git -c user.name='maci' -c user.email='maci.stgn@gmail.com' commit`.
-2. **Every function gets a unit test and a fuzz test**, written with the
-   implementation, in the same file as `test {}` blocks.
-3. **TDD**: write the failing test, watch it fail, write the minimal
-   implementation, watch it pass, commit. Make small, frequent commits.
-4. **Standard library I/O**: use `std.Io.net` and `std.Io.Threaded` for sockets, and
-   `std.http` for the HTTP and WebSocket servers. The standard library has no
-   WebSocket client, so masked client frames stay in `components/ws_client.zig`.
-5. **Match upstream exactly**: each component copies the endpoint paths, params,
-   response shapes and error semantics of
-   `vendor/moonraker/moonraker/components/<name>.py`. Observable behavior must
-   be identical.
+1. **No AI attribution** in commits, code comments, docs, or PRs. Commit with `git -c user.name='maci' -c user.email='maci.stgn@gmail.com' commit`.
+2. **Unit + fuzz tests for every function**, written alongside implementation in module-bottom `test {}` blocks.
+3. **TDD**: write failing test -> verify failure -> write minimal implementation -> verify pass -> commit. Small, frequent commits.
+4. **Stdlib I/O**: `std.Io.net` and `std.Io.Threaded` for sockets; `std.http` for HTTP/WebSocket servers. Masked WebSocket client frames remain in `components/ws_client.zig` (no stdlib WS client).
+5. **Exact upstream parity**: match endpoint paths, params, response shapes, and error semantics of `vendor/moonraker/moonraker/components/<name>.py`.
 
 ## 1. Toolchain
 
-- **Zig 0.17.1**, pinned by `minimum_zig_version` in `build.zig.zon`. The code uses
-  the `std.Io` API.
-- Python 3 and `uv` for the `api_scanner` tooling.
-- The Moonraker source, which is gitignored. Restore it with:
+- **Zig 0.17.1** (`minimum_zig_version` in `build.zig.zon`; `std.Io` API).
+- Python 3 and `uv` for `api_scanner` and release/perf tools.
+- Gitignored Moonraker source (restore when needed):
   ```sh
   git clone https://github.com/Arksine/moonraker vendor/moonraker
   git -C vendor/moonraker checkout 73e8d797660c
   ```
-- `vendor/sqlite/` contains the pinned amalgamation that the default build compiles,
-  currently SQLite 3.54.1. Its manifest records the upstream version, the source ID,
-  the hashes of the archive and the files, and that there are no local patches.
+- `vendor/sqlite/`: pinned SQLite 3.54.1 amalgamation compiled by default. Its manifest records upstream version, source ID, archive/file hashes, and zero local patches.
 
 ## 2. Building & testing
 
-> **Host quirk:** on some hosts Zig cannot link the system glibc (GCC 16 `.sframe`
-> relocations). The deploy target is musl anyway, so `build.zig` makes **musl** the
-> default for the native target, and the commands below work. **Never run a plain glibc
-> `zig build`.**
+> **Host quirk:** some hosts cannot link system glibc with Zig (GCC 16 `.sframe` relocations). `build.zig` defaults native builds to **musl** (matching deploy target). **Never run a plain glibc `zig build`.**
 
 ```sh
-# Full suite (the first compile of the SQLite amalgamation is slow, so wrap in a timeout)
+# Full suite (first SQLite amalgamation compile is slow; wrap in a timeout)
 scripts/test.sh Debug
 scripts/test.sh ReleaseSafe
 scripts/test.sh ReleaseFast
 
-# Run only the tests whose name contains this text (any file, incl. src/components/):
+# Substring-filtered tests (any file, including src/components/)
 zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug -Dtest-filter="parseBool: true spellings"
 
-# A single file with no ../ imports in its transitive imports (verified: jsonrpc, util/sleep, server/core, store/datastore, json/value, server/enums):
+# Single-file test (no ../ in file or transitive imports; verified: jsonrpc, util/sleep, server/core, store/datastore, json/value, server/enums)
 zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl src/jsonrpc.zig
 zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "unknown method" src/jsonrpc.zig
 zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "formatRequestId renders" src/jsonrpc.zig
-# NOT single-file-capable (fail "import of file outside module path"): src/config/backend.zig, src/config/confighelper.zig, src/json/params.zig (transitively import ../util/unicode_case.zig), src/store/file_store.zig (../util/dir_sync.zig), src/components/*, src/server/{connections,methods,notify,registry}.zig, src/store/sqlite_store.zig, src/oracle/*, src/testutil/*, src/transport/*; use `zig build test -Doptimize=Debug -Dtest-filter=...` for those. Re-verify before trusting: a transitive ../ import added later silently breaks single-file use.
+# NOT single-file-capable ("import of file outside module path"): src/config/backend.zig, src/config/confighelper.zig, src/json/params.zig (../util/unicode_case.zig), src/store/file_store.zig (../util/dir_sync.zig), src/components/*, src/server/{connections,methods,notify,registry}.zig, src/store/sqlite_store.zig, src/oracle/*, src/testutil/*, src/transport/*. Use `zig build test -Doptimize=Debug -Dtest-filter=...`. Re-verify before trusting: a new transitive ../ breaks it.
 
-# Cross-compile the deploy binary (own prefix, zig-out unchanged):
+# Cross-compile deploy binary (isolated prefix keeps zig-out intact)
 zig build --seed=0 --cache-dir .scratch/zig-cache -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast --prefix .scratch/cortex-a7
 file .scratch/cortex-a7/bin/phobos   # -> ELF 32-bit ARM, statically linked
 
-# Eight static Linux release profiles, with isolated prefixes and ELF/ABI checks:
+# Eight static Linux release profiles with isolated prefixes and ELF/ABI checks
 scripts/build-release.sh
 scripts/build-release.sh --verify-only
 ```
 
 ### Test filters
 
-- `zig build test -Doptimize=Debug -Dtest-filter=<text>` runs only the tests whose name
-  contains `<text>`. This is the same substring match as `zig test --test-filter`.
-- The standalone test binary rejects `--test-filter` at runtime. Filter at build time.
-- Files under `src/components/`, `src/testutil/`, `src/transport/` and `src/oracle/`, plus
-  `src/server/{connections,methods,notify,registry}.zig` and `src/store/sqlite_store.zig`,
-  use `../` imports and **build only via `zig build test -Doptimize=Debug`**, because the
-  module root is `src/main.zig`. A single-file `zig test` fails on them with "import of file
-  outside module path". As a rule, a single-file `zig test` works only when no file that it
-  imports, directly or indirectly, contains a `../` import.
+- `zig build test -Doptimize=Debug -Dtest-filter=<text>` matches test names by substring (same as `zig test --test-filter`).
+- The standalone `phobos-tests` binary rejects `--test-filter` at runtime; filter at build time.
+- Files with direct or transitive `../` imports require `zig build test -Doptimize=Debug` (module root `src/main.zig`); single-file `zig test` fails with "import of file outside module path".
 
 ### Scripts
 
-- `scripts/test.sh` builds, installs and runs the standalone test binary
-  `.scratch/tests-<mode>/bin/phobos-tests`, with time limits for the build and the run. A
-  manual `zig build test-artifact` installs `bin/phobos-tests` under its prefix.
-- `scripts/test.sh` warns when `openssl`, `socat` or `ffmpeg` is missing. The tests that need
-  them are then skipped, and the runner still exits 0. In strict mode, which is on under CI
-  (`CI=true`) or with `PHOBOS_TEST_STRICT=1`, the script fails and names the missing tool. Strict
-  mode also fails when more tests were skipped than the tests against a real Klippy, and when
-  the summary line of the runner is missing or its skip count cannot be read.
-- `scripts/check.sh` runs what the `checks` job in CI runs: shellcheck, `zig fmt --check`, the
-  build-policy tests, the SQLite hashes, the Python tests and lint, a perf smoke test, and both
-  coverage gates. Run it before you push. `docs/CI.md` lists what it does not cover, which is the
-  full Zig suite in its modes and the release builds.
-- Cross builds use their own `--prefix .scratch/...`, as above. They never overwrite the host
-  binary `zig-out/bin/phobos`, so you do not have to build it again afterwards.
+- `scripts/test.sh` builds, installs, and runs `.scratch/tests-<mode>/bin/phobos-tests` with build and run timeouts (`zig build test-artifact` installs `bin/phobos-tests` under its prefix).
+- Missing `openssl`, `socat`, or `ffmpeg` warns and skips those tests locally (exits 0). Strict mode (`CI=true` or `PHOBOS_TEST_STRICT=1`) fails naming the missing tool, and fails if skip count exceeds real-Klippy tests or if the runner summary/skip count is missing or unparseable.
+- `scripts/check.sh` mirrors CI's `checks` job (shellcheck, `zig fmt --check`, build-policy tests, SQLite hashes, Python tests/lint, perf smoke test, both coverage gates). Run before pushing. Uncovered jobs (full multi-mode Zig tests, release builds): `docs/CI.md`.
+- Cross builds use `--prefix .scratch/...` so host `zig-out/bin/phobos` stays intact.
 
 ### Tests with sockets and Klippy
 
-- Run socket and WebSocket tests under a `timeout`. A deadlock otherwise hangs the suite.
-- `TestServer.startKlippyBridge` waits for the simulator and for the proxy gate of the bridge
-  before it returns. A printer request sent right after it uses the finished handshake.
+- Run socket/WebSocket tests under `timeout` so deadlocks fail fast.
+- `TestServer.startKlippyBridge` waits for the simulator and proxy gate before returning, so immediate printer requests use the completed handshake.
 
 ### Related guides
 
-- `[database] backend` selects the DataStore: vendored SQLite (default) or the file backend in
-  pure Zig.
-- [Linux build profiles](docs/BUILDS.md) describes the release matrix, the CPU and kernel
-  requirements, and the C-only `-Dsoftfp` option. Building or validating a file does not install
-  it, and does not prove that it works on every printer.
-- [Performance](docs/PERFORMANCE.md) and [memory](docs/MEMORY.md) record the versioned VM
-  measurements and earlier printer measurements. The VM method records the CPU reservation and
-  the scheduling interference that was measured. The plots are drawn from measured JSON
-  summaries in the repository. Raw captures and private configurations stay in `.scratch/`.
-- [CI and releases](docs/CI.md) describes the hosted test and build matrix, `uv.lock`, the tag
-  requirements, the publication of verified drafts, and the local commands.
+- `[database] backend`: vendored SQLite (default) or pure-Zig file backend.
+- [Linux build profiles](docs/BUILDS.md): release matrix, CPU/kernel reqs, C-only `-Dsoftfp` (building/validating does not install or prove printer compatibility).
+- [Performance](docs/PERFORMANCE.md) & [memory](docs/MEMORY.md): versioned VM and printer measurements, CPU reservation/interference, JSON-backed plots (raw captures/private configs stay in `.scratch/`).
+- [CI and releases](docs/CI.md): test/build matrix, `uv.lock`, tag gates, draft publication, local commands.
 
-## 3. Zig 0.17 cheat sheet (checked against the installed std)
+## 3. Zig 0.17 cheat sheet (verified against installed std)
 
-These differ from older Zig docs:
+Differences from older Zig docs:
 
-- **Allocator**: use `std.process.Init.gpa` at startup and pass `std.mem.Allocator` into
-  components. Debug and ReleaseSafe use the checked startup allocator. This program links musl,
-  so its ReleaseFast build uses the libc allocator. `GeneralPurposeAllocator` is gone. Tests use
-  `std.testing.allocator`. The owned `Threaded.init` backends need a thread-safe allocator, such
-  as `std.heap.smp_allocator`.
-- **ArrayList is unmanaged**: `var xs: std.ArrayList(T) = .empty;` then
-  `try xs.append(alloc, item)`, `xs.deinit(alloc)`, `xs.items`.
-- **Fuzzing**: `try std.testing.fuzz(ctx, testOne, .{});` where
-  `testOne: fn(@TypeOf(ctx), smith: *std.testing.Smith) anyerror!void`. Fill bytes with
-  `smith.bytesWithHash(&buf, 0)`, and get bounded ints with
-  `smith.valueRangeAtMostWithHash(u8, 0, 255, 0)`. The input is a `*Smith`, not a
-  byte slice.
-- **Networking**: `std.Io.net` over `std.Io.Threaded`. Bound and accepted sockets have their
-  address in `socket.address`; `getPort()` also returns ephemeral ports. The address of an
-  accepted socket is the peer. `IpAddress.parse` handles both IP families, and
-  `HostName.connect` resolves DNS.
-- **HTTP/WS**: `std.http.Server.init(reader, writer)` over a `std.Io.net.Stream`;
-  `receiveHead()`, `request.respond(body, .{...})`, `request.respondWebSocket(...)`,
-  `ws.readSmallMessage()` / `ws.writeMessage(bytes, .text)`. The client is
-  `std.http.Client.fetch(...)`. The secure WebSocket and MQTT clients share the
-  `std.crypto.tls.Client` state in `util/tls.zig`, which stays at one heap address.
-- **JSON**: parse with `std.json.parseFromSlice(std.json.Value, alloc, src, .{})` and
-  serialize with `std.json.Stringify`. `Value.object` is a `StringArrayHashMap` that keeps the
-  order of insertion. `ObjectMap` is unmanaged (`.empty`, `put(alloc, k, v)`), and `Array` is
-  managed (`.init(alloc)`, `append(v)`).
-- **Mutex**: `std.Thread.Mutex` does not exist. Use `std.Io.Mutex`, which works with the Threaded
-  scheduler. `lockUncancelable(io)` gives a critical section that cannot return an error.
-- **Filesystem**: `std.fs.cwd()` is gone. File operations take a `std.Io.Dir` or `std.Io.File` and a
-  live `io`. Virtual files (`/proc`, `/sys`) report size 0, so stream them to EOF instead of using
-  a size-based `allocRemaining`. Operations on file roots get checked handles from
-  `file_manager.Resolved`; never open its lexical `abs` path. [`docs/STDLIB.md`](docs/STDLIB.md)
-  covers symlinks, atomic writes, and the remaining platform adapters.
-- **errno on raw Linux syscalls**: `std.os.linux.errno(rc)` returns `std.os.linux.E`.
+- **Allocator**: startup `std.process.Init.gpa` passed as `std.mem.Allocator` (checked in Debug/ReleaseSafe; musl libc allocator in ReleaseFast; `GeneralPurposeAllocator` removed). Tests use `std.testing.allocator`; owned `Threaded.init` backends need a thread-safe allocator (e.g. `std.heap.smp_allocator`).
+- **Unmanaged ArrayList**: `var xs: std.ArrayList(T) = .empty;`, `try xs.append(alloc, item)`, `xs.deinit(alloc)`, `xs.items`.
+- **Fuzzing**: `try std.testing.fuzz(ctx, testOne, .{});` with `testOne: fn(@TypeOf(ctx), smith: *std.testing.Smith) anyerror!void` (`smith.bytesWithHash(&buf, 0)`, `smith.valueRangeAtMostWithHash(u8, 0, 255, 0)`). Input is `*Smith`, not a byte slice.
+- **Networking**: `std.Io.net` over `std.Io.Threaded`. Bound/accepted address is in `socket.address` (`getPort()` returns ephemeral ports; accepted socket's address is the peer). `IpAddress.parse` handles IPv4/IPv6; `HostName.connect` resolves DNS.
+- **HTTP/WS**: `std.http.Server.init(reader, writer)` over `std.Io.net.Stream`; `receiveHead()`, `request.respond(...)`, `request.respondWebSocket(...)`, `ws.readSmallMessage()`/`ws.writeMessage(bytes, .text)`. Client: `std.http.Client.fetch(...)`. Secure WS/MQTT clients share heap-pinned `std.crypto.tls.Client` state in `util/tls.zig`.
+- **JSON**: `std.json.parseFromSlice(std.json.Value, alloc, src, .{})` and `std.json.Stringify`. `Value.object` is an insertion-ordered `StringArrayHashMap`. `ObjectMap` is unmanaged (`.empty`, `put(alloc, k, v)`); `Array` is managed (`.init(alloc)`, `append(v)`).
+- **Mutex**: no `std.Thread.Mutex`; use `std.Io.Mutex` (`lockUncancelable(io)` for infallible critical sections).
+- **Filesystem**: no `std.fs.cwd()`; pass `std.Io.Dir`/`std.Io.File` and live `io`. Stream virtual files (`/proc`, `/sys`, reported size 0) to EOF instead of size-based `allocRemaining`. Use checked handles from `file_manager.Resolved` (never open lexical `abs`). Symlinks, atomic writes, and platform adapters: [`docs/STDLIB.md`](docs/STDLIB.md).
+- **Raw Linux errno**: `std.os.linux.errno(rc)` -> `std.os.linux.E`.
 
 ## 4. The concurrency model (read before touching handlers or notifications)
 
 ### Core
 
-- Stateful handlers run through the **single Core mutex**. Selected read handlers use their own
-  synchronization. Blocking network and process work must release Core, and must take it again
-  before it reads or changes shared component state.
-- The Core mutex is **non-reentrant**. Anything a handler calls that takes it again **deadlocks
-  the server**.
-- To emit a notification from a handler, use **`NotifyBus.emitLocked`**, which does not take the
-  Core lock. Never use `NotifyBus.emit` there, because it takes the lock and deadlocks.
-- `Connections.add` and `nextId` take the Core lock to share the monotonic sequence. Do not call
-  them from a handler that holds the lock. In a unit test, do not hold the Core lock while you call
-  code that takes it again.
-- Each WebSocket connection sends its frames through one queue (`src/server/outbox.zig`). A
-  notification and a JSON-RPC response therefore cannot interleave on one socket, and a client that
-  does not read holds up nobody.
+- Stateful handlers serialize on the **single Core mutex**; selected read handlers use component locks. Release Core around blocking network/process I/O and reacquire before touching shared state.
+- Core is **non-reentrant**; re-acquiring it from a handler **deadlocks**.
+- Emit notifications from handlers with **`NotifyBus.emitLocked`** (never `NotifyBus.emit`, which takes Core and deadlocks).
+- `Connections.add` and `nextId` acquire Core for monotonic IDs; never call them while holding Core (including in unit tests).
+- Per-connection `Outbox` (`src/server/outbox.zig`) serializes frames so notifications and JSON-RPC replies never interleave and slow readers never stall others.
 
 ### Klippy start
 
-Klippy keeps its internal ready state while phobos sets up the first subscriptions. During a ready
-handshake, `server.info` reports startup until proxy requests are available, and then publishes ready.
-Its connected flag includes startup and shutdown.
+Klippy stays internally ready while phobos establishes initial subscriptions. During ready handshake, `server.info` reports startup until proxy requests are available, then publishes ready. Its `connected` flag covers startup and shutdown.
 
 ### MQTT
 
-- The publish and subscribe handlers of MQTT cannot be called over MQTT itself, because the MQTT
-  reader must stay free to receive the subscription responses.
-- Shutdown wakes subscribers before it joins the workers, and allows at most one second for the
-  offline message.
-- A PINGREQ without an answer closes the connection after one keepalive interval.
-- The dispatcher removes `mqtt_timestamp` and checks for duplicates after it validated the method,
-  for every request and every entry of a batch. The last 20 timestamps are kept as SHA-256
-  fingerprints in 640 bytes. Equal numbers and a different order of object keys still count as the
-  same, and no request arena has to stay alive.
+- MQTT publish/subscribe handlers cannot be invoked over MQTT itself (reader must stay free for subscription replies).
+- Shutdown wakes subscribers before joining workers and allows <=1 s for the offline message.
+- Unanswered `PINGREQ` closes the connection after one keepalive interval.
+- After method validation, the dispatcher strips `mqtt_timestamp` and deduplicates every request and batch entry using the last 20 SHA-256 fingerprints (640 B). Equivalent numbers and reordered object keys match identically; no request arena is retained.
 
 ### Users and trusted clients
 
-- A forwarded address counts only when the socket peer is trusted, also on endpoints where
-  authentication is optional.
-- Authentication records that are unreadable or malformed stop the startup.
-- User creation, key rotation, password reset, logout and deletion are saved before the live
-  credentials change. After a successful logout or deletion, connections are revoked once the auth
-  mutex is released.
-- User names must not be empty and must not contain `.`, `/`, `\` or control characters, because
-  names are record keys in the store. An unsupported name returns 400 before any state changes.
+- Forwarded addresses count only from trusted socket peers, even on optional-auth endpoints.
+- Unreadable/malformed auth records fail startup.
+- User creation, key rotation, password reset, logout, and deletion persist before updating live credentials. Post-logout/deletion connection revocations run after releasing the auth mutex.
+- Usernames must be non-empty and exclude `.`, `/`, `\`, and control chars (store record keys); invalid names return 400 with no state change.
 
 ## 5. Adding (or completing) a component
 
-Every component has the same layout. Use `src/components/power.zig` as the template for
-notifications and `src/components/database.zig` as the template for reading and writing the store.
+Templates: `src/components/power.zig` (notifications), `src/components/database.zig` (store access).
 
-1. **Read the source of truth**: `vendor/moonraker/moonraker/components/<name>.py`.
-   Record the path, HTTP methods, params, response shape and error responses of every
-   endpoint, and each `notify_*` that it emits with its exact payload.
-2. **Create `src/components/<name>.zig`** with:
-   - A `Ctx` struct that holds its dependencies: `DataStore`, `*NotifyBus` and config. If it
-     emits notifications, add `io: ?std.Io` and `pub fn setIo(self, io)`.
-   - One handler per endpoint:
-     `fn handleX(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value`.
-     Cast `ctx`, do the work, and build the result `std.json.Value` in `alloc`.
-   - Notifications from handlers with `NotifyBus.emitLocked`. Handle allocation and transport
-     failures as the component requires. Do not add an empty catch as a default.
-   - A `pub fn registerX(app/registry, ctx)` that registers each endpoint via
-     `Registry.registerEndpoint` with the correct `ApiDef` (path, methods, transports,
-     `wrap_result`, `auth_required`). The registry derives the JSON-RPC method name.
-3. **Wire it into `src/app.zig`**: add the `Ctx` to `App`, init and deinit it, and call
-   `registerX` from `registerAll()`. If it emits, call `ctx.setIo(io)` in `httpServer()`.
-4. **Write the tests** in the same file:
-   - `TestServer` integration tests that call each endpoint and check the exact shapes of
-     results and errors
-   - unit tests for pure helpers
-   - a fuzz harness per function
-   - for each handler that emits, a **socket-level** test that sends a real request and waits a
-     limited time for the notification, so that a deadlock fails fast
+1. **Read upstream**: `vendor/moonraker/moonraker/components/<name>.py` — capture paths, HTTP methods, params, response/error shapes, and `notify_*` payloads.
+2. **Create `src/components/<name>.zig`**:
+   - `Ctx` holding dependencies (`DataStore`, `*NotifyBus`, config; add `io: ?std.Io` + `pub fn setIo(self, io)` if emitting).
+   - Endpoint handlers: `fn handleX(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value` building results in `alloc`.
+   - Emit via `NotifyBus.emitLocked`; handle allocation/transport errors explicitly (no default `catch {}`).
+   - `pub fn registerX(app/registry, ctx)` calling `Registry.registerEndpoint` with exact `ApiDef` (path, methods, transports, `wrap_result`, `auth_required`; registry derives JSON-RPC method names).
+3. **Wire in `src/app.zig`**: add `Ctx` to `App`, init/deinit, call `registerX` in `registerAll()`, and `ctx.setIo(io)` in `httpServer()` if emitting.
+4. **Tests in same file**: `TestServer` integration tests (exact result/error shapes), pure helper unit tests, one fuzz harness per function, and bounded-deadline **socket-level** tests for every emitting handler.
 5. **Verify**:
    ```sh
    timeout 220 zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug
-   tools/coverage.sh            # every name registered
+   tools/coverage.sh            # 100% name registration
    ```
-   Name the mode explicitly. A bare `zig build test` also uses Debug, but the next editor cannot
-   see which mode the step ran. The hermetic cache keeps the build away from the
-   `~/.cache/zig` of the host. `zig build test` never installs anything, so it needs no
-   `--prefix`.
-6. **Commit** with a Conventional Commits message, no AI attribution.
+   Pass `-Doptimize=Debug` explicitly (so logs show mode) and `--cache-dir .scratch/zig-cache` (hermetic; avoids `~/.cache/zig`). `zig build test` installs nothing (no `--prefix`).
+6. **Commit** with Conventional Commits, no AI attribution.
 
-When a subsystem is absent (Klippy, an MQTT broker, real hardware), register the endpoints with
-Moonraker's exact shapes or its exact error, and note the stub in a code comment. Do not invent
-behavior and do not skip the endpoint.
+For absent subsystems (Klippy, MQTT broker, real hardware), register endpoints with exact Moonraker shapes/errors and comment the stub; never invent behavior or omit endpoints.
 
 ## 6. API coverage and drift tooling
 
-`tools/api_scanner/` reads Moonraker's API surface from its source (AST). Keep it green.
+`tools/api_scanner/` extracts Moonraker's API via AST; keep it green.
 
 ```sh
-# regenerate the baseline after bumping vendor/moonraker:
+# Regenerate baseline after bumping vendor/moonraker:
 PYTHONPATH=tools uv run --locked python -m api_scanner baseline --source vendor/moonraker/moonraker
 
-# drift gate: exit 1 if the surface changed vs the committed baseline
+# Drift gate (exit 1 on surface change vs committed baseline):
 PYTHONPATH=tools uv run --locked python -m api_scanner diff --source vendor/moonraker/moonraker \
   --baseline api/api_surface.json
 
-# names phobos registers vs the baseline (exit 0: all of them)
+# Registered names vs baseline (exit 0 = 100%):
 tools/coverage.sh
 
-# scanner's own tests
+# Scanner tests:
 uv run --locked python -m pytest tools/api_scanner/tests -q \
   --basetemp=.scratch/api-scanner-tests
 ```
 
-Known differences are in `DELTAS` in `tools/api_scanner/table.py`. `docs/api/API_COVERAGE.md` is
-generated from it. `table --check` also fails for a notification that is declared but never sent,
-unless `DELTAS` gives the reason.
+Known differences live in `DELTAS` (`tools/api_scanner/table.py`), which generates `docs/api/API_COVERAGE.md`. `table --check` also fails on declared-but-unemitted notifications unless explained in `DELTAS`.
 
-When Moonraker adds or changes endpoints, `diff` lists what moved. Implement the difference,
-regenerate the baseline, and confirm that every name is covered again.
+On Moonraker changes, implement what `diff` reports, regenerate the baseline, and re-verify 100% coverage.
 
-Forge-X has its own [`api/forge_x_surface.json`](api/forge_x_surface.json) baseline and
-[behavior tracker](docs/api/FORGE_X.md). Pass that baseline explicitly for Forge-X checks. Do not
-replace the upstream baseline with it, and do not conclude from covered endpoint names that the
-behavior matches. The selected `--compat` profile appears in the API dump. The Forge-X timelapse
-configuration and its resource limits are in [TIMELAPSE.md](docs/TIMELAPSE.md). CI installs FFmpeg
-so that it can run the encoding and decoding fixture as well as the injected-runner and loopback
-tests.
+Forge-X uses [`api/forge_x_surface.json`](api/forge_x_surface.json) and [behavior tracker](docs/api/FORGE_X.md) (pass explicitly; never overwrite upstream baseline; name coverage does not prove behavioral parity). `--compat` profile appears in `--dump-api`. Forge-X timelapse config/limits: [TIMELAPSE.md](docs/TIMELAPSE.md). CI installs FFmpeg for real encode/decode fixtures alongside injected-runner and loopback tests.
 
 ## 7. Definition of done
 
-Append the change, who asked for it, the source evidence and the verification to
-[`docs/PROVENANCE.md`](docs/PROVENANCE.md). Record checks that you did not perform explicitly.
+Append change, requester, source evidence, verification, and any unperformed checks to [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
 
-- The suite is green: `zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug`,
-  or the standalone test binary via `scripts/test.sh`.
+- Suite green (`zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug` or `scripts/test.sh`).
 - `tools/coverage.sh` exits 0.
-- New and changed functions have unit and fuzz tests.
-- Handlers that emit have a socket-level notification test.
-- There is no AI attribution, and the commit message is conventional and human.
-- A new stub or known limitation is noted in the code and in `TODO.md`.
+- New/changed functions have unit + fuzz tests; emitting handlers have socket-level notification tests.
+- No AI attribution; Conventional Commit message.
+- New stubs/limitations noted in code and `TODO.md`.
 
 ## 8. Runtime ownership and native I/O
 
-[`docs/STDLIB.md`](docs/STDLIB.md) lists the APIs and platform adapters.
+APIs and platform adapters: [`docs/STDLIB.md`](docs/STDLIB.md).
 
 ### Clocks, secrets and workers
 
-Pass the startup `std.Io` handle through component constructors. `clock_io` keeps clocks available
-before optional workers and notifications start. Use `std.Io.Clock` for timestamps and
-`io.randomSecure` for secrets, and pass on its errors. Timer workers wait on an owned
-`std.Io.Event`; signal it before joining. Workers that can block in a network handshake use an owned
-`std.Io.Future`, so that teardown can cancel the operation.
+Pass startup `std.Io` through constructors (`clock_io` keeps clocks usable before optional workers/notifications start). Use `std.Io.Clock` for timestamps and `io.randomSecure` for secrets (propagate errors). Timer workers wait on an owned `std.Io.Event` (signal before join). Network-handshake workers use an owned `std.Io.Future` so teardown can cancel them.
 
 ### State that outlives a request
 
-JSON snapshots that are kept deep-copy request and message data into their stable owner. Print
-statistics alternate between two reusable arenas, and callers borrow the snapshot until the next
-update. Checks for a running print from other threads use the atomic flag. Klippy pushes in the
-background enter Core before they change component state. Matching responses to requests stays
-outside Core, so that pending requests can complete.
+Retained JSON snapshots deep-copy request/message data into their stable owner. Print stats alternate between two reusable arenas; callers borrow until the next update. Cross-thread print-active checks use an atomic flag. Background Klippy pushes enter Core before mutating state; response matching stays off Core so pending requests finish.
 
 ### Files
 
-Use `createDirPathOpen` for data roots and database parents that may already be symlinks to
-directories. In the installed threaded backend, `createDirPath` rejects an existing symlink as the
-last component.
+Use `createDirPathOpen` for data roots and DB parents that may be directory symlinks (`createDirPath` in the threaded backend rejects a trailing symlink).
 
-The file backend replaces a namespace in this order: write with `Dir.createFileAtomic`, sync the
-complete temporary file, replace the previous namespace, fsync the store directory. A published
-namespace therefore survives power loss (see docs/BACKUP_RESTORE.md).
+File backend namespace replacement: `Dir.createFileAtomic` -> fsync temp file -> atomic replace -> fsync store dir (power-loss durable; see `docs/BACKUP_RESTORE.md`).
 
 ### Startup and configuration
 
-Startup parses the configuration once and resolves the bind and datastore settings before it opens
-the datastore. File-read errors, parse errors and unknown backends fail before a database is
-created. Configuration text, including every included file, must be valid UTF-8.
+Startup parses config once and resolves bind/datastore settings before opening the datastore; read/parse/unknown-backend errors fail before DB creation. Config and all included files must be valid UTF-8.
 
-`App.setConfig` is the entry point that loads a file. `App.setParsedConfig` consumes an existing
-parser, also when it returns an error. After an error in a component's configuration, App must be
-torn down, because published configuration strings are borrowed until then. A second load is
-rejected.
+`App.setConfig` loads a file; `App.setParsedConfig` consumes an existing parser even on error. After a component config error, tear down `App` (published config strings are borrowed until teardown). Reloading is rejected.
 
-Matching configuration wildcards uses an iterative retry from the last star. Repeated wildcards
-therefore cannot use up the stack by recursion or cause exponential retry work.
+Config wildcard matching retries iteratively from the last `*` (no recursion stack exhaustion or exponential backtracking).
 
 ### Database
 
-- Only an explicit `[database] path` overrides the backend defaults under the datadir:
-  `database/moonraker-sql.db` for SQLite, `database` for the file backend. Installations with the
-  file backend that used the previous default directory can keep it by setting `[database] path` to
-  `<data>/database/moonraker-sql.db`.
-- SQLite scalar records need their exact encoded length and UTF-8 strings. A corrupt value gives a
-  backend error and is not replaced by another value.
-- SQLite paths with an embedded NUL are rejected before parents are created or the C API is called.
-- Database item keys are dotted strings or arrays of literal string segments. Array segments keep
-  dots in property names, for example in the settings keys of Fluidd. Both backends allow at most
-  16 segments and reject empty ones.
-- GET with an absent or null key returns the namespace. Responses keep the original key type.
-- Internal callers pass a string or `datastore.Key` through the same item methods. Parsed segments
-  borrow from their caller for that store call.
-- KV records shadow complete table records. Deleting the last shadow field clears the backing row in
-  the same transaction, so it cannot reappear.
+- Only explicit `[database] path` overrides datadir defaults (`database/moonraker-sql.db` for SQLite; `database` for file backend). Legacy file-backend installs can keep the old path via `[database] path: <data>/database/moonraker-sql.db`.
+- SQLite scalars require exact encoded lengths and valid UTF-8; corrupt values return backend errors (no fallback).
+- SQLite paths containing NUL are rejected before creating parent dirs or calling C APIs.
+- Keys are dotted strings or arrays of literal segments (preserving dots, e.g. Fluidd settings). Both backends cap keys at 16 segments and reject empty segments.
+- `GET` with absent/null key returns the namespace; responses preserve original key type.
+- Internal callers pass strings or `datastore.Key` to the same item methods; parsed segments borrow for the call.
+- KV records shadow table records; deleting the last shadow field clears the backing row in the same transaction.
 
 ### History
 
-- Reads and dotted mutations share the loader for migrated history and totals records.
-- Deleting a migrated history job commits its table row and its KV shadow in one transaction.
-- History totals and auxiliary fields pass on allocation and store failures. A reset builds the
-  response before it changes the persisted or the auxiliary totals.
+- Reads and dotted mutations share the loader for migrated history/totals records.
+- Deleting a migrated job commits table row and KV shadow removal in one transaction.
+- Totals and auxiliary fields propagate allocation/store failures; reset builds the response before mutating persisted/auxiliary totals.
 
 ### Job queue
 
-- A persisted queue that cannot be read fails initialization. phobos does not replace it with a
-  partial or empty queue.
-- Enqueue allocates every new job before it changes the existing queue.
-- Queue snapshots own their filename and id strings. Snapshot and persistence share a save mutex, so
-  concurrent changes cannot commit an older snapshot last. Callers release the jobs mutex before
-  saving, and backend I/O holds only the save mutex.
+- Unreadable persisted queues fail init (never replaced with partial/empty queue).
+- Enqueue allocates all new jobs before mutating the queue.
+- Queue snapshots own filename/id strings. Snapshot and persistence share a save mutex so concurrent updates cannot commit an older snapshot last; callers release the jobs mutex before saving, and backend I/O holds only the save mutex.
 
 ### Subscriptions
 
-WebSocket subscriptions allow 1,024 objects per client and 1,024 fields per object, with names up to
-256 bytes and the existing transport frame limits. The maps allocate only the requested entries.
-Fluidd subscribes to every object, and the Forge-X configuration has 262, which exceeded the previous
-cap of 256 objects. Fluidd turns on notifications and loads the console history only after the
-subscription succeeds, so rejecting that request also leaves its console empty.
+WebSocket subscriptions allow 1,024 objects/client and 1,024 fields/object (names <=256 B, within transport frame limits), allocating only requested entries. Fluidd subscribes to all objects (Forge-X has 262, exceeding the old 256 cap) and only enables notifications/console history after subscription succeeds.
 
 ### HTTP
 
-Each request head has its own absolute deadline. The default is 60 seconds, and
-`[server] http_header_timeout` accepts 1 to 3600 seconds. A value outside that range fails startup.
-The 3600-second idle default of Tornado is the maximum here and not the default, so a client that
-sends its head byte by byte (slow loris) cannot hold a connection slot for an hour. Bodies and
-upgraded sockets have their own I/O limits.
+Request heads use an absolute deadline: default 60 s, `[server] http_header_timeout` 1..3600 s (out-of-range fails startup). Tornado's 3600 s idle default is the cap, not default, mitigating slowloris. Bodies and upgraded sockets have separate I/O limits.
 
-CORS falls back to trusted IPv4 Origin hosts only when `cors_domains` is not empty.
+CORS falls back to trusted IPv4 `Origin` hosts only when `cors_domains` is non-empty.
 
 ### Extension agents
 
-- Agents identify over WebSocket and own their registered Klippy methods until they disconnect.
-- Agent events are not sent to the connection that caused them.
-- Transport code replaces `_connection_id` and adds the actual connection only to `connection.*`
-  calls.
-- Agent replies are matched on the request and the connection id. Responses are still handled while
-  an extension request waits outside Core.
-- A request has a total deadline of twenty seconds. There are at most 32 waiters globally and 16
-  owned request tasks per WebSocket.
-- A disconnect cancels and joins those tasks, wakes external callers, and removes the methods of the
-  agent.
-- Agent and method names have at most 256 bytes. There are at most 256 agents and 256 dynamic
-  methods.
+- Agents identify over WebSocket and own registered Klippy methods until disconnect.
+- Agent events are not echoed to the originating connection.
+- Transport replaces `_connection_id` and injects the real connection only on `connection.*` calls.
+- Replies match `(request_id, connection_id)` and continue processing while an extension request waits off Core.
+- Limits: 20 s total request deadline; <=32 global waiters; <=16 owned request tasks per WebSocket; <=256 B agent/method names; <=256 agents; <=256 dynamic methods.
+- Disconnect cancels/joins tasks, wakes external callers, and removes the agent's methods.

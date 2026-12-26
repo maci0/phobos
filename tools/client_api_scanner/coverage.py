@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
-"""Compare the methods that clients call with those of Moonraker and phobos.
+"""Compare client-called methods against Moonraker and phobos, emitting
+deterministic Markdown and JSON coverage tables.
 
-The result is a table in Markdown and the same data as JSON. The same input
-always gives the same files.
+Inputs (in `docs/api/client/` unless `--dir` overrides):
+  - `moonraker_methods.json` (from `tools/api_scanner`)
+  - `phobos_methods.json` (from `phobos --dump-api`)
+  - `<client>.json` (from `scan.py`: `ui`, `methods`)
 
-The input files are in docs/api/client/, unless --dir names another directory:
-  * moonraker_methods.json   the methods of Moonraker (from tools/api_scanner)
-  * phobos_methods.json      the methods phobos registers (`phobos --dump-api`)
-  * <client>.json            one for each client, from scan.py ("ui", "methods")
-
-The table lists the methods that a client calls and phobos does not register. It
-does not test what a client does without a method, or whether a registered method
-works. The input files are checked in, so the diff shows what a new version of a
-client or server changes.
+Lists client methods missing from phobos (does not verify runtime behavior).
 
 Usage:
-    python coverage.py --dir docs/api/client \
+    python coverage.py --dir docs/api/client \\
         --md docs/api/CLIENT_API_COVERAGE.md --json docs/api/client/coverage.json
 """
 

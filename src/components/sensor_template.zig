@@ -1,25 +1,15 @@
-//! A small Jinja2-subset template engine matching Moonraker's config Jinja
-//! environment (`template.py`: `jinja2.Environment('{%', '%}', '{', '}')`):
+//! Jinja2-subset template engine (`template.py`: `Environment('{%','%}','{','}')`):
+//! `{% ... %}` statements (`set`, `do`, `if/elif/else/endif`, `for/else/endfor`,
+//! `raw`), `{ ... }` expressions, `{# ... #}` comments; `-` strips outer whitespace.
 //!
-//!   * `{% ... %}`  statements   (set, do, if/elif/else/endif, for/else/endfor, raw)
-//!   * `{ ... }`    expressions   (rendered into the output text)
-//!   * `{# ... #}`  comments
+//! `Template.init` parses statements and validates expression syntax (fails fast
+//! like `config.gettemplate`). `Template.render` (MQTT sensors) provides `payload`
+//! and `set_result(name, value)`, re-parsing/evaluating expressions in a per-render
+//! arena while keeping only source and statement tree.
 //!
-//! A `-` inside a delimiter (`{%-`, `-}`) strips the whitespace outside it.
-//!
-//! `Template.init` parses the statement structure and checks the syntax of
-//! every expression (a malformed template fails there, like Moonraker's
-//! `config.gettemplate`). `Template.render` serves the MQTT sensors: it
-//! provides `payload` and a `set_result(name, value)` callable that records
-//! numeric measurements, and discards the text. Expressions are parsed again
-//! and evaluated on each render.
-//!
-//! This is not full Jinja: inheritance, macros, imports and the sandbox are
-//! missing. It implements the language subset Moonraker realistically uses.
-//! Tuple and attribute targets, block `set`, changing a list in place, and the
-//! filters that lay out text (`indent`, `wordwrap`, `batch`, `groupby`) are among
-//! what is missing. Render state lives in an arena per render; a template keeps
-//! only its source and statement tree.
+//! Omitted vs full Jinja: inheritance, macros, imports, sandbox, tuple/attribute
+//! targets, block `set`, in-place list mutation, and layout filters (`indent`,
+//! `wordwrap`, `batch`, `groupby`).
 
 const std = @import("std");
 const confighelper = @import("../config/confighelper.zig");
@@ -628,13 +618,10 @@ const Parser = struct {
         return self.parseConditional();
     }
 
-    /// Jinja inline conditional: `A if cond else B`, or `A if cond`
-    /// (undefined when cond is false). The true branch must not be
-    /// evaluated until the condition is known. So parse A in skip mode to
-    /// find `if`, evaluate cond, then rewind and parse only the chosen
-    /// branch for real. The unchosen branch is still syntax-checked in
-    /// skip mode. A skipped expression is parsed once: probing it again
-    /// would double the work at every nesting level.
+    /// Inline conditional (`A if cond [else B]`; undefined if false without else).
+    /// Skips A first to find `if`, evaluates `cond`, then rewinds to evaluate
+    /// only the chosen branch (unchosen stays syntax-checked in skip mode once,
+    /// avoiding exponential re-probing).
     fn parseConditional(self: *Parser) RenderError!Value {
         const start = self.pos;
         const outer_skip = self.skip;
@@ -2176,12 +2163,9 @@ fn floatDivmod(a: f64, b: f64) [2]f64 {
     return .{ if (div == 0) std.math.copysign(@as(f64, 0), a / b) else @round(div), mod };
 }
 
-/// Three-way numeric comparison with Python semantics. Integer-vs-integer
-/// compares exactly in i64; int-vs-float compares the integer against the
-/// float's truncated integer part plus its fraction, so large integers are
-/// never collapsed through f64 (`2**53+1 == float(2**53)` is false in
-/// Python but true if both sides are cast to f64). NaN is unordered, so it
-/// compares equal to nothing and greater/less than nothing.
+/// Python three-way numeric compare: exact i64 for int-vs-int; int-vs-float
+/// compares against truncated integer + fraction (no f64 precision collapse,
+/// e.g. `2**53+1 != float(2**53)`). NaN is unordered.
 fn numericCmp(l: Value, r: Value) ?std.math.Order {
     if (l == .integer and r == .integer) return std.math.order(l.integer, r.integer);
     const a = toFloat(l) orelse return null;
@@ -2362,11 +2346,9 @@ fn toNumber(v: Value) RenderError!Value {
     };
 }
 
-/// ASCII spelling of a trimmed numeric string for `std.fmt` parsers, held in
-/// `buf` when it differs from the text: Unicode decimal digits (Arabic-Indic,
-/// fullwidth, ...) become ASCII and Python `_` separators are dropped. Null for
-/// the hex floats and misplaced separators that `std.fmt` accepts and Python's
-/// `int()`/`float()` refuse.
+/// Normalize trimmed numeric text for `std.fmt` into `buf` when changed: maps
+/// Unicode decimal digits to ASCII, strips Python `_` separators, and returns
+/// null for hex floats or misplaced separators that Python `int()`/`float()` reject.
 fn numericText(s: []const u8, buf: *[256]u8) ?[]const u8 {
     const t = unicode_case.trim(s);
     if (confighelper.isHexFloat(t) or !confighelper.validSeparators(t)) return null;
@@ -3217,10 +3199,8 @@ test "template whitespace: newlines and Unicode spaces separate tokens like Jinj
         .{ "x", .{ .integer = 41 } },
         .{ "s", .{ .string = "caf\u{e9}" } },
     };
-    // Jinja/Python `\s` in expressions covers newlines, tabs and Unicode
-    // spaces. If the parser skipped only ASCII spaces, multiline templates and
-    // NBSP-padded expressions would not parse. (Statement and output edges are
-    // trimmed of `\r\n` elsewhere; the parser skips the gaps between tokens.)
+    // Jinja/Python `\s` includes newlines, tabs, and Unicode spaces (not just
+    // ASCII spaces), so multiline and NBSP-padded expressions parse.
     try testing.expectEqualStrings("42", try renderTextForTest(a, "{ x +\n1 }", &x));
     try testing.expectEqualStrings("41", try renderTextForTest(a, "{\nx\n}", &x));
     try testing.expectEqualStrings("41", try renderTextForTest(a, "{x\u{a0}+\u{2003}0}", &x));

@@ -206,11 +206,8 @@ pub const ConfigParser = struct {
             errdefer self.alloc.free(owned);
             self.files.append(self.alloc, .{ .path = owned }) catch return ConfigError.OutOfMemory;
         }
-        // A UTF-8 BOM at the very start (utf-8-sig files from Windows
-        // editors) is an encoding signature, not content: without stripping
-        // it the first line fails the `[section]` check and the whole file
-        // is a ParseError. Only the leading BOM is dropped; a BOM elsewhere
-        // remains data.
+        // Strip only a leading UTF-8 BOM (Windows utf-8-sig) so `[section]`
+        // parses; interior BOMs remain data.
         const text: []const u8 = if (std.mem.startsWith(u8, source, "\xef\xbb\xbf")) source[3..] else source;
 
         var current_section: ?[]const u8 = null;
@@ -431,10 +428,8 @@ pub const ConfigParser = struct {
         }
     }
 
-    /// Whole config file, owned by the caller. A missing or unreadable file
-    /// is a ParseError; allocation failure stays OutOfMemory. Bounded like
-    /// every other config read in the tree (printer.cfg caps at 4 MiB): an
-    /// unbounded read turns a corrupt/huge config into an unbounded alloc.
+    /// Read whole config file (caller-owned, bounded like printer.cfg's 4 MiB
+    /// cap). Missing/unreadable → `ParseError`; OOM stays `OutOfMemory`.
     fn readFile(self: *ConfigParser, io: std.Io, path: []const u8) ConfigError![]u8 {
         return std.Io.Dir.cwd().readFileAlloc(io, path, self.alloc, .limited(max_config_file_bytes)) catch |err| switch (err) {
             error.OutOfMemory => ConfigError.OutOfMemory,

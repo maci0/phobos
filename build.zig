@@ -1,8 +1,6 @@
 const std = @import("std");
 pub fn build(b: *std.Build) void {
-    // phobos always uses the musl that comes with Zig and never the libc of the
-    // host, also for its vendored C code. So the native target has the musl ABI
-    // by default. `-Dtarget=...` (such as arm-linux-musleabihf) overrides this.
+    // Default native target to Zig's musl (incl. vendored C); `-Dtarget=...` overrides.
     const target = b.standardTargetOptions(.{
         .default_target = .{ .abi = .musl },
     });
@@ -19,17 +17,12 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption([]const u8, "moonraker_version", moonraker_version);
     build_opts.addOption([]const u8, "phobos_version", @import("build.zig.zon").version);
 
-    // The release modes remove the debug information, which makes the binary
-    // smaller. The tests keep it, so that a stack trace can be read. `-Dprofile`
-    // keeps it in a release build too, so that perf and flamegraphs show the names
-    // of functions (see tools/perf_harness).
+    // Strip debug info in release modes unless `-Dprofile` (keeps symbols for perf/flamegraphs; tests always keep).
     const profile = b.option(bool, "profile", "Keep symbols in release builds for profiling") orelse false;
     const release = optimize != .debug and !profile;
 
-    // DataStore uses the vendored SQLite, which is compiled in and linked with the
-    // musl of Zig. Its database is compatible with the `moonraker-sql.db` of
-    // Moonraker. The other backend, `store/file_store.zig`, is written in Zig only.
-    // It needs no dependency and replaces its files by an atomic rename.
+    // Default DataStore uses vendored SQLite (musl, Moonraker `moonraker-sql.db` compatible);
+    // `store/file_store.zig` is a pure-Zig atomic-rename alternative.
     const mkmod = struct {
         fn f(bb: *std.Build, t: std.Build.ResolvedTarget, o: std.builtin.Optimize, opts: *std.Build.Step.Options, strip: bool, c_softfp: bool) *std.Build.Module {
             const m = bb.createModule(.{
@@ -38,22 +31,14 @@ pub fn build(b: *std.Build) void {
                 .optimize = o,
                 .link_libc = true,
                 .strip = strip,
-                // musl already enables PIE and the stack protector by
-                // default. They are set here so that a new default cannot
-                // remove them. Zig 0.17.1 does not accept stack_protector for
-                // x86_64, so it is set only for ARM (see hasStackProtector).
-                // If Zig supports x86 later, add it there.
+                // Pin PIE and stack protector explicitly (Zig 0.17.1 supports stack_protector on ARM only; see hasStackProtector).
                 .pic = true,
                 .stack_protector = hasStackProtector(t.result),
                 // Tests and profiling builds keep the frame pointers, because
                 // perf needs them for the call graph of a flamegraph.
                 .omit_frame_pointer = strip,
             });
-            // Remove the path of the checkout from the C code (debug
-            // information, __FILE__, asserts), so that a build in another
-            // directory is identical to the byte. Zig does this by itself only
-            // with --seed=0. SQLite needs these options too. Without them, the
-            // asserts in sqlite3.c put the path into the release binaries.
+            // Strip checkout path from C debug/__FILE__/asserts (incl. sqlite3.c) for path-independent reproducible builds.
             const build_root = bb.root.root_dir.path orelse ".";
             const prefix_map = bb.allocator.print("-ffile-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
             const debug_prefix_map = bb.allocator.print("-fdebug-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
@@ -67,19 +52,12 @@ pub fn build(b: *std.Build) void {
     }.f;
 
     const exe = b.addExecutable(.{ .name = "phobos", .root_module = mkmod(b, target, optimize, build_opts, release, softfp) });
-    // `pic=true` in the module is not enough: for some musl targets the compiler
-    // still makes an EXEC file and not a DYN file. In 0.17.1 `pie` is not an option
-    // of addExecutable, so it is set here, like `lto`.
+    // `pic=true` alone still emits ET_EXEC on some musl targets; 0.17.1 sets `pie` post-init like `lto`.
     exe.pie = true;
-    // Full RELRO: `link_z_relro=true` and `link_z_lazy=false` are the same as
-    // `-Wl,-z,relro,-z,now` (BIND_NOW, no lazy binding). They are set so that a new
-    // default of Zig cannot remove it. scripts/build-release.sh checks GNU_RELRO
-    // and BIND_NOW in the binary of every profile.
+    // Pin full RELRO (`-Wl,-z,relro,-z,now`, verified by scripts/build-release.sh).
     exe.link_z_relro = true;
     exe.link_z_lazy = false;
-    // With link-time optimization the linker can remove unused code from Zig and C
-    // together and inline between objects, which makes the binary smaller. Debug
-    // builds do not use it, because it is slow.
+    // Cross-Zig/C LTO shrinks release binaries; disabled in Debug for build speed.
     exe.lto = releaseLtoMode(optimize, softfp);
     b.installArtifact(exe);
 
@@ -104,21 +82,18 @@ pub fn build(b: *std.Build) void {
     float_probe.link_z_relro = true;
     float_probe.link_z_lazy = false;
     float_probe.lto = releaseLtoMode(optimize, softfp);
-    // This step has a name, so that the checks can compile the probe in Debug and
-    // not only in the release builds. A plain `zig build` installs only `phobos`.
+    // Named step so checks can compile the probe in Debug; plain `zig build` installs `phobos` only.
     b.step("float-abi-probe", "Build the C/Zig floating-point ABI runtime check (not installed by default)").dependOn(&b.addInstallArtifact(float_probe, .{}).step);
 
     const timezone_probe_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .pic = true, .stack_protector = hasStackProtector(target.result) });
     timezone_probe_module.addCSourceFiles(.{ .files = &.{ "src/local_time.c", "tests/fixtures/local_time_probe.c" }, .flags = if (softfp) &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", "-mfloat-abi=softfp", probe_prefix_map, probe_debug_prefix_map } else &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", probe_prefix_map, probe_debug_prefix_map } });
     const timezone_probe = b.addExecutable(.{ .name = "local-time-probe", .root_module = timezone_probe_module });
-    // The same settings as for phobos and the float probe. Without them this probe
-    // would not be PIE on x86_64 with musl, and would have no LTO in release modes.
+    // Match phobos/float-probe hardening (PIE on x86_64 musl, release LTO).
     timezone_probe.pie = true;
     timezone_probe.link_z_relro = true;
     timezone_probe.link_z_lazy = false;
     timezone_probe.lto = releaseLtoMode(optimize, softfp);
-    // As for float-abi-probe, the name lets the checks compile this probe by itself
-    // in Debug and not only through the test binary. It is not installed by default.
+    // Named step for standalone Debug compilation in checks; not installed by default.
     b.step("local-time-probe", "Build the C local-time runtime probe (not installed by default)").dependOn(&b.addInstallArtifact(timezone_probe, .{}).step);
     const test_opts = b.addOptions();
     test_opts.addOption([]const u8, "moonraker_version", moonraker_version);
@@ -127,15 +102,9 @@ pub fn build(b: *std.Build) void {
     // `zig build test --fuzz` runs the std.testing.fuzz tests of this binary with
     // input that is guided by coverage.
     const unit = b.addTest(.{ .root_module = mkmod(b, target, optimize, test_opts, false, softfp), .filters = if (test_filter) |filter| &.{filter} else &.{} });
-    // This compiles the same binary as the test step, with the path of
-    // local-time-probe, but does not run or install it. It uses `unit` and no second
-    // addTest. With a filter, a second one would have another cache key, and the
-    // whole module would be compiled and linked again.
+    // Reuse `unit` (avoiding a second addTest cache key) to compile test binary with local-time-probe without running/installing.
     b.step("test-check", "Compile the test binary without running it (installs nothing)").dependOn(&unit.step);
-    // scripts/check.sh uses this step to compile everything in Debug: phobos, both
-    // probes and the test binary. Add a new artifact here, so that the script needs
-    // no list of its own. The step depends on the compile steps of the probes and
-    // not on their install steps, so it installs only phobos.
+    // Used by scripts/check.sh to compile all Debug artifacts (phobos, probes, test binary); installs only phobos.
     const compile_all = b.step("compile-all", "Compile every artifact in the current mode (probes and test binary included)");
     compile_all.dependOn(b.getInstallStep());
     compile_all.dependOn(&float_probe.step);
@@ -143,12 +112,8 @@ pub fn build(b: *std.Build) void {
     compile_all.dependOn(&unit.step);
     const run_unit = b.addRunArtifact(unit);
     if (test_filter != null) {
-        // The filter is compiled into the test binary. The test in main that
-        // refers to all declarations (main.test_0) always runs, also when the
-        // filter matches nothing else, and the runner then exits with 0. A typing
-        // error in the filter would look like a passed test. So this shell command
-        // runs the binary once and fails unless another test ran too, which it
-        // sees from a line "<n>/<total> ..." that is not main.test_0.
+        // `main.test_0` always runs even when `-Dtest-filter` matches nothing, exiting 0;
+        // fail unless at least one non-`main.test_0` `<n>/<total> ...` line ran.
         const guard = b.addSystemCommand(&.{
             "sh", "-c",
             "out=$(mktemp) || exit 1; trap 'rm -f \"$out\"' EXIT; " ++
@@ -162,9 +127,7 @@ pub fn build(b: *std.Build) void {
         b.step("test", "Run unit tests").dependOn(&run_unit.step);
     }
     b.step("test-artifact", "Install test binary without running it").dependOn(&b.addInstallBinFile(unit.getEmittedBin(), "phobos-tests").step);
-    // These two steps are here so that `zig build --help` lists the checks that
-    // contributors have to run. `fmt` only checks and changes no file. `check` runs
-    // the same script as CI.
+    // Expose `fmt` (check-only) and `check` (CI checks script) in `zig build --help`.
     const fmt_step = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--check", "build.zig", "build.zig.zon", "src", "tests", "examples", "tools", "conformance", "api" });
     b.step("fmt", "Check formatting (same file set as scripts/check.sh)").dependOn(&fmt_step.step);
     const check_step = b.addSystemCommand(&.{ "bash", "scripts/check.sh" });
@@ -172,12 +135,8 @@ pub fn build(b: *std.Build) void {
     b.step("check", "Run the checks of CI on this machine (scripts/check.sh)").dependOn(&check_step.step);
 }
 
-/// Compile the vendored SQLite into `module`. SQLite is the largest part of the
-/// binary, so the options below leave out what phobos does not use, such as
-/// extension loading, deprecated functions and the shared cache. There is no -O
-/// option, because the optimize mode of the module applies: ReleaseSmall also
-/// builds SQLite for size. With -O2 the ReleaseSmall binary for cortex_a7 was
-/// 284,112 bytes larger.
+/// Compile vendored SQLite into `module`, omitting unused features (extensions, deprecated APIs, shared cache).
+/// Omit `-O` so module optimize mode applies (`-O2` inflated cortex_a7 ReleaseSmall by 284,112 B).
 fn addVendoredSqlite(b: *std.Build, module: *std.Build.Module, softfp: bool, prefix_map: []const u8, debug_prefix_map: []const u8) void {
     const flags = &[_][]const u8{
         "-DSQLITE_THREADSAFE=1",
@@ -212,9 +171,7 @@ fn addVendoredSqlite(b: *std.Build, module: *std.Build.Module, softfp: bool, pre
     });
 }
 
-/// Return whether to set the stack protector. Zig 0.17.1 accepts it for ARM. For
-/// x86_64 it fails with "selected target does not support stack protection", so
-/// this returns null there and for all others, which keeps the default of libc.
+/// Enable stack protector on ARM only; Zig 0.17.1 rejects it on x86_64 (null keeps libc default).
 fn hasStackProtector(target: std.Target) ?bool {
     return switch (target.cpu.arch) {
         .arm, .aarch64 => true,
@@ -228,8 +185,7 @@ fn validateSoftfp(target: std.Target) error{ UnsupportedTarget, UnsupportedFloat
 }
 
 fn releaseLtoMode(optimize: std.builtin.Optimize, softfp: bool) std.zig.LtoMode {
-    // With full LTO, Zig 0.17 passes the arguments of C softfp calls in VFP
-    // registers, but the Zig code still uses the base ABI.
+    // Zig 0.17 full LTO moves C softfp args to VFP registers while Zig keeps base ABI.
     return if (optimize == .debug or softfp) .none else .full;
 }
 

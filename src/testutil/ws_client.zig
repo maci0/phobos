@@ -1,15 +1,6 @@
-//! Minimal WebSocket test client.
-//!
-//! Drives the real server transport: opens a TCP stream to a
-//! `TestServer`, performs the RFC6455 upgrade handshake, then exchanges
-//! frames. Per RFC6455 the client MUST mask every data frame it sends; the
-//! server (`std.http.WebSocket.readSmallMessage`) rejects unmasked client
-//! frames with `MissingMaskBit`, so this client builds masked frames by hand.
-//! Frames from the server are unmasked, and this client parses them so.
-//!
-//! The client cannot use `std.http.WebSocket`: its writer emits server-style
-//! (unmasked) frames, which the server would reject. Only this test client
-//! builds RFC6455 frames by hand; the server uses std.http.WebSocket.
+//! Minimal RFC6455 WebSocket test client for `TestServer`: hand-builds masked
+//! client frames (`std.http.WebSocket` emits unmasked server frames, which the
+//! server rejects with `MissingMaskBit`) and parses unmasked server frames.
 
 const std = @import("std");
 const Io = std.Io;
@@ -1068,18 +1059,10 @@ test "WS: response and notifications never interleave (each frame is intact vali
     try std.testing.expectEqual(@as(usize, notif_count), got_notifs);
 }
 
-// ---------------------------------------------------------------------------
-// Notifications over real sockets
-//
-// These tests drive a real emitting handler over HTTP and assert the
-// notification arrives at a connected WebSocket client. A handler that calls
-// emit where it needs emitLocked deadlocks here, as spoolman did.
-//
-// Notifications are emitted synchronously inside the handler (under the Core
-// lock), so the frame is already in the kernel buffer by the time the HTTP
-// response returns. `nextDataFrame` reads under `read_timeout_secs`, so a
-// handler that emits nothing fails with `error.Timeout` instead of hanging.
-// ---------------------------------------------------------------------------
+// Notifications over real sockets: trigger an emitting HTTP handler and assert
+// arrival on a connected WS client (catches `emit` vs `emitLocked` deadlocks).
+// Emits synchronously under Core before HTTP returns; `nextDataFrame` bounds
+// waits with `read_timeout_secs` (`error.Timeout` if nothing arrives).
 
 test "WS: spoolman POST spool_id emits notify_active_spool_set" {
     const alloc = std.testing.allocator;

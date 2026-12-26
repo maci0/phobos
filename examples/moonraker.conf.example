@@ -1,120 +1,71 @@
-# Example configuration for phobos. The format is Moonraker's.
+# Example phobos configuration (Moonraker INI format).
+# Copy to <data-path>/config/moonraker.conf and start with `-d <data-path>` (or `-c <file>`).
 #
-# Copy this file to <data-path>/config/moonraker.conf, change what you need and
-# start phobos with `-d <data-path>`. To use a file in another place, start it
-# with `-c <file>`.
-#
-# Every option below shows its default, unless the comment says otherwise. What
-# you set here wins over the default. An `[include ...]` line adds other files,
-# and the later of two values wins. phobos reads no settings from environment
-# variables. It uses HOME only to expand `~/...` paths, also those of the MQTT
-# credential files.
-#
-# When a value is invalid, phobos does not start and names the option. In the
-# section of an optional component, such as [mqtt], [spoolman] or
-# [power <name>], a bad value only turns that component off, with a warning in
-# the log. An option name that phobos does not know is ignored without a
-# message, as in Moonraker, so check the spelling.
-#
-# Keep passwords out of this file, and never commit real ones. The MQTT user and
-# password belong in <data-path>/moonraker.secrets. Refer to them here as
-# {secrets.mqtt.password}. See docs/MQTT.md.
+# Values below show defaults unless noted; `[include ...]` merges extra files (later wins).
+# No settings come from env vars (HOME expands `~/...` paths, incl. MQTT credential files).
+# Invalid core options fail startup; invalid optional component options disable only that
+# component with a warning; unknown option names are ignored (matching Moonraker).
+# Keep passwords out of this file; store MQTT creds in <data-path>/moonraker.secrets and
+# reference as {secrets.mqtt.password} (docs/MQTT.md).
 
 [server]
-# Address and port that phobos listens on. 127.0.0.1 only lets programs on this
-# machine connect. To reach phobos from other machines, set 0.0.0.0 or ::, and
-# set up [authorization] below first. phobos has no TLS. If it must be reachable
-# from outside a network that you trust, put a TLS proxy in front of it.
+# Bind address/port. 127.0.0.1 is local-only; for 0.0.0.0/:: configure [authorization] first.
+# No built-in TLS — front with a TLS reverse proxy outside trusted networks.
 host: 127.0.0.1
 port: 7125
-# Unix socket of Klippy, Klipper's process. Change it when your Klipper creates
-# the socket somewhere else.
+# Klippy Unix socket path.
 klippy_uds_address: /tmp/klippy_uds
-# Take the address of a client from the X-Forwarded-For and X-Real-Ip headers
-# that a reverse proxy adds. Set false when clients reach phobos directly, so
-# that they cannot claim another address.
+# Trust X-Forwarded-For / X-Real-Ip from trusted proxies (set false if directly exposed).
 use_xheaders: true
-# How many WebSocket connections may be open at once. phobos refuses any more.
-# Must be 1 or more.
+# Max concurrent WebSocket connections (>=1).
 max_websocket_connections: 50
-# Seconds that a client may take to send the headers of one HTTP request, from 1
-# to 3600. Lower it to get rid of clients that hold a connection by sending very
-# slowly.
+# HTTP request header deadline and body read-stall timeout in seconds (1..3600).
 http_header_timeout: 60
-# Seconds that phobos waits for the next data of an HTTP request body, from 1 to
-# 3600. A long upload is fine as long as data keeps coming.
 http_body_timeout: 60
 
 [authorization]
-# Clients that may use everything without a login. Write IP addresses, networks
-# such as 192.168.1.0/24, or exact hostnames, separated by spaces, commas or
-# new lines, and list as few as you can. Hostnames need the program `getent` and
-# a name server that you trust (see "Trusted hostnames" in the README).
-# Without this option, or with an empty value, nobody is trusted and everyone
-# must log in. If no entry is usable, phobos does not start. Only a file without
-# any [authorization] section trusts 127.0.0.1 by itself.
+# Unauthenticated clients: IPs, CIDRs (e.g. 192.168.1.0/24), or exact hostnames (space/comma/newline
+# separated; hostnames require `getent` + trusted DNS, see README "Trusted hostnames").
+# Omitted/empty trusts nobody; all-invalid fails startup; absent [authorization] trusts 127.0.0.1 only.
 trusted_clients: 127.0.0.1
-# Set true to ask trusted clients for a login too. It takes effect once you have
-# created a user.
+# Require login even from trusted_clients once >=1 user exists.
 force_logins: false
-# Accept the generated API key in the X-Api-Key header. Set false when no
-# program of yours uses the key.
+# Accept X-Api-Key header.
 enable_api_key: true
-# Days until a login ends and the user must log in again (the lifetime of the
-# refresh token). Must be 1 or more.
+# Refresh-token lifetime in days (>=1).
 login_timeout: 90
-# Lock an address out after this many failed logins in a row, until phobos
-# restarts. No limit of this kind by default. Must be 1 or more.
+# Optional consecutive failed-login IP lockout until restart (>=1; disabled by default).
 # max_login_attempts: 5
-# Web pages on other addresses that may use phobos from a browser. None by
-# default. You need this for a web interface that another server delivers. `*`
-# allows every page; avoid it unless you want that.
+# Allowed cross-origin web UIs (none by default; avoid `*` unless intended).
 # cors_domains: https://ui.example
 
 [database]
-# How phobos stores its data: sqlite, or file for JSON files. phobos does not
-# start with any other value.
+# Storage backend: sqlite | file (other values fail startup).
 backend: sqlite
-# Where the data is. The default, also when the value is empty, is
-# <data-path>/database/moonraker-sql.db for sqlite and <data-path>/database for
-# file. phobos refuses ':memory:', because such a database is gone after a
-# restart. Only tests and --dump-api use it.
+# Override path (default: <data-path>/database/moonraker-sql.db for sqlite, database/ for file; ':memory:' refused).
 # path: /path/to/moonraker-sql.db
-# Turn on the /debug/database/* calls to look into the database. They bypass its
-# protection, so set true only while you need them. The namespace
-# authorized_users stays closed even then.
+# Enable /debug/database/* (bypasses namespace guards; authorized_users remains blocked).
 # enable_database_debug: false
 
 [file_manager]
-# How phobos notices files that other programs change: inotify or none. Set none
-# when the kernel has no inotify, as on Forge-X printers. phobos does not start
-# with inotify there. With none it only reports the changes it makes itself.
+# External change watcher: inotify | none (set none on kernels without inotify, e.g. Forge-X).
 file_system_observer: inotify
-# What happens when an upload asks to be printed and the printer is busy. true
-# adds it to the job queue. false only stores the file.
+# Queue print=true uploads when busy instead of only storing.
 queue_gcode_uploads: false
 
-# Optional sections. Add one only when you need it.
-#   [machine]       provider, supervisord_config_path, script_path and
-#                   script_timeout (seconds, default 30; must be positive)
-#   [mqtt]          broker address, QoS, status objects (docs/MQTT.md)
-#   [spoolman]      server (required) and sync_rate
-#   [power <name>]  power devices that phobos can switch (docs/POWER_BUTTONS.md)
-#   [wled <name>]   WLED strips, by http (address, port) or serial (serial, baud)
-#   [webcam <name>] stream_url (required) and display options
-#   [notifier <name>] url and events (both required)
-#   [sensor <name>] MQTT topics of a sensor and the size of its store
-#   [job_queue]     load_on_startup, automatic_transition, and the G-code to run
-#                   between two jobs
-#   [data_store]    gcode_store_size (default 1000) and temperature_store_size
-#                   (default 1200). 0 keeps the default. phobos does not start
-#                   with a negative value.
-#   [update_manager] enable_auto_refresh, refresh_interval (hours, default 168;
-#                   must be positive) and refresh_window (such as 0-5: two
-#                   different hours from 0 to 23)
-#   [announcements] subscriptions, dev_mode, enable_moonlight
+# Optional sections (omit if unused):
+#   [machine]         provider, supervisord_config_path, script_path, script_timeout (>0 s, default 30)
+#   [mqtt]            broker address, QoS, status objects (docs/MQTT.md)
+#   [spoolman]        server (required), sync_rate
+#   [power <name>]    switchable devices (docs/POWER_BUTTONS.md)
+#   [wled <name>]     HTTP (address, port) or serial (serial, baud) WLED strips
+#   [webcam <name>]   stream_url (required), display options
+#   [notifier <name>] url, events (both required)
+#   [sensor <name>]   MQTT sensor topics, store size
+#   [job_queue]       load_on_startup, automatic_transition, inter-job G-code
+#   [data_store]      gcode_store_size (1000), temperature_store_size (1200); 0=default, <0 fails startup
+#   [update_manager]  enable_auto_refresh, refresh_interval (>0 h, default 168), refresh_window (e.g. 0-5: 2 distinct hours 0..23)
+#   [announcements]   subscriptions, dev_mode, enable_moonlight
 #   [octoprint_compat] enable_ufp, flip_h, flip_v, rotate_90, webcam_enabled
-#   [timelapse]     how to record and render (docs/TIMELAPSE.md)
-#   [feather_updates] update_key, the name of the [update_manager <name>] client
-#                   (default forge-x; an empty value or one longer than 64
-#                   characters turns the component off)
+#   [timelapse]       capture/render settings (docs/TIMELAPSE.md)
+#   [feather_updates] update_key (default forge-x; empty or >64 chars disables component)

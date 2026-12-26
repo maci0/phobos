@@ -1,17 +1,7 @@
-//! Zeroconf / SSDP discovery shim.
-//!
-//! Mirrors Moonraker's `components/zeroconf.py`: a single HTTP-only,
-//! unauthenticated endpoint serving the UPnP/SSDP device description XML.
-//!
-//!   GET /server/zeroconf/ssdp, as Moonraker's _handle_xml_request
-//!     (transports=HTTP, wrap_result=False, content_type="application/xml",
-//!      auth_required=False)
-//!
-//! In Moonraker the handler raises a 404 ("Moonraker SSDP Device not
-//! registered") until the device has been advertised over the network
-//! (zeroconf.py:303-305). phobos performs no SSDP advertisement, so the device
-//! is never registered and the endpoint always returns Not Found. The route
-//! is registered statically so that it is part of the API.
+//! Zeroconf/SSDP shim (`zeroconf.py` `_handle_xml_request`): static HTTP-only,
+//! unauthenticated `GET /server/zeroconf/ssdp` (`application/xml`,
+//! `wrap_result=False`). Always returns 404 `"Moonraker SSDP Device not registered"`
+//! since phobos does not advertise SSDP.
 
 const std = @import("std");
 const registry = @import("../server/registry.zig");

@@ -1,27 +1,13 @@
 #!/usr/bin/env python3
-"""List the Moonraker JSON-RPC methods that a client calls.
+"""Extract Moonraker JSON-RPC methods called by web/touchscreen clients via tree-sitter.
 
-The script reads the source code of the client and finds the calls that send a
-method name. It knows these clients and calls:
+Clients/idioms:
+  Mainsail, Fluidd          TS/Vue   Vue.$socket.emit('m', ...), baseEmit('m', ...)
+  KlipperScreen             Python   self._ws.send_method('m', ...), self._send_action(w, 'm', ...)
+  GuppyScreen, HelixScreen  C++      ws.send_jsonrpc("m", ...)
 
-    Mainsail, Fluidd            TypeScript / Vue   Vue.$socket.emit('m', ...)
-                                                   baseEmit('m', ...)
-    KlipperScreen               Python (GTK)       self._ws.send_method('m', ...)
-                                                   self._send_action(w, 'm', ...)
-    GuppyScreen, HelixScreen    C++  (LVGL)        ws.send_jsonrpc("m", ...)
-
-phobos takes the place of Moonraker, so a method that a client calls and phobos
-does not register breaks that client. The result is a JSON file. The same
-source always gives the same file, so when a client has a new version, the diff
-shows what changed. tools/api_scanner does the same for Moonraker itself.
-
-The source is parsed with tree-sitter (tree-sitter-typescript, -python and -cpp),
-not searched with regular expressions. For each language there is a list of
-functions that send a method, with the position of the argument that holds the
-name. Only names that are written as string literals are found.
-
-Usage:
-    python scan.py <src_dir> --ui guppyscreen --version v1.0 [-o out.json]
+Deterministic JSON output for literal method names only.
+Usage: python scan.py <src_dir> --ui guppyscreen --version v1.0 [-o out.json]
 """
 
 from __future__ import annotations
@@ -37,18 +23,13 @@ import tree_sitter as ts
 
 def _lang(modname: str, attr: str = "language") -> ts.Language:
     mod = __import__(modname)
-    # tree_sitter.Language takes the PyCapsule that the language module returns.
-    # ty cannot follow getattr and would choose the deprecated overload for int,
-    # so the cast is needed.
+    # Cast PyCapsule return for ty (getattr would resolve to deprecated int overload).
     from typing import cast
 
     return ts.Language(cast("object", getattr(mod, attr)()))
 
 
-# How to find the calls in one language. `callees` maps the name of a function
-# that sends a method to the position of the argument with the method name. The
-# first argument of _send_action in KlipperScreen is a widget, so its method is
-# argument 1.
+# Per-language callee -> method-arg index (_send_action arg 0 is widget -> idx 1).
 class Spec:
     def __init__(self, lang, exts, call_types, args_field, str_types, str_child, callees):
         self.parser = ts.Parser(lang)
@@ -61,10 +42,7 @@ class Spec:
 
 
 def _build_specs():
-    # All three grammars are needed. A grammar that is missing or has another ABI
-    # must stop the script here. In an earlier version such an error was ignored:
-    # a broken tree-sitter update then gave an empty list with exit code 0, and
-    # the matrix would have shown a client that calls nothing.
+    # Fail fast if any grammar is missing/ABI-mismatched (avoid silent empty output).
     specs = []
     specs.append(Spec(_lang("tree_sitter_typescript", "language_typescript"),
                       {".ts", ".js", ".vue"}, {"call_expression"}, "arguments",
@@ -99,11 +77,7 @@ def _string_value(node, str_types, child_type):
 
 
 def _callee_name(fn):
-    """Return the name of the function that is called, in any of the languages.
-
-    That is a plain identifier, or the last name of a member_expression
-    (TypeScript), an attribute (Python) or a field_expression (C++).
-    """
+    """Return callee name (identifier or trailing member/attribute/field name)."""
     if fn is None:
         return None
     if fn.type == "identifier":
@@ -146,9 +120,7 @@ def _scan(spec, code, base_line, file_rel, out):
                 args = _args(node, spec.args_field)
                 if len(args) > idx:
                     method = _string_value(args[idx], spec.str_types, spec.str_child)
-                    # The method must have a known first part and no empty part.
-                    # A string such as "machine.update." is only the start of a
-                    # name; the client adds the rest at run time.
+                    # Require known root prefix and no empty segments (skips partial prefixes).
                     parts = method.split(".") if method else []
                     if (len(parts) >= 2 and parts[0] in RPC_PREFIXES and all(parts)):
                         out.append({"method": method, "file": file_rel, "line": base_line + node.start_point[0]})

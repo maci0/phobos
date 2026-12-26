@@ -1,12 +1,6 @@
-//! JobState component: tracks Klippy's print_stats and reports state changes
-//! to History and JobQueue.
-//!
-//! Equivalent to `vendor/moonraker/moonraker/components/job_state.py`.
-//!
-//! This component receives `print_stats` data from Klippy status updates,
-//! detects state changes (from standby through printing, paused and resumed to
-//! complete, error or cancelled), and notifies History (for live job tracking)
-//! and JobQueue (for auto-advance) directly.
+//! JobState (mirrors `job_state.py`): tracks Klippy `print_stats` transitions
+//! (standby → printing/paused/resumed → complete/error/cancelled) and notifies
+//! History and JobQueue under Core.
 
 const std = @import("std");
 const jv = @import("../json/value.zig");
@@ -197,11 +191,9 @@ pub const JobStateCtx = struct {
         if (self.job_queue_sink) |sink| if (self.job_queue_ctx) |ctx| sink(ctx, event, prev_ps, new_ps);
     }
 
-    /// Borrowed snapshot of the current stats, valid only until the next
-    /// updateStats, which recycles the inactive arena. Callers that need the
-    /// values longer must dup them under Core. Mutations (statusUpdate and
-    /// handleDisconnect) run under Core, so a Core holder is safe; off-Core
-    /// callers must not borrow (see analysis).
+    /// Borrowed snapshot valid until the next `updateStats` (which recycles the
+    /// inactive arena). Safe only under Core (dup if kept longer); off-Core
+    /// callers must not borrow.
     pub fn getLastStats(self: *JobStateCtx) std.json.ObjectMap {
         return self.last_print_stats;
     }

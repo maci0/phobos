@@ -2,46 +2,32 @@
 
 # phobos
 
-phobos is an API server for [Klipper](https://www.klipper3d.org/) 3D printers. It does the job of
-[Moonraker](https://github.com/Arksine/moonraker) in one static binary, for printers with little
-memory. Fluidd and Mainsail connect to it as they are, and the printer needs no Python for it.
+Static single-binary [Klipper](https://www.klipper3d.org/) API server implementing [Moonraker](https://github.com/Arksine/moonraker) for low-memory printers. Fluidd and Mainsail connect directly; no Python required on the printer.
 
-The [website](https://maci0.github.io/phobos/) has a
-[guided installation](https://maci0.github.io/phobos/install.html) and an
-[API browser](https://maci0.github.io/phobos/api.html). The same installation steps are below, under
-[Printer installation](#printer-installation), and the guides are listed under
-[Documentation](#documentation).
+[Website](https://maci0.github.io/phobos/): [guided install](https://maci0.github.io/phobos/install.html) and [API browser](https://maci0.github.io/phobos/api.html). Local guides: [Printer installation](#printer-installation), [Documentation](#documentation).
 
 ## Does it run on your printer?
 
-- FlashForge Adventurer 5M and 5M Pro (AD5M) with Forge-X: yes. phobos runs in production on a real
-  Adventurer 5M.
-- Adventurer 5M and 5M Pro with Z-Mod: only as a read-only trial beside Moonraker. The trial has not
-  been run on that firmware yet.
-- AD5X with Z-Mod: there is an experimental build. It has never run on the printer.
-- Other Klipper hosts: there are static Linux builds for ARM and x86-64. Choose one
-  [by CPU](docs/BUILDS.md) and check your firmware yourself.
+- **FlashForge Adventurer 5M / 5M Pro (AD5M) with Forge-X**: yes; runs in production on a real AD5M.
+- **AD5M / 5M Pro with Z-Mod**: isolated read-only trial beside Moonraker only (not yet run on Z-Mod).
+- **AD5X with Z-Mod**: experimental MIPS build (never run on hardware).
+- **Other Klipper hosts**: static Linux ARM/x86-64 builds; pick [by CPU](docs/BUILDS.md) and verify firmware compatibility yourself.
 
 ## Why it is small
 
-The picture above is to scale. The disc is Moonraker's idle memory on an Adventurer 5M, 36,608 KiB,
-and the moon is phobos v0.15.0 with 6,096 KiB, [measured on 2026-12-26](docs/MEMORY.md). On a PC,
-idle, it was 55,352 KiB against 6,088.
+The banner above is to scale: disc = Moonraker idle memory on AD5M (36,608 KiB), moon = phobos v0.15.0 (6,096 KiB), [measured 2026-12-26](docs/MEMORY.md). PC idle: 55,352 KiB vs 6,088 KiB.
 
 | On the Adventurer 5M | phobos v0.15.0 | Moonraker |
 | --- | ---: | ---: |
-| Memory when idle | 6,096 KiB | 36,608 KiB |
-| Highest memory under load | 8,436 KiB | 37,340 KiB |
-| CPU time for one `/server/info` | 0.37 ms | 6.28 ms |
-| CPU time for one page of the print history | 5.83 ms | 21.2 ms |
-| Slowest of 100 mixed requests (p99) | 8.69 ms | 24.9 ms |
+| Idle memory | 6,096 KiB | 36,608 KiB |
+| Peak memory under load | 8,436 KiB | 37,340 KiB |
+| CPU time per `/server/info` | 0.37 ms | 6.28 ms |
+| CPU time per print-history page | 5.83 ms | 21.2 ms |
+| Mixed-request p99 latency | 8.69 ms | 24.9 ms |
 
-[PERFORMANCE.md](docs/PERFORMANCE.md) has all workloads, and the one result in which Moonraker was
-faster.
+All workloads (including the one where Moonraker was faster): [PERFORMANCE.md](docs/PERFORMANCE.md).
 
-Moonraker is about 36,000 lines of Python on asyncio. phobos is written in Zig 0.17, links musl
-statically and limits the size of its buffers, because its main target is a 32-bit ARM Cortex-A7.
-The [API coverage table](docs/api/API_COVERAGE.md) lists where the two behave differently.
+Moonraker is ~36,000 lines of Python/asyncio; phobos is Zig 0.17, statically linked with musl and bounded buffers for 32-bit ARM Cortex-A7. Behavioral differences: [API coverage table](docs/api/API_COVERAGE.md).
 
 > Phobos is the larger and faster of Mars's two moons, and still only about 26 km long.
 
@@ -49,75 +35,53 @@ The [API coverage table](docs/api/API_COVERAGE.md) lists where the two behave di
 
 Latest release: [v0.15.1](docs/releases/v0.15.1.md).
 
-An automatic check compares the names of the endpoints, JSON-RPC methods and notifications in phobos
-with those of Moonraker `73e8d797660c`. It does not prove that they behave the same. The
-[coverage table](docs/api/API_COVERAGE.md) and [TODO.md](TODO.md) list the known differences.
+Automated checks match registered endpoint, JSON-RPC method, and notification names against Moonraker `73e8d797660c` (does not prove behavioral parity; known differences in [coverage table](docs/api/API_COVERAGE.md) and [TODO.md](TODO.md)).
 
-phobos has:
+Implemented:
+- Klipper bridge, SQLite database, HTTP and WebSocket transports
+- MQTT 3.1/3.1.1/5, Spoolman, RSS feeds
+- GPIO buttons, PanelDue, extension agents
+- All 14 Moonraker power device types, WLED, TD-1
+- Git, web, and ZIP updates
 
-- the connection to Klipper, the SQLite database, and the HTTP and WebSocket interfaces
-- MQTT 3.1, 3.1.1 and 5, Spoolman and RSS feeds
-- GPIO buttons, PanelDue and extension agents
-- all 14 of Moonraker's power device types, WLED and TD-1
-- updates from Git, web and ZIP sources
+Deliberate limits:
+- Host reboot/shutdown return `ok` as no-ops.
+- Never runs `apt` or `pip` (no package-update runner included).
+- `notify_sudo_alert` and `notify_cpu_throttled` are never emitted.
+- Full Jinja2, LDAP, and Apprise are out of scope.
 
-Its limits:
-
-- Rebooting or shutting down the host answers `ok` and does nothing.
-- phobos never runs `apt` or `pip`. It does not include the runner that package updates need.
-- The notifications `notify_sudo_alert` and `notify_cpu_throttled` are never sent.
-- Full Jinja2, LDAP and Apprise are out of scope.
-
-With `--compat forge-x`, phobos converts Forge-X uploads, starts prints with the stock print macros
-and follows Forge-X's update behavior. Without it, the profile is `moonraker`. The built-in
-[timelapse](docs/TIMELAPSE.md) and the support for Forge-X's Feather screen load from their own
-configuration sections. [FORGE_X.md](docs/api/FORGE_X.md) lists what is implemented and which checks
-on the printer are still open.
+`--compat forge-x` enables Forge-X upload conversion, stock print macros, and Forge-X update behavior (default profile: `moonraker`). Built-in [timelapse](docs/TIMELAPSE.md) and Forge-X Feather support load from their own config sections. Status and open hardware checks: [FORGE_X.md](docs/api/FORGE_X.md).
 
 ### Upgrading
 
-From v0.11.0 or older, read the [upgrade notes](docs/releases/v0.12.0.md#upgrade-notes) first:
-
-- An invalid option in an optional section now turns off only that component. Before, phobos did not
-  start.
-- When one power section has a missing or unknown `type`, phobos loads no power device at all.
-- Git updates refuse a checkout with local changes.
-- `channel: dev` no longer takes prereleases.
-- After the upgrade, look at `failed_components` and `warnings` in `/server/info`.
+From v0.11.0 or older ([upgrade notes](docs/releases/v0.12.0.md#upgrade-notes)):
+- Invalid options in optional sections now disable only that component (previously blocked startup).
+- Any power section with missing/unknown `type` disables all power devices.
+- Git updates refuse dirty checkouts.
+- `channel: dev` excludes prereleases.
+- Inspect `failed_components` and `warnings` in `/server/info` after upgrading.
 
 From v0.10.0 or older, also:
-
-- Power devices that were only simulated before report `error` until their section has
-  `enable_native_driver: true`. Read [POWER_BUTTONS.md](docs/POWER_BUTTONS.md) first.
-- The print time estimator does not run and is not downloaded unless you turn it on
-  ([ANALYSIS.md](docs/ANALYSIS.md)).
+- Previously simulated power devices report `error` until `enable_native_driver: true` is set ([POWER_BUTTONS.md](docs/POWER_BUTTONS.md)).
+- Print-time estimator is off and not downloaded unless enabled ([ANALYSIS.md](docs/ANALYSIS.md)).
 
 ## Printer installation
 
-phobos is added to a printer that already has one of these firmwares. Klipper and the web interface
-stay as they are. On Forge-X, [one command](#run-on-a-forge-x-printer) installs it. Choose the guide
-for your firmware and model:
+Installs alongside existing Klipper and web UIs. On Forge-X, [one command](#run-on-a-forge-x-printer) installs it.
 
 | Firmware and printer | Status | Guide |
 | --- | --- | --- |
-| Forge-X, AD5M / AD5M Pro | Production deployment and API service startup checked on a real AD5M | [Install and select phobos at boot](#run-on-a-forge-x-printer) |
+| Forge-X, AD5M / AD5M Pro | Production deployment and boot startup verified on real AD5M | [Install and select phobos at boot](#run-on-a-forge-x-printer) |
 | Z-Mod, AD5M / AD5M Pro | Experimental read-only trial; production compatibility incomplete | [Isolated Z-Mod trial](#try-on-a-z-mod-ad5m-printer) |
 | Z-Mod, AD5X | Experimental MIPS build; hardware and production compatibility unverified | [Build the AD5X binary](#build-for-a-z-mod-ad5x) |
 
-On other models, check the CPU, the kernel and the firmware yourself. The camera, parking and print
-macro functions have the limits listed in the [Forge-X tracker](docs/api/FORGE_X.md).
+On other models, verify CPU, kernel, and firmware yourself. Camera, parking, and print-macro limits: [Forge-X tracker](docs/api/FORGE_X.md).
 
 ### Download the AD5M binary
 
-Both guides for the FlashForge Adventurer 5M and 5M Pro use the Cortex-A7 file
-`phobos-v0.15.1-arm-linux-musleabihf`. For other Klipper hosts, find the file for your processor in
-the [build guide](docs/BUILDS.md). SQLite is inside the file, and the printer needs neither a Zig
-compiler nor Python for it. Timelapse videos need an installed FFmpeg; see
-[timelapse](docs/TIMELAPSE.md).
+AD5M / 5M Pro guides use Cortex-A7 `phobos-v0.15.1-arm-linux-musleabihf` (other CPUs: [BUILDS.md](docs/BUILDS.md)). SQLite is bundled; neither Zig nor Python is needed on the printer. Timelapse requires FFmpeg ([TIMELAPSE.md](docs/TIMELAPSE.md)).
 
-Download and check the release on your computer. Then follow the guide for your firmware, which
-copies it to the printer. Keep the files on persistent storage there: `/tmp` is a small RAM
-filesystem on these printers.
+Download and verify on your workstation, then copy to persistent storage on the printer (`/tmp` is a small RAM filesystem):
 
 ```sh
 mkdir -p ~/phobos-v0.15.1 &&
@@ -127,15 +91,13 @@ curl -fLO https://github.com/maci0/phobos/releases/download/v0.15.1/SHA256SUMS &
 grep '  phobos-v0.15.1-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
 ```
 
-macOS and BSD have no `sha256sum`. Use this as the last command there:
+macOS/BSD (`shasum` instead of `sha256sum`):
 
 ```sh
 grep '  phobos-v0.15.1-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -
 ```
 
-`SHA256SUMS` comes from the same release as the binary, so this check only proves that the download
-is not damaged. With the GitHub CLI `gh` you can also verify the build attestation of both files.
-That signature ties them to the tagged CI build:
+`SHA256SUMS` checks integrity only; verify CI build provenance with `gh`:
 
 ```sh
 gh attestation verify phobos-v0.15.1-arm-linux-musleabihf --repo maci0/phobos
@@ -144,98 +106,64 @@ gh attestation verify SHA256SUMS --repo maci0/phobos
 
 ### Run on a Forge-X printer
 
-One command on your computer installs the latest release, or updates an older phobos. Use the address
-of your printer:
+One-command install/update from your workstation (substitute printer IP):
 
 ```sh
 ssh root@192.168.0.150 "chroot /data/.mod/.forge-x curl -fsSL https://maci0.github.io/phobos/install.sh | sh"
 ```
 
-[The script](site/install.sh) stops if the printer prints or heats, checks the SHA-256 of the
-download, and saves the database and the old program in `/data/phobos-backup-<date>`. Then it starts
-phobos, now and at every boot. If phobos does not answer, the old server comes back. With
-`sh -s -- vX.Y.Z` in place of the last `sh` it installs that release, and with `sh -s -- --remove` it
-goes back to Moonraker.
+[`site/install.sh`](site/install.sh) aborts if printing or heating, verifies SHA-256, backs up the database and previous binary to `/data/phobos-backup-<date>`, enables boot startup, and rolls back if phobos does not answer. Replace the trailing `sh` with `sh -s -- vX.Y.Z` to pin a release or `sh -s -- --remove` to restore Moonraker.
 
-The rest of this section does the same by hand.
+Manual equivalent below.
 
-phobos runs with `--compat forge-x` inside the Forge-X chroot, the Linux system that Forge-X keeps in
-`/data/.mod/.forge-x` on the printer. Forge-X's update scripts need Git and curl from that chroot for
-their checks. A Forge-X update restarts the printer to apply the new checkout.
+phobos runs with `--compat forge-x` inside `/data/.mod/.forge-x` (Forge-X's chroot, providing Git/curl for Forge-X update scripts; Forge-X updates reboot the printer).
 
-Go to the directory with the [verified download](#download-the-ad5m-binary) and copy the file to the
-printer. Replace the SSH address with the address of your printer. If you installed the release ZIP
-in `/data/phobos`, skip this copy and use `/data/phobos/phobos` as the executable in the commands
-below.
+From your [verified download](#download-the-ad5m-binary) directory, copy to the printer (if using the release ZIP unpacked in `/data/phobos`, skip copying and use `/data/phobos/phobos` below):
 
 ```sh
 cat phobos-v0.15.1-arm-linux-musleabihf | ssh root@192.168.0.150 \
   'test ! -e /data/phobos-v0.15.1 && cat > /data/phobos-v0.15.1.new && chmod 755 /data/phobos-v0.15.1.new && mv /data/phobos-v0.15.1.new /data/phobos-v0.15.1'
 ```
 
-Wait until printing and calibration have finished and the heater targets are zero. Then stop the
-server that runs now. Two servers cannot share port 7125, and phobos exits with `AddressInUse` while
-another process listens there.
+Wait until printing/calibration stops and heater targets are zero, then stop the running server (phobos exits with `AddressInUse` if port 7125 is occupied):
 
-- On an unmodified Forge-X installation, stop only Moonraker:
-  `chroot /data/.mod/.forge-x /opt/config/mod/.root/S65moonraker stop`.
-- For an existing phobos installation, stop its supervisor, or send SIGTERM to the daemon after
-  checking its PID, and wait for it to exit.
+- Stock Forge-X Moonraker: `chroot /data/.mod/.forge-x /opt/config/mod/.root/S65moonraker stop`
+- Existing phobos: stop its supervisor, or verify PID and send SIGTERM; wait for exit.
 
-Check that nothing answers on the port any more. Do not use the `.root/forge-x restart` action for
-this: it reboots the printer.
+Verify port 7125 is closed. Never use `.root/forge-x restart` (reboots the printer).
 
-While the server is stopped, make a backup in a new directory on persistent storage. Copy these:
+While stopped, back up to a new persistent directory:
+- old binary and launcher
+- `moonraker-sql.db` plus any `-wal`/`-shm` from `/root/printer_data/database/` (inside chroot)
+- config files (keep private; may contain passwords)
 
-- the old executable and its launcher
-- `moonraker-sql.db` and any `-wal` and `-shm` files beside it, from
-  `/root/printer_data/database/` inside the chroot
-- the configuration, which may contain passwords, so keep the backup private
+Never run two servers against one database.
 
-Never run two servers on this database.
-
-Start phobos from an SSH session on the printer:
+Start phobos in the foreground over SSH:
 
 ```sh
 chroot /data/.mod/.forge-x /data/phobos-v0.15.1 \
   --compat forge-x -d /root/printer_data
 ```
 
-phobos loads `/root/printer_data/config/moonraker.conf` with its includes, opens
-`/root/printer_data/database/moonraker-sql.db` and uses the host and port from the configuration.
-Keep Forge-X's `[file_manager] file_system_observer: none`, because its kernel lacks inotify, and
-keep the authorization settings. Fluidd keeps using phobos at `http://<printer-address>:7125`.
+Loads `/root/printer_data/config/moonraker.conf` (with includes), opens `/root/printer_data/database/moonraker-sql.db`, and binds config host/port. Keep `[file_manager] file_system_observer: none` (Forge-X kernel lacks inotify) and existing auth settings. Fluidd stays at `http://<printer-address>:7125`.
 
-This command runs phobos in the foreground of your SSH session. Some installations use a launcher,
-`/data/phobos-run.sh`, to run it in the background. Its content is:
+Optional background launcher `/data/phobos-run.sh`:
 
 ```sh
 #!/bin/sh
 exec /data/phobos-v0.15.1 --compat forge-x -d /root/printer_data >> /data/logFiles/phobos.log 2>&1
 ```
 
-To use it, stop the phobos that runs in the foreground, then start the launcher with
-`nohup chroot /data/.mod/.forge-x /data/phobos-run.sh </dev/null >/data/phobos-start.log 2>&1 &`.
-phobos then runs until the printer restarts. The [boot script](#start-phobos-at-boot) below starts it
-at every boot.
+Stop foreground phobos, then launch until reboot with `nohup chroot /data/.mod/.forge-x /data/phobos-run.sh </dev/null >/data/phobos-start.log 2>&1 &` (or use [Start phobos at boot](#start-phobos-at-boot)).
 
-Open `http://<printer-address>:7125/server/info`. It must show `klippy_state: "ready"`, no failed
-components and no warnings.
-Then look at the temperatures, the files and the console in Fluidd. The launcher and the boot script
-below write the log to `/data/logFiles/phobos.log`. It has a line in Moonraker's format for every
-HTTP request that is not answered with 200, 204, 206 or 304:
-`404 GET /path (client[ via proxy]) [user] 1.23ms`. To see which version is installed, run the
-executable with `-o json --version`.
+Verify `http://<printer-address>:7125/server/info` shows `klippy_state: "ready"` with no failed components or warnings, and check temperatures, files, and console in Fluidd. Logs in `/data/logFiles/phobos.log` record non-200/204/206/304 HTTP requests as `404 GET /path (client[ via proxy]) [user] 1.23ms`. Check version via `-o json --version`.
 
 #### Start phobos at boot
 
-First turn on **Disable Moonraker** in the Forge-X settings. Newer versions call it **Moonraker API**:
-choose `USER_DEFINED`. The setting takes effect at the next reboot.
+In Forge-X settings, enable **Disable Moonraker** (or set **Moonraker API** to `USER_DEFINED` on newer versions); takes effect on reboot.
 
-When Forge-X starts, it runs the executable `S*` scripts in `/etc/init.d` of the chroot. In a shell
-on the printer, outside the chroot, save the script below as
-`/data/.mod/.forge-x/etc/init.d/S90phobos`. Create the directory if it is missing, and back up a
-service script that is already there. Set `DAEMON` to your executable.
+Forge-X runs executable `S*` scripts in the chroot's `/etc/init.d`. Outside the chroot, save `/data/.mod/.forge-x/etc/init.d/S90phobos` (create dir / back up existing script as needed; set `DAEMON`):
 
 ```sh
 #!/bin/sh
@@ -255,60 +183,37 @@ case "$1" in
 esac
 ```
 
-Make the script executable. When the old server is stopped and its port is free, start the service
-over SSH and check `/server/info` again.
+Make executable, ensure old server is stopped and port free, start via chroot (chroot's `start-stop-daemon` provides `-O`), and re-check `/server/info`:
 
 ```sh
 chmod 755 /data/.mod/.forge-x/etc/init.d/S90phobos
 chroot /data/.mod/.forge-x /etc/init.d/S90phobos start
 ```
 
-Always run the service commands through the chroot, because its `start-stop-daemon` has the `-O`
-option for the log. The path of the executable contains the version, so change it in the boot script
-and in a launcher of your own at every upgrade.
-
-`stop` returns before phobos has exited, and `start` does nothing while the old process still runs, so
-wait a moment between the two. Before it exits, phobos records the running job. That takes well under
-a second, and up to five seconds more for each client that has stopped reading.
+Update `DAEMON` in `S90phobos` (and any custom launcher) on every upgrade. `stop` returns before exit and `start` is a no-op while running, so pause between them; shutdown saves the active job (<1 s, plus up to 5 s per stalled reader).
 
 #### Roll back
 
-1. Stop the service with `chroot /data/.mod/.forge-x /etc/init.d/S90phobos stop`. If you started
-   phobos by hand, send SIGTERM to its process after checking the PID. Wait for it to exit.
-2. Put the saved executable and the launcher or boot script back.
-3. To return to Moonraker, move `S90phobos` out of `/etc/init.d` of the chroot and turn off
-   **Disable Moonraker**, or set **Moonraker API** to `MOONRAKER`. That takes effect at the next reboot.
+1. Stop phobos (`chroot /data/.mod/.forge-x /etc/init.d/S90phobos stop`, or verify PID + SIGTERM) and wait for exit.
+2. Restore saved binary and launcher/boot script.
+3. To return to Moonraker, remove `S90phobos` from chroot `/etc/init.d` and turn off **Disable Moonraker** (or set **Moonraker API** to `MOONRAKER`, effective next reboot).
 4. Start the previous server.
 
-The database only has to go back if it is damaged. Stop both servers and save the current database
-files first. Then restore the backup together with its own WAL and SHM files. The whole procedure is
-in [Backup and restore](docs/BACKUP_RESTORE.md): the backup API, a restore on a new disk, and how to
-verify a backup.
+Restore the database only if damaged: stop both servers, save current DB files, then restore backup with its `-wal`/`-shm` files. Full procedures: [Backup and restore](docs/BACKUP_RESTORE.md).
 
 ### Try on a Z-Mod AD5M printer
 
-This guide sets up an isolated, read-only trial on an AD5M or AD5M Pro. It was worked out by
-inspecting [Z-Mod 1.7.4](https://github.com/ghzserg/zmod/releases/tag/1.7.4) and has not been run on
-a printer with Z-Mod. Z-Mod's chroot is `/data/.mod/.zmod` on the AD5M, according to its
-[official instructions](https://wiki.zmod.link/Plugin/#example-installing-led_effect), and not
-Forge-X's `.forge-x` directory. The AD5X has a different path and needs MIPS binaries, so do not
-install an ARM file there.
+Isolated, read-only AD5M/5M Pro trial derived from [Z-Mod 1.7.4](https://github.com/ghzserg/zmod/releases/tag/1.7.4) (untested on hardware). Z-Mod's AD5M chroot is `/data/.mod/.zmod` ([official docs](https://wiki.zmod.link/Plugin/#example-installing-led_effect)), not `.forge-x`. AD5X uses a different path and MIPS binaries — do not install ARM binaries there.
 
-phobos cannot take Moonraker's place on Z-Mod yet:
+Why phobos cannot replace Moonraker on Z-Mod yet:
+- Z-Mod starts prints via `_PRINT_FILE` or `_ZSDCARD_PRINT_FILE` depending on screen mode; phobos chooses differently.
+- `--compat forge-x` does not cover Z-Mod; no `--compat zmod` profile exists.
+- Z-Mod plugins, timelapse, updates, and services are unverified.
+- phobos cannot load Python Moonraker components.
 
-- Z-Mod starts a print with `_PRINT_FILE` or `_ZSDCARD_PRINT_FILE`, depending on its screen mode.
-  phobos chooses differently.
-- `--compat forge-x` does not implement Z-Mod's behavior, and there is no `--compat zmod` profile.
-- Z-Mod's plugin, timelapse, update and service functions still have to be checked.
-- phobos cannot load Python components written for Moonraker.
+Wait until idle with zero heater targets. Keep Moonraker running on 7125; the trial binds loopback `127.0.0.1:7126` with a fresh DB. Never point it at `/root/printer_data` or the live DB, and never print, move, heat, update, or toggle power through it.
 
-Wait until printing and calibration have finished and the heater targets are zero. Leave Z-Mod's
-Moonraker running on 7125. The trial listens on port 7126 of the printer itself (loopback) and has
-its own new database. Do not point it at `/root/printer_data` or the live database. Do not print,
-move axes, heat, update firmware or switch the printer's power through the trial.
-
-Do the [download and checksum step](#download-the-ad5m-binary) first. Then go to the directory with
-the verified file and copy it with this command:
+After [downloading and verifying](#download-the-ad5m-binary), check free disk space and copy into persistent storage inside the chroot (not `/tmp`):
 
 ```sh
 cat phobos-v0.15.1-arm-linux-musleabihf | ssh root@192.168.0.150 '
@@ -323,10 +228,7 @@ cat phobos-v0.15.1-arm-linux-musleabihf | ssh root@192.168.0.150 '
 '
 ```
 
-Replace the SSH address with the address of your printer. Check the free disk space before you copy.
-The file goes to the chroot on persistent storage and not to `/tmp`, which is a small RAM
-filesystem. Then open an SSH session on the printer, write the private configuration and run the
-trial in the foreground:
+Over SSH on the printer, write a private config and run in the foreground:
 
 ```sh
 zmod_root=/data/.mod/.zmod
@@ -350,91 +252,52 @@ chroot "$zmod_root" "$trial/phobos" --compat moonraker \
   -c "$trial/probe.cfg" -d "$trial"
 ```
 
-Open a second terminal on your computer and send two requests over SSH. They only read, and the
-printer needs `wget` for them:
+From a second terminal, run two read-only probes (requires `wget` on the printer):
 
 ```sh
 ssh root@192.168.0.150 'wget -q -T 5 -O - http://127.0.0.1:7126/server/info'
 ssh root@192.168.0.150 'wget -q -T 5 -O - "http://127.0.0.1:7126/printer/objects/query?print_stats=state&extruder=target&heater_bed=target"'
 ```
 
-Check that Klippy is ready, that the status matches your normal web interface, and that there are no
-failed components or warnings. Then press Ctrl+C in the terminal of the trial and wait for phobos to
-exit. Make sure that 7126 no longer answers and that Moonraker still works on 7125. After that you
-can delete the trial directory. The printer's configuration and database need no restore.
+Confirm Klippy is ready, status matches your web UI, and no failed components/warnings appear. Stop with Ctrl+C, confirm 7126 is closed and 7125 still works, then delete the trial dir (no config/DB restore needed).
 
-Do not copy the Forge-X boot script to Z-Mod. Z-Mod uses a different service path and does other
-work at startup, including its SQLite setup. Its
-[configuration guidance](https://wiki.zmod.link/FAQ/#configuration-storage) also warns that edits to
-vendor or plugin files can break updates. Leave its boot service and live database alone until the
-missing parts are implemented and verified.
+Do not copy the Forge-X boot script to Z-Mod (different service paths, SQLite startup, and [Z-Mod warns](https://wiki.zmod.link/FAQ/#configuration-storage) that editing vendor/plugin files breaks updates).
 
 ### Build for a Z-Mod AD5X
 
-The `ad5x-mipsel` profile is for little-endian MIPS32r5 with the o32 hard-float ABI, 64-bit FPU
-registers and NaN2008. That matches the ELF ABI attributes of the AD5X executables in Z-Mod 1.7.4.
-Build it from the current source with Zig 0.17.1:
+`ad5x-mipsel` targets little-endian MIPS32r5, o32 hard-float, FP64, NaN2008 (matching Z-Mod 1.7.4 AD5X ELF ABI attributes). Build with Zig 0.17.1:
 
 ```sh
 scripts/build-release.sh --output .scratch/ad5x-build ad5x-mipsel
 scripts/build-release.sh --verify-only --output .scratch/ad5x-build ad5x-mipsel
 ```
 
-The result is `.scratch/ad5x-build/phobos-v0.15.1-mipsel-linux-musleabihf`, with `SHA256SUMS` and
-`profiles.tsv`. Releases contain this profile too, as a binary and as a Moonraker ZIP package. The
-[build guide](docs/BUILDS.md#ad5x-mips) has a direct Zig command and says what was verified.
+Produces `.scratch/ad5x-build/phobos-v0.15.1-mipsel-linux-musleabihf`, `SHA256SUMS`, and `profiles.tsv` (also shipped in releases as binary + Moonraker ZIP). Direct Zig command and verification scope: [BUILDS.md#ad5x-mips](docs/BUILDS.md#ad5x-mips).
 
-phobos has never run on an AD5X. The missing print macros and integrations listed for Z-Mod above
-apply here too. The chroot is `/usr/data/.mod/.zmod`, so the paths and the ARM download of the AD5M
-trial do not fit. Leave the printer's Moonraker, its boot service and its live database as they are
-until an isolated trial on a real AD5X has passed.
+Untested on AD5X hardware; all Z-Mod gaps above apply. AD5X chroot is `/usr/data/.mod/.zmod` (AD5M paths/ARM binary do not apply). Do not replace Moonraker, boot services, or live DB until an isolated AD5X trial passes.
 
 ## Configuration
 
-phobos reads one INI file in Moonraker's format. That is the file given with `-c <path>`, or else
-`<data-path>/config/moonraker.conf` when `-d` names the data directory. Without either, it uses only
-its built-in defaults. It takes no settings from environment variables.
+Reads one Moonraker-format INI file: `-c <path>`, else `<data-path>/config/moonraker.conf` when `-d` is given, else built-in defaults only. Ignores environment variables. `[include ...]` merges additional files (later values win).
 
-The file wins over the defaults. An `[include ...]` line adds other files, and the later of two
-values wins.
+Invalid values:
+- Validated core options (e.g. `[server] port`, `[authorization] force_logins`/`enable_api_key`/`login_timeout`, `[database] backend`): fail startup (absent options keep defaults).
+- Optional component sections (e.g. `[mqtt]`, `[spoolman]`, `[power <name>]`): disable only that component/section with log + `server.info` warning.
+- Unknown option names: ignored (matching Moonraker).
 
-An invalid value has one of these effects:
-
-- For an option that is checked, for example `[server] port`, `[authorization] force_logins`,
-  `enable_api_key` or `login_timeout`, or `[database] backend`, phobos does not start. An option that
-  is absent keeps its documented default.
-- In the section of an optional component, for example `[mqtt]`, `[spoolman]` or `[power <name>]`,
-  only that component or section is turned off. The log and `server.info` show a warning.
-- An unknown option name is ignored, as in Moonraker, so check the spelling.
-
-By default phobos listens on `127.0.0.1:7125`, which only programs on the same machine can reach, and
-allows no CORS origins. [`examples/moonraker.conf.example`](examples/moonraker.conf.example) has every
-common option with its default. Keep passwords out of this file and in the separate secrets file; see
-[`docs/MQTT.md`](docs/MQTT.md).
+Defaults: bind `127.0.0.1:7125`, no CORS origins. Common options and defaults: [`examples/moonraker.conf.example`](examples/moonraker.conf.example). Keep passwords in the secrets file ([`docs/MQTT.md`](docs/MQTT.md)).
 
 ### Trusted hostnames
 
-`[authorization] trusted_clients` accepts IP addresses, CIDR ranges and exact hostnames. As in
-Moonraker, an `[authorization]` section without this option trusts nobody. Add `127.0.0.1` if
-programs on the same machine connect without credentials. Loopback is trusted by default only when
-the whole section is missing.
+`[authorization] trusted_clients` accepts IPs, CIDRs, and exact hostnames. Like Moonraker, an `[authorization]` section omitting `trusted_clients` trusts nobody (add `127.0.0.1` for local unauthenticated clients); loopback is trusted by default only if the section is absent.
 
-phobos asks `getent hosts <IP>` for the canonical name of a client and compares it without regard to
-case. Use hostnames only on networks where you control the resolver and the reverse records. When
-the tool is missing, or the lookup fails or times out, the client is not trusted.
-
-There can be 64 names. At most four lookups run at once, each with a deadline of five seconds, and 32
-results are cached: a match for 84,000 seconds, a miss for 30 seconds. IP addresses and CIDR ranges
-need no external command.
+Hostnames resolve via `getent hosts <IP>` (case-insensitive canonical name match). Use only where you control the resolver and PTR records; missing tool, error, or timeout denies trust. Limits: 64 names, <=4 concurrent lookups (5 s deadline each), 32-entry cache (hit 84,000 s, miss 30 s). IPs/CIDRs require no subprocess.
 
 ### Behind a reverse proxy
 
-A proxy such as Caddy can put HTTPS in front of the web interface. If the interface loads but saving
-fails with "Cross origin requests not allowed" (Fluidd: "Unable to upload"), phobos took the page for
-another website. That happens when the interface and phobos have different names and `cors_domains`
-does not name the interface. One of these settings is enough:
+If a reverse proxy (e.g. Caddy) serves HTTPS under a different hostname than phobos and saving fails with "Cross origin requests not allowed" (Fluidd: "Unable to upload"), apply either:
 
-- In Caddy, send the name of the interface as `Host`:
+- Forward the UI hostname in Caddy's `Host` header:
 
   ```
   moonraker.example.com {
@@ -444,8 +307,7 @@ does not name the interface. One of these settings is enough:
   }
   ```
 
-- In `moonraker.conf` (on Forge-X `mod_data/user.moonraker.conf`), name the interface below an
-  existing `*`, then restart phobos:
+- Add the UI origin below `*` in `moonraker.conf` (Forge-X: `mod_data/user.moonraker.conf`) and restart phobos:
 
   ```ini
   [authorization]
@@ -454,42 +316,29 @@ does not name the interface. One of these settings is enough:
     https://fluidd.example.com
   ```
 
-Since v0.15.1 neither is needed in these cases:
+Since v0.15.1, neither is needed when:
+- Browser reaches UI and phobos on the same hostname over HTTPS.
+- `cors_domains` includes `*` (as on Forge-X) and both are HTTPS subdomains of one domain.
+- `cors_domains` includes `*` and the UI hostname ends in `.lan`, `.local`, `.home`, `.home.arpa`, `.internal`, or `.localdomain`.
 
-- The browser reaches the interface and phobos under one name, over HTTPS.
-- `cors_domains` is `*`, as on Forge-X, and both are subdomains of one domain, over HTTPS.
-- `cors_domains` is `*`, and the name of the interface ends in `.lan`, `.local`, `.home`, `.home.arpa`,
-  `.internal` or `.localdomain`.
-
-As in Moonraker, `*` also lets every website open a WebSocket. If `trusted_clients` trusts your
-computer, such a website can send commands to the printer. To prevent that, name the interface
-instead of `*`.
+As in Moonraker, `*` allows any website to open a WebSocket (so if `trusted_clients` trusts your machine, any website can send printer commands); list the UI origin explicitly to prevent that.
 
 ## Architecture
 
-phobos uses `std.Io.net` on the `std.Io.Threaded` backend, the only standard I/O backend available on
-32-bit ARM. The listener starts a task for each connection, and `std.http` handles HTTP and WebSocket
-on those streams. All transports share one JSON-RPC dispatcher with a runtime method table.
-
-The Core mutex serializes shared state and the sending of notifications. Blocking network and process
-work runs outside Core, and concurrent reads use locks of their component.
-
-The database is a vendored SQLite in Moonraker's `moonraker-sql.db` format. `[database] backend` can
-select a file backend written in Zig instead. See [`DEVELOPMENT.md`](DEVELOPMENT.md).
+Uses `std.Io.net` on `std.Io.Threaded` (the only std I/O backend on 32-bit ARM): one task per connection, `std.http` for HTTP/WebSocket, shared runtime-table JSON-RPC dispatcher. `Core` mutex serializes shared state and notification fan-out; blocking network/process work runs off Core; concurrent reads use component locks. Database defaults to vendored SQLite (`moonraker-sql.db` format); `[database] backend` can select the pure-Zig file backend ([`DEVELOPMENT.md`](DEVELOPMENT.md)).
 
 ## Repository layout
 
 ```
-build.zig                 build graph (musl by default, cross-target options)
+build.zig                 build graph (musl default, cross-target options)
 src/
   main.zig                entry point, --dump-api, schema
-  app.zig                 App: wires components; registerAll() registers methods
+  app.zig                 App: component wiring and registerAll()
   jsonrpc.zig             JSON-RPC 2.0 dispatcher and error codes
   transport/http.zig      HTTP/REST and /server/jsonrpc over std.http
   transport/ws.zig        WebSocket transport over std.http
   transport/listener.zig  std.Io.Threaded listener and accept loop
-  server/                 serialized core, connections, notify bus, registry,
-                          core methods (server.info, server.config)
+  server/                 Core mutex, connections, notify bus, registry, core methods
   config/                 confighelper-compatible parser
   store/                  DataStore interface, SQLite and atomic-rename file backends
   components/             one module per Moonraker component
@@ -498,7 +347,7 @@ src/
 vendor/sqlite/            pinned SQLite amalgamation
 vendor/moonraker/         gitignored Moonraker reference checkout
 api/api_surface.json      generated Moonraker API baseline
-conformance/              golden captures, normalization and replay against Moonraker
+conformance/              golden captures, normalization, replay vs Moonraker
 tools/api_scanner/        Moonraker API extractor, drift and coverage checks
 tools/client_api_scanner/ client call scanner (Mainsail, Fluidd, KlipperScreen, GuppyScreen, HelixScreen)
 tools/perf_harness/       phobos vs Moonraker load tests and profiling
@@ -509,41 +358,34 @@ TODO.md                   status and remaining work
 
 ## Build from source
 
-You need Zig 0.17.1, and `uv` for the Python tools. The default build compiles SQLite 3.54.1 from
-the verified amalgamation in `vendor/sqlite/`.
+Requires Zig 0.17.1 and `uv` (Python tools). Default build compiles verified SQLite 3.54.1 from `vendor/sqlite/`.
 
 ```sh
-# Test suite (musl-static by default)
+# Test suite (musl-static default)
 scripts/test.sh Debug
 
-# Print the API surface phobos registers (own prefix: a bare build into
-# zig-out would overwrite a ReleaseFast binary you launch from there)
+# Dump registered API and CLI schema (isolated prefix preserves zig-out/)
 zig build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/api-dump && .scratch/api-dump/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api | less
 .scratch/api-dump/bin/phobos schema
 
-# API coverage against the Moonraker baseline (exit 0: every name is registered)
+# API coverage vs Moonraker baseline (exit 0 = 100% registered)
 tools/coverage.sh
 
-# Everything CI's checks job runs, locally (see CONTRIBUTING.md)
+# Full local CI checks job (see CONTRIBUTING.md)
 scripts/check.sh
 
-# Static binary for the Cortex-A7 target (own prefix, zig-out unchanged)
+# Cortex-A7 static binary (isolated prefix preserves zig-out/)
 zig build --seed=0 --cache-dir .scratch/zig-cache -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast --prefix .scratch/cortex-a7
 
-# Build and validate the Linux release matrix in isolated scratch prefixes
+# Build and verify all 8 Linux release profiles under .scratch/
 scripts/build-release.sh
 ```
 
-The build targets musl, because Zig 0.17 cannot link the system glibc on some hosts, the printer
-included. Do not run a glibc `zig build`. The [build guide](docs/BUILDS.md) lists the files for
-ARMv6, ARMv7 with its floating-point variants, Cortex-A7, AArch64, x86-64 and the AD5X (MIPS), with
-their CPU requirements and what was verified.
+Never run a glibc `zig build` (Zig 0.17 cannot link system glibc on some hosts). Profiles (ARMv6, ARMv7 soft/softfp/hardfp, Cortex-A7, AArch64, x86-64, AD5X MIPS), CPU requirements, and verification: [BUILDS.md](docs/BUILDS.md).
 
 ## Tracking Moonraker
 
-phobos follows Moonraker 73e8d79 (v0.11.0-11). The checkout in `vendor/moonraker` is not part of the
-repository. After moving it to a newer version, run the drift check. It exits with 1 if the API
-changed:
+Tracks Moonraker `73e8d79` (v0.11.0-11). Restore gitignored `vendor/moonraker` and run the drift check (exits 1 on API change):
 
 ```sh
 git clone https://github.com/Arksine/moonraker vendor/moonraker
@@ -554,42 +396,36 @@ PYTHONPATH=tools uv run --locked \
 
 ## Documentation
 
-Guides for using phobos:
+User guides:
+- [`docs/UPDATES.md`](docs/UPDATES.md): updating phobos, Forge-X, web clients, and rollback.
+- [`docs/POWER_BUTTONS.md`](docs/POWER_BUTTONS.md): power devices, HTTP templates, GPIO buttons.
+- [`docs/TIMELAPSE.md`](docs/TIMELAPSE.md): Forge-X timelapse videos.
+- [`docs/MQTT.md`](docs/MQTT.md): protocols, credentials, QoS, Klippy status topics.
+- [`docs/FILE_MANAGEMENT.md`](docs/FILE_MANAGEMENT.md): uploads, thumbnails, metadata, archives.
+- [`docs/ANALYSIS.md`](docs/ANALYSIS.md): optional print-time estimator.
+- [`docs/BACKUP_RESTORE.md`](docs/BACKUP_RESTORE.md): database backup, restore, verification.
+- [`docs/MACHINE.md`](docs/MACHINE.md): services, USB, video, CAN devices.
+- [`docs/BUILDS.md`](docs/BUILDS.md): Linux release profiles and host selection.
 
-- [`docs/UPDATES.md`](docs/UPDATES.md): updating phobos, Forge-X and web clients, and going back.
-- [`docs/POWER_BUTTONS.md`](docs/POWER_BUTTONS.md): power devices, HTTP templates and GPIO buttons.
-- [`docs/TIMELAPSE.md`](docs/TIMELAPSE.md): timelapse videos on Forge-X.
-- [`docs/MQTT.md`](docs/MQTT.md): protocols, credentials, QoS and Klippy status topics.
-- [`docs/FILE_MANAGEMENT.md`](docs/FILE_MANAGEMENT.md): uploads, thumbnails, metadata and archives.
-- [`docs/ANALYSIS.md`](docs/ANALYSIS.md): the optional print time estimator.
-- [`docs/BACKUP_RESTORE.md`](docs/BACKUP_RESTORE.md): database backup, restore and verification.
-- [`docs/MACHINE.md`](docs/MACHINE.md): services, USB, video and CAN devices.
-- [`docs/BUILDS.md`](docs/BUILDS.md): the Linux builds and which one fits a host.
+Measurements and Moonraker comparison:
+- [`docs/MEMORY.md`](docs/MEMORY.md), [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md): benchmarks and reproduction.
+- [`docs/api/API_SURFACE.md`](docs/api/API_SURFACE.md): target Moonraker API inventory.
+- [`docs/api/COVERAGE_HEATMAP.md`](docs/api/COVERAGE_HEATMAP.md): coverage counting and limits.
+- [`docs/TEST_RUN_FINDINGS.md`](docs/TEST_RUN_FINDINGS.md): why Moonraker's own test suite cannot prove parity.
+- [`docs/TEST_COVERAGE.md`](docs/TEST_COVERAGE.md): Moonraker Python test coverage.
 
-Measurements and comparison with Moonraker:
-
-- [`docs/MEMORY.md`](docs/MEMORY.md), [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md): measurements and
-  how to reproduce them.
-- [`docs/api/API_SURFACE.md`](docs/api/API_SURFACE.md): the Moonraker API that phobos must match.
-- [`docs/api/COVERAGE_HEATMAP.md`](docs/api/COVERAGE_HEATMAP.md): how coverage is counted and what it
-  does not prove.
-- [`docs/TEST_RUN_FINDINGS.md`](docs/TEST_RUN_FINDINGS.md): why Moonraker's own test suite cannot
-  prove parity.
-- [`docs/TEST_COVERAGE.md`](docs/TEST_COVERAGE.md): what Moonraker's Python tests cover.
-
-For work on phobos itself:
-
-- [`DEVELOPMENT.md`](DEVELOPMENT.md): building, testing and adding a component.
-- [`TODO.md`](TODO.md): what is implemented, what differs and what is open.
-- [`docs/CI.md`](docs/CI.md): automated tests, builds and releases from tags.
-- [`docs/STDLIB.md`](docs/STDLIB.md): the Zig 0.17 std APIs in use and where local code remains.
-- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md): what is trusted, what is exposed and what protects it.
-- [`docs/SITE.md`](docs/SITE.md): the website, its pages and how to build it.
-- [`docs/BRAND.md`](docs/BRAND.md): the mark, colors and type, and how to redraw them.
-- [`docs/PROVENANCE.md`](docs/PROVENANCE.md): the record of every change, with its reason and evidence.
+Contributor & internals:
+- [`DEVELOPMENT.md`](DEVELOPMENT.md): building, testing, adding components.
+- [`TODO.md`](TODO.md): status, differences, open work.
+- [`docs/CI.md`](docs/CI.md): automated tests, builds, tag releases.
+- [`docs/STDLIB.md`](docs/STDLIB.md): Zig 0.17 stdlib usage and local adapters.
+- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md): trust boundaries, exposure, mitigations.
+- [`docs/SITE.md`](docs/SITE.md): website pages and build.
+- [`docs/BRAND.md`](docs/BRAND.md): mark, colors, typography, regeneration.
+- [`docs/PROVENANCE.md`](docs/PROVENANCE.md): change, rationale, and verification ledger.
 
 ## License
 
-[GPL-3.0-only](LICENSE), like Moonraker. SQLite is in the public domain.
+[GPL-3.0-only](LICENSE), matching Moonraker. SQLite is public domain.
 
-Report security problems privately, as described in [SECURITY.md](SECURITY.md).
+Report security issues privately per [SECURITY.md](SECURITY.md).

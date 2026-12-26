@@ -1,14 +1,7 @@
 #!/usr/bin/env bash
-# Run every check of the `checks` job in .github/workflows/ci.yml on this
-# machine, in the same order. That job runs this script too. Run it from the
-# root of the checkout:
-#   scripts/check.sh
-#
-# usage() below lists the checks. The script does not run the whole Zig test
-# suite (scripts/test.sh) or the release builds (scripts/build-release.sh). Run
-# those too before you push.
-#
-# When a tool is missing, the script says so at the start and how to install it.
+# Mirrors CI's `checks` job (.github/workflows/ci.yml) in order. Run from repo root: scripts/check.sh
+# Excludes full Zig test suite (scripts/test.sh) and release matrix (scripts/build-release.sh).
+# Missing tools fail fast with install instructions; see usage() for step list.
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
@@ -50,9 +43,7 @@ fail() {
     exit 1
 }
 
-# Each step_start records how long the previous step took. The times are printed
-# at exit, also after a failure, so the log shows the slowest step. SECONDS is a
-# bash builtin and starts no process.
+# Record per-step duration via bash SECONDS; print all timings on exit (incl. failure).
 declare -a STEP_NAMES=() STEP_SECS=()
 STEP_START=$SECONDS
 STEP_LABEL="preflight"
@@ -82,9 +73,7 @@ command -v uv >/dev/null 2>&1 || fail "uv not found. Fetch the pinned uv into th
 command -v shellcheck >/dev/null 2>&1 || fail "shellcheck not found. Install it (e.g. apt install shellcheck=0.9.0-1); CI installs it too."
 command -v rg >/dev/null 2>&1 || fail "rg (ripgrep) not found. Install it (e.g. apt install ripgrep=14.1.0-1); CI installs it too."
 command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt install jq=1.7.1-3ubuntu0.24.04.4); the perf-harness smoke step needs it."
-# These versions must be the same as the apt pins in .github/workflows/ci.yml.
-# Another ripgrep, shellcheck or jq could find other scripts or problems than
-# CI does.
+# Match apt pins in .github/workflows/ci.yml so local checks match CI.
 rg_version="$(rg --version | head -n 1)"
 [[ "$rg_version" == "ripgrep 14.1.0"* ]] || fail "rg version is '$rg_version', expected ripgrep 14.1.0 (pinned in .github/workflows/ci.yml)."
 shellcheck_version="$(shellcheck --version | awk '/^version:/ {print $2; exit}')"
@@ -99,17 +88,13 @@ elif command -v shasum >/dev/null 2>&1; then
 else
     fail "sha256sum (or shasum) not found. Install coreutils (Linux) or use BSD shasum; the SQLite hash step needs it."
 fi
-# The step that makes the sample backups runs `python3` and not
-# `uv run python`. Check it here, before the long steps.
+# Sample-backup check calls `python3` directly; verify early.
 command -v python3 >/dev/null 2>&1 || fail "python3 not found. Install Python 3.12 (see DEVELOPMENT.md section 1; CI provides it via uv); the step that makes the sample backups needs it."
 
 zig_version="$("${ZIG}" version)"
 [[ "$zig_version" == 0.17.1 ]] || fail "zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon minimum_zig_version). Set ZIG to the pinned toolchain (scripts/setup-ci-zig.sh fetches it into .scratch/toolchains/)."
 
-# This version must be the same as in .github/actions/setup/action.yml, because
-# another uv could install the locked Python packages differently than CI. If
-# the installed uv has another version, fetch the pinned one into this checkout.
-# Nothing has to be installed globally.
+# Match .github/actions/setup/action.yml uv pin; auto-fetch locally into checkout on mismatch.
 uv_version="$(uv --version)"
 if [[ "$uv_version" != "uv 0.14.0 "* ]]; then
     echo "check.sh: uv version is $uv_version, expected 0.14.0 (pinned in .github/actions/setup/action.yml); fetching pinned uv into .scratch/toolchains/ ..."
@@ -123,45 +108,30 @@ fi
 step_start "uv sync --locked"
 uv sync --locked
 
-# Without Vegeta the test of loadtest.sh would be skipped. CI installs the
-# pinned version with sudo scripts/install-vegeta.sh. Here the same version goes
-# into .scratch/ when vegeta is missing, without sudo.
+# Fetch pinned Vegeta into .scratch if absent (CI installs via sudo scripts/install-vegeta.sh) so loadtest.sh is not skipped.
 if ! command -v vegeta >/dev/null 2>&1; then
     step_start "vegeta (pinned, local install)"
     VEGETA_INSTALL_DIR="$REPO_ROOT/.scratch/toolchains/vegeta" scripts/install-vegeta.sh
     export PATH="$REPO_ROOT/.scratch/toolchains/vegeta:$PATH"
 fi
-# If it is still missing, stop. Otherwise the skipif in test_metrics.py would
-# skip the test of loadtest.sh and this script would still pass.
+# Fail if still absent so test_metrics.py cannot silently skip loadtest.sh.
 command -v vegeta >/dev/null 2>&1 || fail "vegeta not found after the attempt to install it; the test of loadtest.sh would be skipped. Install pinned Vegeta (scripts/install-vegeta.sh) and rerun."
 vegeta_version="$(vegeta --version 2>&1)"
 [[ "$vegeta_version" == *"Version: v12.13.0"* ]] || fail "vegeta version is $vegeta_version, expected v12.13.0 (pinned in scripts/install-vegeta.sh)."
 
 step_start "shellcheck"
-# rg finds every shell script in the checkout, except in vendor/ and the output
-# directories. An earlier list, kept by hand, had left out four scripts without
-# anybody noticing. -x also checks sourced files (common.sh).
+# Discover all shell scripts via rg (excluding vendor/ and outputs) so none are missed; -x follows sourced files.
 mapfile -t SHELL_SCRIPTS < <(rg --files --hidden -g '!.git/**' -g '!.scratch/**' -g '!.venv/**' -g '!.testenv/**' -g '!.zig-cache/**' -g '!zig-out/**' -g '!vendor/**' -g '!__pycache__/**' | rg '\.sh$' | LC_ALL=C sort)
 # An empty list is an error, because then nothing would be checked.
 (( ${#SHELL_SCRIPTS[@]} > 0 )) || fail "shellcheck: rg found no shell scripts, so nothing would be checked."
 printf 'check.sh: shellcheck on %s scripts\n' "${#SHELL_SCRIPTS[@]}"
-# These optional checks had no findings when they were added. Every name must be
-# in the output of `shellcheck --list-optional`: version 0.9.0 ignores an
-# unknown name without a message, and the check would never run. --enable=all is
-# not used, because two of its style checks (SC2250 for braces, SC2312 for
-# masked return values) report hundreds of places in these scripts.
+# Optional checks currently clean; names must match `shellcheck --list-optional` (0.9.0 silently ignores unknown names).
+# Avoids --enable=all (SC2250/SC2312 produce hundreds of noisy style warnings).
 shellcheck --enable=avoid-nullary-conditions,check-unassigned-uppercase,deprecate-which,quote-safe-variables,require-double-brackets -x "${SHELL_SCRIPTS[@]}"
 
 step_start "timing scripts build the shipped mode"
-# The scripts that measure speed or memory must build ReleaseFast. A build
-# without a mode would measure Debug and nobody would notice.
-# rg finds these scripts: every file that uses common.sh, vegeta or perf. Each
-# one must be in one of the two lists below, so a new script fails here until
-# somebody adds it.
-# The check looks at each line that builds, and not only for the option
-# somewhere in the file. Otherwise a second build without the option would pass.
-# The mode may be written in the line or come from the variable BUILD_MODE. The
-# search ignores case, because the scripts call the compiler as "${ZIG:-zig}".
+# Require every perf/memory script (files referencing common.sh/vegeta/perf) to be categorized below
+# and check every build line (case-insensitive for `${ZIG:-zig}`) for ReleaseFast (literal or via BUILD_MODE).
 TIMING_SCRIPTS=(scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh)
 # These files measure or work with measurements, but build nothing.
 TIMING_NON_BUILDING=(tools/perf_harness/common.sh tools/perf_harness/loadtest.sh tools/perf_harness/compare.sh scripts/install-vegeta.sh tools/perf_harness/tests/smoke.sh tools/perf_harness/tests/cleanup_failure.sh examples/backup-offdevice.sh tools/perf_harness/report.py tools/perf_harness/plot_perf.py tools/perf_harness/printer_bench.py tools/perf_harness/tests/test_metrics.py tools/perf_harness/tests/test_plot_perf.py tools/perf_harness/tests/test_printer_bench.py tools/release/tests/test_dependency_manifest.py tools/release/tests/test_shell_scripts.py)
@@ -174,8 +144,7 @@ for discovered in "${DISCOVERED_TIMING[@]}"; do
     esac
 done
 for script in "${TIMING_NON_BUILDING[@]}"; do
-    # These files must have no line that builds. Comment lines do not count,
-    # because some of them mention `zig build`.
+    # Must contain no non-comment build lines.
     if rg -ni -- '(zig|ZIG)[^#\n]*build' "$script" | grep -v '^[0-9]*:[[:space:]]*#' | grep -v 'build\.zig\.zon'; then
         fail "$script is in TIMING_NON_BUILDING but has a line that builds. Use -Doptimize=ReleaseFast there and move the script to TIMING_SCRIPTS."
     fi
@@ -183,12 +152,7 @@ done
 for script in "${TIMING_SCRIPTS[@]}"; do
     rg -q -- '-Doptimize=ReleaseFast|-Doptimize=\$\{BUILD_MODE|BUILD_MODE=ReleaseFast' "$script" || { echo "$script does not build ReleaseFast" >&2; exit 1; }
 done
-# Each line that builds must also have --seed=0 and the cache in .scratch, as in
-# test.sh and build-release.sh. An old entry in ~/.cache/zig could change what
-# is measured, and the numbers would differ between CI and this machine for no
-# visible reason. The global cache is checked further below.
-# If no line that builds is found, the script fails. The pattern may have missed
-# it, for example after a variable got another name.
+# Every build line must also pin --seed=0 and .scratch cache (global cache checked below); fail if 0 build lines match.
 # shellcheck disable=SC2016 # BUILD_MODE branch matches literal script text; must not expand here
 for script in "${TIMING_SCRIPTS[@]}"; do
     build_lines=$(rg -ni -- '(zig|ZIG).*build' "$script" | grep -v '^[0-9]*:#' || true)
@@ -210,24 +174,18 @@ for script in "${TIMING_SCRIPTS[@]}"; do
 done
 
 step_start "C hardening flags pinned in build.zig"
-# Every list of C options in build.zig (own code, probes, SQLite) must have
-# _FORTIFY_SOURCE=2. The check counts how often it occurs, so that no list can
-# lose it without notice.
+# Ensure all C flag lists in build.zig (own code, probes, SQLite) keep _FORTIFY_SOURCE=2.
 fortify_count=$(rg -o -- '-D_FORTIFY_SOURCE=2' build.zig | wc -l | tr -d ' ')
 [[ "$fortify_count" =~ ^[0-9]+$ ]] || fortify_count=0
 (( fortify_count >= 7 )) || fail "build.zig: expected >=7 -D_FORTIFY_SOURCE=2 pins (first-party x2, probes x4, SQLite x1), found $fortify_count"
-# All three executables must also set full RELRO (link_z_relro=true and
-# link_z_lazy=false, which give -z relro and -z now). The default of Zig or lld
-# could change with a new version.
+# Ensure all three executables explicitly pin full RELRO (link_z_relro=true, link_z_lazy=false).
 relro_count=$(rg -o -- 'link_z_relro = true' build.zig | wc -l | tr -d ' ')
 [[ "$relro_count" =~ ^[0-9]+$ ]] || relro_count=0
 (( relro_count >= 3 )) || fail "build.zig: expected >=3 link_z_relro=true pins (phobos + float probe + local-time probe), found $relro_count"
 lazy_count=$(rg -o -- 'link_z_lazy = false' build.zig | wc -l | tr -d ' ')
 [[ "$lazy_count" =~ ^[0-9]+$ ]] || lazy_count=0
 (( lazy_count >= 3 )) || fail "build.zig: expected >=3 link_z_lazy=false pins (phobos + float probe + local-time probe), found $lazy_count"
-# The scripts that measure must also set the locale, the time zone and the
-# global cache, through common.sh or by themselves. Otherwise the numbers depend
-# on the settings of this machine.
+# Require perf scripts to pin locale, TZ, and global cache (via common.sh or directly).
 for script in "${TIMING_SCRIPTS[@]}"; do
     if rg -q -- 'common\.sh' "$script"; then
         rg -q -- 'export LC_ALL=C' tools/perf_harness/common.sh || fail "tools/perf_harness/common.sh does not pin LC_ALL=C (timing builds inherit host locale)"
@@ -246,8 +204,7 @@ for script in "${TIMING_SCRIPTS[@]}"; do
 done
 
 step_start "zig fmt --check"
-# rg finds every .zig file, so that a new one outside src/ is checked too.
-# vendor/ is left out, because the style of vendored code is not ours.
+# Discover all .zig files outside vendor/ via rg.
 mapfile -t ZIG_FILES < <(rg --files --hidden -g '!.git/**' -g '!.scratch/**' -g '!.venv/**' -g '!.testenv/**' -g '!.zig-cache/**' -g '!zig-out/**' -g '!vendor/**' -g '!__pycache__/**' | rg '\.zig$' | LC_ALL=C sort)
 (( ${#ZIG_FILES[@]} > 0 )) || fail "zig fmt: rg found no .zig files, so nothing would be checked."
 printf 'check.sh: zig fmt --check on %s files\n' "${#ZIG_FILES[@]}"
@@ -275,10 +232,7 @@ print(" ".join(str(n) for n in range(1, total + 1) if n not in set(nums)) if num
 POLICOPY
 )
 echo "check.sh: build-policy tests reported: $policy_ran of ${policy_total:-?} (log: $policy_log)"
-# Without any tests, `zig test` prints "All 0 tests passed." and exits 0, so
-# the exit code is not enough. Every number from 1 to the total must be in the
-# log exactly once, because a log that was cut off has lost tests. No test may
-# be skipped either; the tests of build.zig have no reason to.
+# Reject 0-test runs, truncated logs (verify 1..total each appear once), and any skips in build.zig tests.
 (( policy_ran >= 1 )) || fail "zig test build.zig reported $policy_ran test(s); at least one must run (the build-policy tests may have been lost)"
 [[ $policy_total =~ ^[0-9]+$ ]] || fail "the log of zig test build.zig has no numbered tests (total='${policy_total}')"
 if [[ -n $policy_missing ]]; then
@@ -290,15 +244,11 @@ if (( policy_skips > 0 )); then
 fi
 
 step_start "every artifact compiles in the unoptimized edit-loop mode"
-# Developers build in Debug. An artifact that a normal build does not install,
-# such as the two probes, could stop compiling in Debug without anybody
-# noticing here. The step compile-all in build.zig depends on every artifact, so
-# a new one is included. Nothing is run, and nothing is installed into zig-out/.
+# Compile every Debug artifact (phobos, probes, test binary) via build.zig `compile-all` without running or touching zig-out/.
 rm -rf -- .scratch/debug-compile-all
 mkdir -p -- .scratch/debug-compile-all
 zig build compile-all --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/debug-compile-all
-# compile-all installs only phobos. The probes and the test binary are compiled
-# but not installed, so any other file here is an error in the default install.
+# Verify default install emits only phobos (probes/tests compile-only).
 compile_all_installed=$(cd .scratch/debug-compile-all && find . -type f | LC_ALL=C sort)
 [[ $compile_all_installed == './bin/phobos' ]] || fail "compile-all installed unexpected files: $compile_all_installed (expected exactly ./bin/phobos)"
 # test-check must only compile, and install nothing.
@@ -331,16 +281,13 @@ print("sbom sqlite entry OK:", ver, chash)
 PY
 
 step_start "every declared test file is collected by a running binary"
-# pytest collects test_*.py in the directories it gets. Zig collects only the
-# modules that main.zig reaches. A test file outside of these would never run, so
-# this step fails and names it.
+# Fail if any test_*.py or src/*.zig sits outside collected pytest dirs / main.zig reachability.
 uv run --locked python - <<'PY'
 import os, pathlib, re, subprocess, sys
 root = pathlib.Path(".")
 py_dirs = ["tools/api_scanner/tests", "tools/client_api_scanner/tests",
            "tools/perf_harness/tests", "tools/release/tests", "tools/site/tests"]
-# Tracked files and new files that git does not ignore. The ignored directories
-# (.scratch/, .testenv/, vendor clones) have copies and tests of other projects.
+# Tracked + unignored files only (excludes .scratch/, .testenv/, vendor/).
 listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others",
                          "--exclude-standard", "--", "*test_*.py"],
                         capture_output=True, text=True, check=True).stdout
@@ -392,13 +339,9 @@ print(f"zig reachable check OK: {len(allset)} files, 0 unreachable test files")
 PY
 
 step_start "Python tests"
-# -rs and --durations=0 put the reason of every skip and the time of every test
-# into the log. A test that did not run, for example because vegeta is missing,
-# is then easy to see.
+# -rs and --durations=0 surface skip reasons and test timings in logs.
 uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests tools/site/tests --basetemp=.scratch/ci-pytest -rs --durations=0 --junitxml=.scratch/ci-pytest-junit.xml
-# pytest exits with 0 when tests were skipped, for example without vegeta or
-# matplotlib. None of these tests may be skipped, so read the count from the
-# JUnit file and fail if there is one, or if the file cannot be read.
+# Fail on any skipped pytest test or unreadable JUnit report (pytest exits 0 with skips).
 uv run --locked python - <<'PY'
 import sys
 import xml.etree.ElementTree as ET
@@ -411,8 +354,7 @@ except Exception as exc:
 skipped = 0
 names = []
 suites = list(tree.getroot().iter("testsuite"))
-# Without a testsuite, or without the attribute "skipped" that pytest always
-# writes, the sum would be 0 and the check would pass. Both are errors.
+# Require at least one testsuite with an explicit `skipped` attribute.
 if not suites:
     print(f"check.sh: error: no testsuite in {path}, so the number of skipped tests is unknown", file=sys.stderr)
     sys.exit(1)
@@ -451,8 +393,7 @@ PYTHON_LINT_FILES=(
     tools/api_scanner/tests/__init__.py
     tools/api_scanner/tests/conftest.py
 )
-# ty also checks the scanners and the conformance scripts, which are only partly
-# typed. All of Ruff and Black still has findings there.
+# ty also checks scanners/conformance (still pending full Ruff/Black cleanup).
 PYTHON_TY_FILES=(
     "${PYTHON_LINT_FILES[@]}"
     tools/api_scanner
@@ -473,31 +414,15 @@ step_start "ty"
 uv run --locked ty check --error-on-warning "${PYTHON_TY_FILES[@]}"
 
 step_start "Ruff (proven-clean categories on the ty-only tree)"
-# The categories below have no findings in all of the Python code, so they are
-# checked everywhere. The other categories still have findings in the scanners
-# and the conformance scripts.
-# These rules are ignored, because the code is meant to be that way:
-#   PLC0415        imports inside functions (conformance/replay.py)
-#   S101           assert in tests
-#   S603, S607     subprocess calls with fixed arguments
-#   S108           log and config paths in the Klippy stub
-#   S110           polls that try again until a deadline
-#   S311           the seeded random numbers of fuzz tests
-# E501 is not in this list, because 112 older lines are too long (some of the
-# generated table have 311 characters). For PYTHON_LINT_FILES, pyproject.toml
-# has it, so new files there cannot have long lines.
+# Repo-wide clean Ruff categories (intentional ignores: PLC0415 local imports in conformance/replay.py,
+# S101 test asserts, S603/S607 fixed-arg subprocess, S108 stub paths, S110 readiness polls, S311 fuzz RNG).
+# E501 excluded globally (112 legacy long lines, incl. table.py) but enforced on PYTHON_LINT_FILES via pyproject.toml.
 uv run --locked ruff check --select A,PIE,PLC,W,RET,LOG,G,FA,PGH,PLE,PLW,PYI,TC,TRY004,TRY201,TRY300,TRY301,TRY400,TRY401,B,B039,RUF012,ARG,DTZ,ERA,FIX,FLY,Q,TID,AIR,FURB,NPY,RSE,T10,YTT,EXE,UP,PERF,SIM,C4,I,E702,E1,E7,C41,ISC,ICN,N,PT,S,RUF --ignore PLC0415,S101,S603,S607,S108,S110,S311 "${PYTHON_TY_FILES[@]}"
 
 step_start "every Python file is linted, typed or named uncovered"
-# The lists above are kept by hand. So every .py file outside vendor/ and the
-# output directories must be in one of them, or in PYTHON_UNCOVERED with a
-# reason. An entry that matches no file is an error too, because then a directory
-# was renamed and its files are not checked any more.
+# Ensure every non-vendor .py file is listed in PYTHON_LINT_FILES or PYTHON_UNCOVERED and no entry is stale.
 PYTHON_UNCOVERED=(
-    # These files are not checked with all of Ruff and Black, because they had
-    # 559 findings (114 of them E501). ty checks them through PYTHON_TY_FILES,
-    # and the next step finds unused imports and variables. A file that is only
-    # in this list gets no other check than the next step.
+    # Exempt from full Ruff/Black (559 legacy findings, 114 E501); still checked by ty (PYTHON_TY_FILES) and F/E9 below.
     conformance/capture.py
     conformance/replay.py
     tools/api_scanner
@@ -549,14 +474,11 @@ print(f"check.sh: python inventory OK: {len(py_files)} files, "
 PY
 
 step_start "Ruff (F,E9 floor on the uncovered-named tree)"
-# F finds unused imports and variables, and E9 finds errors in the syntax or at
-# run time. All of the Python code is clean for both, also the files in
-# PYTHON_UNCOVERED. After this step no file is without a Ruff check.
+# Run Ruff F (unused imports/vars) and E9 (syntax/runtime) across all Python files including PYTHON_UNCOVERED.
 uv run --locked ruff check --select F,E9 tools conformance scripts/python-memory.py
 
 step_start "perf-harness smoke"
-# Some BSD and macOS hosts have no timeout; Homebrew installs it as gtimeout.
-# Without either, there is no time limit.
+# Use timeout/gtimeout if available; unbounded otherwise.
 TIMEOUT_CMD=$(command -v timeout || command -v gtimeout || true)
 if [[ -n $TIMEOUT_CMD ]]; then
     "$TIMEOUT_CMD" 90 bash tools/perf_harness/tests/smoke.sh
@@ -565,12 +487,8 @@ else
 fi
 
 step_start "backup sample-restore verification (both backends)"
-# This step tests scripts/verify-backup-restore.sh (docs/BACKUP_RESTORE.md). It
-# makes a good backup for each backend and lets the script verify it. For SQLite
-# the script runs integrity_check and copies the rows into a scratch database;
-# for the file backend it reads every record. Then the script must refuse
-# damaged backups and a good backup that lacks an expected namespace. The Zig
-# tests cover the restore in phobos itself. Only this step tests the script.
+# Test scripts/verify-backup-restore.sh (docs/BACKUP_RESTORE.md) against valid, corrupt, and missing-namespace
+# backups for both backends (Zig tests cover daemon restore itself).
 rm -rf -- .scratch/ci-backup-verify
 mkdir -p -- .scratch/ci-backup-verify
 python3 - "${PWD}/.scratch/ci-backup-verify" <<'PY'
@@ -582,8 +500,7 @@ import sys
 out = sys.argv[1]
 os.makedirs(out, exist_ok=True)
 
-# A SQLite backup with the real table namespace_store and rows in two
-# namespaces. As in SqliteStore.open, the type of value is `record`.
+# Valid SQLite backup with `namespace_store` (`record` type matching SqliteStore.open) and 2 namespaces.
 con = sqlite3.connect(os.path.join(out, "sqlite-backup"))
 con.execute(
     "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
@@ -597,8 +514,7 @@ con.execute(
 con.commit()
 con.close()
 
-# An archive of the file backend, as FileStore.backupDatabase writes it: a first
-# line, then the records "<ns_len> <byte_len>\n<ns><json>". Its mode is 0600.
+# Valid mode-0600 file-backend archive (`FileStore.backupDatabase` header + `<ns_len> <byte_len>\n<ns><json>`).
 archive = os.path.join(out, "file-backup")
 with open(archive, "wb") as fh:
     fh.write(b"phobos-db-backup-v1\n")
@@ -613,12 +529,10 @@ os.chmod(archive, 0o600)
 open(os.path.join(out, "empty-backup"), "wb").close()
 with open(os.path.join(out, "truncated-backup"), "wb") as fh:
     fh.write(b"phobos-db-backup-v1\n5 100\nmoona")
-# An archive with a valid first line and no records. An empty backup is of no
-# use, so the script must refuse it.
+# Valid header with 0 records (must be rejected by default).
 with open(os.path.join(out, "empty-archive"), "wb") as fh:
     fh.write(b"phobos-db-backup-v1\n")
-# An archive with a backslash in the name of a namespace. FileStore.fileName
-# refuses it, because the name could leave the store directory.
+# Namespace containing '\' (rejected by FileStore.fileName).
 with open(os.path.join(out, "backslash-backup"), "wb") as fh:
     fh.write(b"phobos-db-backup-v1\n")
     _ns = "a\\b"
@@ -647,9 +561,7 @@ con.execute("INSERT INTO namespace_store VALUES ('moonraker', 'instance_id', ?)"
 con.execute("CREATE TABLE job_history (job_id INTEGER PRIMARY KEY, filename TEXT)")
 con.commit()
 con.close()
-# A SQLite backup that has every column phobos reads, but not instance_id, which
-# is NOT NULL in the live table. copyTableByName in phobos refuses it. The
-# script copies a sample by column name, which must fail here.
+# SQLite backup missing NOT NULL `instance_id` (must fail copyTableByName check).
 con = sqlite3.connect(os.path.join(out, "no-instance-backup"))
 con.execute(
     "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
@@ -666,8 +578,7 @@ con.execute(
     " 200.0, 90.0, 100.0, 42.5, '{\"layers\":3}', '[]')")
 con.commit()
 con.close()
-# A history row whose status is NULL. The table that phobos creates for a
-# database without history (SqliteStore.legacy_tables) does not accept it.
+# History row with NULL status (rejected by SqliteStore.legacy_tables).
 con = sqlite3.connect(os.path.join(out, "null-status-backup"))
 con.execute(
     "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
@@ -706,9 +617,7 @@ con.execute(
     "INSERT INTO job_totals VALUES ('history', 'total_jobs', NULL, 1.0, 'default')")
 con.commit()
 con.close()
-# A SQLite backup with one error: a foreign key that points to a missing row
-# (written with foreign_keys=OFF). integrity_check does not find it. Only
-# foreign_key_check does, which phobos runs too before a restore.
+# Broken FK (written with foreign_keys=OFF); caught only by foreign_key_check, not integrity_check.
 con = sqlite3.connect(os.path.join(out, "fk-orphan-backup"))
 con.execute("PRAGMA foreign_keys=OFF")
 con.execute(
@@ -721,9 +630,7 @@ con.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL RE
 con.execute("INSERT INTO child VALUES (1, 999)")
 con.commit()
 con.close()
-# A SQLite backup in which job_history.instance_id is a GENERATED column. The
-# column is there, but SQLite does not allow the INSERT of phobos to write to
-# it, so phobos refuses the restore.
+# GENERATED `job_history.instance_id` (rejected because daemon INSERT names the column).
 con = sqlite3.connect(os.path.join(out, "generated-instance-backup"))
 con.execute(
     "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
@@ -748,8 +655,7 @@ PY
 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" moonraker authorized_users
 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/file-backup" moonraker history
 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-history-backup" moonraker
-# The script must refuse each of these. The file must exist, because a name with
-# a typing error would be refused too.
+# Assert every negative fixture exists and is rejected.
 while IFS='|' read -r refused reason; do
     [[ -f .scratch/ci-backup-verify/$refused ]] || fail "the sample backup $refused was not written"
     if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/$refused" >/dev/null 2>&1 </dev/null; then
@@ -772,27 +678,14 @@ REFUSED
 if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" nosuchns >/dev/null 2>&1; then
     fail "verify-backup-restore accepted a backup without an expected namespace"
 fi
-# phobos does restore an empty backup: the snapshot from before a restore can be
-# empty, and it undoes that restore. So with PHOBOS_VERIFY_ALLOW_EMPTY=1 the
-# script must accept one with a warning and exit 0. By default it refuses it,
-# which empty-archive tested above.
+# PHOBOS_VERIFY_ALLOW_EMPTY=1 accepts empty pre-restore snapshots with a warning (exit 0).
 PHOBOS_VERIFY_ALLOW_EMPTY=1 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/empty-archive" >/dev/null \
     || fail "verify-backup-restore refused an empty archive although PHOBOS_VERIFY_ALLOW_EMPTY=1 was set"
 
 step_start "JSON lanes at shipped widths (baseline x86_64/aarch64, no-vector ARM, scalar tail)"
-# The JSON code uses vectors whose width depends on the CPU. The Debug builds
-# below and scripts/test.sh compile it for the host (width 32 on x86_64 and
-# aarch64). The release binaries are built for other CPUs
-# (scripts/build-release.sh). A comptime probe gave these widths:
-#   16             x86_64 baseline, aarch64 baseline, cortex_a7
-#   no vectors     all other profiles; suggestVectorLength is null, and only the
-#                  scalar loop is used
-# An error that occurs only at width 16 or only in the scalar loop would pass
-# the tests of the host and still be in a release. So the JSON tests are
-# compiled here for the CPU of every profile. A binary runs only if this host or
-# qemu can run it; otherwise the output says that it was only compiled. The code
-# uses only integers, so the result must be the same as that of std.json at every
-# width.
+# Compile JSON SIMD tests for every release profile CPU (host uses width 32; release uses width 16 on
+# x86_64/aarch64/cortex_a7 and scalar loop on all others where suggestVectorLength is null).
+# Executes natively or under qemu when available; integer-only logic must match std.json at all widths.
 lane_level() {
   local label=$1 target=$2 cpu=$3 run_bin=${4:-}
   for lane_test in src/json/value.zig src/json/parse.zig; do
@@ -807,8 +700,7 @@ lane_level() {
       if grep -a 'SKIP ' "$lane_log"; then
         fail "lane tests skipped at $label ($lane_test); none of them may be skipped"
       fi
-      # The runner also exits with 0 when tests are missing from the binary. So
-      # every number from 1 to the total must be reported exactly once.
+      # Guard against empty/truncated test binaries: require 1..total each reported once.
       lane_total=$(grep -aEom1 '^[0-9]+/[0-9]+ ' "$lane_log" | tr -d ' ' | cut -d/ -f2 || true)
       if [[ ! $lane_total =~ ^[1-9][0-9]*$ ]] ||
         ! cmp -s <(grep -aEo '^[0-9]+/[0-9]+ ' "$lane_log") <(seq -f "%.0f/$lane_total " "$lane_total"); then
@@ -821,9 +713,7 @@ lane_level() {
     rm -f -- "$lane_log"
   done
 }
-# The x86_64 build runs here if this host is x86_64. The aarch64 build runs if
-# qemu-aarch64 is installed, which most hosts do not have. The aarch64 job in CI
-# runs it without qemu.
+# Runs natively on matching arch or via qemu-aarch64 (CI aarch64 job runs natively).
 case "$(uname -m)" in
   x86_64|amd64) lane_level "x86_64 baseline width 16" x86_64-linux-musl baseline identity ;;
   *) lane_level "x86_64 baseline width 16" x86_64-linux-musl baseline "" ;;
@@ -835,10 +725,7 @@ elif command -v qemu-aarch64-static >/dev/null 2>&1; then
 else
   lane_level "aarch64 baseline width 16" aarch64-linux-musl baseline ""
 fi
-# The other release profiles: cortex_a7, the main target, with width 16, and the
-# profiles without vectors. Each is compiled for its CPU in
-# scripts/build-release.sh and runs if qemu is there. None is left out, because
-# the compiler makes different code for soft_float, softfp and mipsel.
+# Remaining release CPUs: cortex_a7 (width 16) plus scalar profiles (soft_float, softfp, mipsel).
 for lane_profile in \
   "cortex-a7 width 16|arm-linux-musleabihf|cortex_a7" \
   "no-vector scalar tail (armv7-hardfp)|arm-linux-musleabihf|generic+has_v7+aclass+vfp3d16" \
@@ -864,17 +751,11 @@ done
 unset -f lane_level
 
 step_start "every artifact compiles in Debug (float-abi probe included)"
-# compile-all above has already compiled every artifact in Debug, also the
-# probes and the test binary. The float ABI probe runs only on a matching
-# target, so it does not run here. This build only makes the binary that the
-# steps below use. It has its own directory, because in zig-out it would replace
-# a binary that somebody runs or measures from there.
+# Build isolated Debug phobos for API dump (avoids clobbering zig-out/; compile-all already built probes/tests).
 rm -rf -- .scratch/ci-coverage-build
 mkdir -p -- .scratch/ci-coverage-build
 zig build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/ci-coverage-build
-# The directory was empty before this build, so it also shows what a default
-# build installs. A second build into another directory took about 21 s with a
-# cold cache and showed nothing more.
+# Empty prefix also verifies default install contents without a redundant rebuild.
 step_start "default install set is exactly the declared deliverable"
 installed=$(cd .scratch/ci-coverage-build && find . -type f | LC_ALL=C sort)
 expected='./bin/phobos'

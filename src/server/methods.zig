@@ -1,11 +1,6 @@
-//! Core server API method handlers: `server.info` and `server.config`.
-//!
-//! The response fields are exactly Moonraker's (vendor/moonraker/moonraker/server.py
-//! `_handle_info_request` / `_handle_config_request`). `klippy_connected` /
-//! `klippy_state` are live fields the KlippyCtx updates on connection-state
-//! transitions; until Klippy connects they say "disconnected". The
-//! reported component set is `components` plus the optional ones whose config
-//! section is present (`ServerInfo.loadSections`).
+//! Core `server.info` and `server.config` handlers matching Moonraker (`server.py`).
+//! `klippy_connected`/`klippy_state` update live via KlippyCtx (default "disconnected");
+//! reported components include configured optional sections (`ServerInfo.loadSections`).
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
@@ -94,9 +89,7 @@ pub fn contains(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-/// Server-wide context shared by the core handlers. Owns the bits of state the
-/// `server.info` payload needs (websocket count, warnings). Allocated and held
-/// by the application for the lifetime of the process.
+/// Process-lifetime state shared by core server handlers (ws count, warnings, Klippy state).
 pub const ServerInfo = struct {
     /// Startup/runtime warning strings (may contain '\n', substituted with
     /// "<br/>" unless `raw` is requested).
@@ -135,9 +128,7 @@ pub const ServerInfo = struct {
     /// list. Updated under `state_mutex` when Klippy registers more roots.
     directory_names: [8][]const u8 = .{ "", "", "", "", "", "", "", "" },
     directory_count: u8 = 0,
-    /// Guards the runtime-mutated fields (klippy_connected, klippy_state) so the
-    /// off-Core `server.info` handler reads a consistent snapshot while the Klippy
-    /// reader updates them. A small leaf lock, not the global Core lock.
+    /// Leaf lock guarding runtime-mutated Klippy fields for off-Core `server.info` reads.
     state_mutex: std.Io.Mutex = .init,
 
     pub fn ctx(self: *ServerInfo) *anyopaque {
@@ -180,10 +171,8 @@ pub const ServerInfo = struct {
         self.unknown = unknown.keys();
     }
 
-    /// Log a problem in the configuration and show it to clients, before the
-    /// server accepts requests. Name the section, the option and the reason,
-    /// never a configured value: it may be a secret. Clients see the first
-    /// `max_warnings` problems, each cut after `max_warning_bytes`.
+    /// Record and log a startup config warning (section, option, reason — never value);
+    /// caps at `max_warnings` entries truncated to `max_warning_bytes`.
     pub fn warn(self: ?*ServerInfo, comptime format: []const u8, args: anytype) void {
         std.log.warn(format, args);
         const info = self orelse return;
@@ -231,10 +220,7 @@ pub const ServerInfo = struct {
     }
 };
 
-/// Build the `server.info` payload as an `std.json.Value`. Allocations are made
-/// in `alloc` (the caller owns them; in production this is the per-request
-/// arena). `websocket_count` is the live Connections count (0 without a
-/// registry, e.g. in tests or dump-api).
+/// Build `server.info` payload in caller-owned `alloc` (`websocket_count` = 0 when registry null).
 pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool, alloc: std.mem.Allocator) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     try obj.ensureTotalCapacity(alloc, 11);
@@ -287,23 +273,16 @@ pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool,
     return .{ .object = obj };
 }
 
-/// Credential-bearing option values are replaced with `********`: unlike
-/// Moonraker, phobos must not echo plaintext credentials (mqtt bases,
-/// tasmota device passwords, custom-section tokens, key files) to any
-/// authenticated user via `server.config`/`orig`. Option-name match is
-/// case-insensitive on the lowercased parsed name.
+/// Redact credential-bearing options to `********` in `server.config` and `orig`
+/// (case-folded option name; prevents leaking secrets to any authenticated user).
 fn isCredentialOption(name: []const u8) bool {
-    // Match under Unicode case folding: Python's `str.lower` maps e.g. the Kelvin
-    // sign U+212A to "k", so "api_<K>ey" is "api_key". '_' and '-' cannot occur
-    // inside a multi-byte UTF-8 sequence.
+    // Unicode case-fold matching Python `str.lower` (e.g. U+212A -> 'k'); `_`/`-` are ASCII-only.
     inline for (.{ "username", "address", "port", "plain", "enable_api_key" }) |excluded| {
         if (unicode_case.eqlFoldToken(name, excluded)) return false;
     }
     // Names a secret on disk.
     if (unicode_case.eqlFoldToken(name, "secrets_path")) return true;
-    // A name is redacted when any segment between `_` or `-` matches a needle:
-    // `auth_token_val`, `x_api_key_y`, `signing_key` and `password_file` all
-    // carry credentials, while `job_transition_delay` has no such segment.
+    // Redact if any `_`/`-`-delimited segment matches a credential keyword.
     var segments = std.mem.tokenizeAny(u8, name, "_-");
     while (segments.next()) |segment| {
         inline for (.{ "password", "passwd", "pwd", "secret", "token", "apikey", "key", "credential", "credentials", "privatekey", "authkey" }) |needle| {
@@ -322,10 +301,7 @@ fn hasValidPort(authority: []const u8) bool {
     return true;
 }
 
-/// Replace credentials in URL userinfo and credential query values (power
-/// `on_url`, device URLs with `?password=`) with `********`. Everything else is
-/// kept as it is. When no `://` or `?` is present, returns `val` unchanged
-/// without allocating; otherwise the caller owns the result.
+/// Redact URL userinfo and credential query params to `********` (returns `val` unallocated if no `://` or `?`).
 fn scrubUrlCredential(alloc: std.mem.Allocator, val: []const u8) ![]const u8 {
     if (std.mem.find(u8, val, "://") == null and std.mem.findScalar(u8, val, '?') == null) {
         return val;
@@ -336,9 +312,7 @@ fn scrubUrlCredential(alloc: std.mem.Allocator, val: []const u8) ![]const u8 {
     if (std.mem.find(u8, rest, "://")) |scheme_end| {
         const after = rest[scheme_end + 3 ..];
         var authority_end = std.mem.findAny(u8, after, "/?#") orelse after.len;
-        // `user:p/ss@host`: what precedes the '/' has no valid port, so it is a
-        // password with an unescaped delimiter. No client accepts such a URL,
-        // but the config still shows it.
+        // No valid port before `/` means unescaped delimiter in password (`user:p/ss@host`).
         if (!hasValidPort(after[0..authority_end])) authority_end = after.len;
         // A password may hold an unescaped '@'; the host follows the last one.
         if (std.mem.findScalarLast(u8, after[0..authority_end], '@')) |at| {
@@ -362,16 +336,9 @@ fn redactedValue(alloc: std.mem.Allocator, option: []const u8, val: []const u8) 
     return scrubUrlCredential(alloc, val);
 }
 
-/// Build the `server.config` payload. Returns the full set of Moonraker
-/// component config sections (with defaults matching stock Moonraker),
-/// overlaid with the parsed `ConfigParser` data when available.
-/// `orig` holds the raw config-file values (strings, before coercion).
-/// `files` lists config files and their sections when known. The result
-/// borrows names from `cfg`; `alloc` is the request arena.
-/// When `cfg` is null (tests/dump-api), returns defaults only.
-///
-/// Mirrors Moonraker's `_handle_config_request`, which returns every
-/// component's config section with per-component defaults.
+/// Build `server.config` payload matching Moonraker `_handle_config_request`:
+/// per-component defaults overlaid with parsed `cfg` (`orig` raw strings, `files` sections;
+/// borrows names from `cfg` into `alloc`; defaults-only when `cfg` is null).
 pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.ConfigParser, config_file_path: ?[]const u8) !std.json.Value {
     const section_names: []const []const u8 = if (cfg) |c| try c.sectionNames(alloc) else &.{};
     var config_obj: std.json.ObjectMap = .empty;
@@ -558,12 +525,8 @@ const optional_section_defaults = [_]DefaultSection{
     } },
 };
 
-/// Component config defaults from the golden capture of a stock Moonraker (commit
-/// 73e8d79) started without Klippy, sorted as it serializes them.
-///
-/// `data_store` sizes are the history windows UIs read: 0 would make Mainsail's
-/// tempHistory empty and crash its init. `machine.provider` must match
-/// `MachineCtx.provider_name`.
+/// Stock Moonraker (73e8d79) config defaults. `data_store` sizes must be non-zero
+/// (Mainsail tempHistory); `machine.provider` must match `MachineCtx.provider_name`.
 const config_defaults = [_]DefaultSection{
     .{ .name = "announcements", .fields = &.{
         .{ .key = "dev_mode", .value = .{ .bool_val = false } },
@@ -663,13 +626,8 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
         .null => .{ .string = try alloc.dupe(u8, s) },
         .string => .{ .string = try alloc.dupe(u8, s) },
         .array => |arr| {
-            // Split config string by newline into array elements, coercing each
-            // element to match the first element's type from the default array.
-            // Comma is a separator too: Moonraker operators write
-            // `trusted_clients: 127.0.0.1, 10.0.0.1` and `cors_domains:
-            // https://a, https://b` (the example config documents
-            // "space/comma separated"), so a comma-joined line must yield
-            // separate elements, not one element containing the comma.
+            // Split on newlines and commas (matching Moonraker `trusted_clients`/`cors_domains`),
+            // coercing elements to the default array's element type.
             var result: std.json.Array = .init(alloc);
             if (s.len > 0) {
                 var lines = std.mem.tokenizeAny(u8, s, " \t\r\n,");
@@ -1379,11 +1337,7 @@ test "fuzz_methods: buildServerInfo never crashes for arbitrary warnings/raw" {
             const raw_flag = (raw_bytes[1] & 1) == 0;
             const v = try buildServerInfo(&info, raw_bytes[1], raw_flag, a);
 
-            // Must serialize without error, and carry the exact inputs:
-            // websocket_count, the Klippy state, api version, components, and
-            // the warning verbatim (raw) or with newlines replaced (cooked).
-            // `s.len > 0` alone would accept a dropped/renamed key or a
-            // lost warning, since any non-empty object serializes.
+            // Verify serialized JSON carries exact fields and raw/cooked warning.
             const s = try std.json.Stringify.valueAlloc(a, v, .{});
             try std.testing.expect(s.len > 0);
             const o = v.object;
@@ -1418,10 +1372,7 @@ test "fuzz_methods: buildServerConfig always serializes" {
             const v = try buildServerConfig(a, null, null);
             const s = try std.json.Stringify.valueAlloc(a, v, .{});
             try std.testing.expect(s.len > 0);
-            // Check the content too: defaults carry the known sections, an
-            // empty files array, and the Moonraker 0.11 defaults. With a
-            // dropped/renamed section the result serializes and passes
-            // `s.len > 0`, but breaks server.config clients.
+            // Verify required default sections and empty files array survive serialization.
             const o = v.object;
             try std.testing.expect(o.get("config").? == .object);
             try std.testing.expect(o.get("orig").? == .object);

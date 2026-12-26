@@ -149,16 +149,13 @@ def test_root_and_version_validation(tmp_path: Path) -> None:
 def test_current_version_notes_and_readme_agree() -> None:
     root = prepare.project_root(Path(__file__).resolve())
     version = prepare.package_version(root)
-    # release_notes raises an error if the notes are missing or if a relative
-    # link points to nothing. So a new version without notes fails here.
+    # Fails if release notes are missing or have broken relative links.
     notes = prepare.release_notes(root, version, "maci0/phobos")
     assert notes.startswith(f"# phobos v{version}")
     readme = (root / "README.md").read_text()
     assert f"[v{version}](docs/releases/v{version}.md)" in readme
     assert f"phobos-v{version}-" in readme
-    # Every example in the README must have the current version. With an old
-    # version in a URL or a path on the printer, the download would fail or an
-    # old program would run.
+    # Ensure every README install example/URL matches the current version.
     stale = re.findall(r"phobos-v\d+\.\d+\.\d+", readme)
     assert stale, "README must carry a versioned install example"
     assert all(s == f"phobos-v{version}" for s in stale), stale
@@ -170,11 +167,7 @@ def test_current_version_notes_and_readme_agree() -> None:
 
 
 def test_current_notes_commit_count_matches_history() -> None:
-    # The notes of the next release say "N commits since v<previous>". Once this
-    # stayed at 62 while there were 99 commits, and the notes did not mention the
-    # breaking changes among the later ones. CI has the whole history
-    # (fetch-depth 0). Without history, for example in a shallow export, this
-    # test is skipped.
+    # Verify "N commits since v<prev>" vs git history (skips on shallow clones).
     root = prepare.project_root(Path(__file__).resolve())
     version = prepare.package_version(root)
     try:
@@ -277,11 +270,8 @@ def test_zip_package_is_deterministic_executable_and_moonraker_compatible(
 
 
 def test_workflow_actions_are_sha_pinned_and_release_assets_attested() -> None:
-    # Every action from others must be pinned to a full commit SHA. A tag such as
-    # @vN can be moved to other code, which would then run in CI without review
-    # (the publish job has contents:write).
-    # Every file on the `gh release create` line must also be in the list for the
-    # attestation. Otherwise it would be published without one.
+    # Enforce 40-hex SHA pins on third-party actions and SLSA attestation
+    # for every shipped asset.
     root = prepare.project_root(Path(__file__).resolve())
     workflow = (root / ".github/workflows/ci.yml").read_text()
     setup = (root / ".github/actions/setup/action.yml").read_text()
@@ -304,10 +294,7 @@ def test_workflow_actions_are_sha_pinned_and_release_assets_attested() -> None:
     assert (
         shipped <= subjects
     ), f"release assets shipped unattested: {sorted(shipped - subjects)}"
-    # The license notice (phobos-v<version>-LICENSE.txt) is published through the
-    # pattern phobos-*. For the attestation it also has its own pattern,
-    # phobos-*-LICENSE.txt. Both must be there, so that the notice stays attested
-    # if phobos-* is changed.
+    # Keep explicit phobos-*-LICENSE.txt attestation even if phobos-* changes.
     assert "phobos-*" in shipped
     assert "phobos-*" in subjects
     assert "phobos-*-LICENSE.txt" in subjects

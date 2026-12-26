@@ -353,15 +353,9 @@ pub const WledCtx = struct {
         return self.strips.getPtr(name);
     }
 
-    /// Add or replace a strip, copying all configuration strings.
-    /// `chain_count` must be positive (config entry enforces the same rule);
-    /// a zero-length chain has no pixel 1 for whole-chain sends. `timeout`
-    /// must be positive too: a zero deadline would expire before the first
-    /// device I/O completes. `initial_preset` is -1 (no preset) or a preset
-    /// id >= 0 (the sentinel space the rest of the strip state uses), and
-    /// every initial color channel must be finite, since a NaN/inf channel
-    /// has no byte form and would silently become 0 on the first send.
-    /// A rejected replacement leaves the existing strip untouched.
+    /// Add or replace a strip (copies config strings; rejected replacements
+    /// leave existing strip untouched). Requires `chain_count > 0`, `timeout > 0`,
+    /// `initial_preset >= -1`, and finite initial color channels.
     pub fn addStrip(self: *WledCtx, config: Config) !void {
         if (config.chain_count == 0) return error.InvalidParams;
         if (config.timeout.nanoseconds <= 0) return error.InvalidParams;

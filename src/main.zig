@@ -1,48 +1,28 @@
-//! Root module: process entrypoint (`main`, after the barrel below) and
-//! the public barrel that re-exports every phobos module. Importing
-//! `@import("main.zig")` (or the package root) gives access to the whole
-//! tree via the `pub const` aliases below; `src/app.zig` is the runtime
-//! assembly point those modules wire into.
+//! Root module: public barrel re-exporting all phobos modules, followed by `main`
+//! (`grep "pub fn main" src/main.zig`). `src/app.zig` is the runtime assembly point.
 //!
-//! Barrel layout (read this before adding a module): logging helpers, then
-//! the re-exports (util, store, config, server, transport, json, and
-//! components modules, interleaved in dependency order), then testutil
-//! (test-only fixtures, incl. `test_stress`), then `app`/`oracle`.
-//! Dependency direction is util/json/store (low) -> server/transport ->
-//! components -> app/main (high); lower layers must not import higher ones
-//! (components reach server/store via type-erased hosts/callbacks instead).
-//! `main` sits after the barrel because it needs the aliases; find it with
-//! `grep "pub fn main" src/main.zig`.
+//! Layout: logging helpers -> module re-exports in dependency order
+//! (util/json/store -> server/transport -> components -> app/main; lower layers
+//! must not import higher ones — use type-erased hosts/callbacks) -> testutil -> app/oracle.
 const std = @import("std");
 const sort_strings = @import("util/sort_strings.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-/// Production log floor: `std.log.debug` is dev-only detail (the klippy
-/// frame pump, per-read traces); every operational failure path logs at
-/// warn or above. Pinning it here makes that contract explicit instead of
-/// depending on the stdlib default, and keeps debug noise out of the
-/// journal even if a future stdlib changes the default.
+/// Pin production log floor at `.info` (`debug` is dev-only detail; operational
+/// failures log at `warn`+). Explicit so future stdlib default changes cannot leak noise.
 pub const std_options: std.Options = .{ .log_level = .info, .logFn = logFn };
 
-/// Io handle captured at startup so `logFn` can stamp each line. `main`
-/// sets it once, before any worker thread starts; before that (unit tests)
-/// lines carry no timestamp rather than a fabricated one.
+/// Startup Io handle for `logFn` timestamps; set once in `main` before spawning workers
+/// (null in unit tests -> omit timestamp).
 var log_io: ?std.Io = null;
 
 pub fn setLogIo(handle: std.Io) void {
     log_io = handle;
 }
 
-/// `std.log` sink that escapes control bytes in the formatted message.
-/// Log lines routinely embed request paths, filenames, and monitor names
-/// (`{s}`), so an embedded newline must not be able to forge a new log
-/// line (log injection). Formatting goes through a fixed buffer; a
-/// message longer than the buffer is truncated, never allocated.
-///
-/// Every line is prefixed with an ISO-8601 UTC timestamp (`clock.iso8601`)
-/// when an Io handle was captured: journald/syslog already stamp lines
-/// they collect, but a bare stderr redirect loses all timing, which is
-/// what makes "when did Klippy drop" unanswerable after the fact.
+/// `std.log` sink escaping control bytes to block log injection (fixed buffer; truncates
+/// instead of allocating). Prefixes ISO-8601 UTC timestamp (`clock.iso8601`) when Io is set
+/// so bare stderr redirects retain timing.
 pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
     var msg_buf: [4096]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&msg_buf);
@@ -341,12 +321,8 @@ const known_bare_words = [_][]const u8{ "--help", "--version", "--dump-api", "--
 fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
     const name = std.mem.sliceTo(std.mem.trimStart(u8, input, "-"), '=');
     if (name.len == 0 or name.len > 32) return null;
-    // Flags are lower-case, but `--OUTPUT`/`--HELP` are one case flip from a
-    // known flag, not a stranger: match them case-insensitively when the
-    // edit distance below would miss entirely. An exact match is not a near
-    // miss (e.g. `-- --help`): no suggestion. A bare word (`version`) or a
-    // boolean given a value (`--help=x`) does name a known flag in the wrong
-    // form, so suggest its canonical spelling.
+    // Case-insensitive match catches `--OUTPUT`/`--HELP`, bare words (`version`), and
+    // `--help=x`; skip exact matches (e.g. `-- --help`).
     for (candidates) |candidate| {
         if (std.ascii.eqlIgnoreCase(name, bareName(candidate))) return if (std.mem.eql(u8, input, candidate)) null else candidate;
     }
@@ -354,9 +330,7 @@ fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
         const known = bareName(candidate);
         if (name.len >= 3 and (std.mem.startsWith(u8, known, name) or std.mem.startsWith(u8, name, known))) return candidate;
     }
-    // Single-character short flags (`-x`) are one edit from every known short
-    // flag, so suggesting `-h` for `-x`/`-V` is noise. Only suggest for them
-    // on a prefix match (handled above, e.g. `-ojson` -> `-o`).
+    // Skip edit-distance suggestions for 1-char short flags (`-x` is 1 edit from every short flag); prefix matches ran above.
     const single_short = name.len == 1 and candidates.len > 0 and candidates[0].len == 2 and candidates[0][0] == '-';
     if (single_short) return null;
     var best: ?[]const u8 = null;
@@ -423,11 +397,9 @@ fn editDistance(a: []const u8, b: []const u8) usize {
     return prev[b.len];
 }
 
-/// Parse arguments after argv[0]. Every argument is read before an error is
-/// returned, so `-o json` and `-h` apply wherever they appear. `--` ends flag
-/// parsing: later words are positional (only `schema` takes one). A flag-like
-/// word after a value flag is not its value (use `--flag=value` for a path
-/// starting with `-`), so `-d --help` shows help instead of serving `--help`.
+/// Parse argv[1..]. Scans all args before failing so `-o json` and `-h` work anywhere.
+/// `--` ends flags (positional args only for `schema`). Flag-like token after a value flag
+/// is not consumed as its value (use `--flag=value` for leading `-`).
 fn parseArgs(args: []const []const u8) ParseResult {
     var cli: Cli = .{};
     var failure: ?Failure = null;
@@ -463,9 +435,7 @@ fn parseArgs(args: []const []const u8) ParseResult {
                 // `--flag=value` instead of rejecting with a suggestion.
                 const attached_short = f.short.len != 0 and a.len > f.short.len and std.mem.startsWith(u8, a, f.short);
                 if (inline_value or attached_short or std.mem.eql(u8, a, f.long) or (f.short.len != 0 and std.mem.eql(u8, a, f.short))) {
-                    // A following flag word is not this flag's value: report
-                    // the missing value and let that word parse on its own,
-                    // so `-o --help` shows help instead of a value error.
+                    // Don't swallow a following flag as value so `-o --help` still shows help.
                     const separate_value = if (inline_value) a[f.long.len + 1 ..] else if (attached_short) blk: {
                         const rest = a[f.short.len..];
                         break :blk if (rest.len > 0 and rest[0] == '=') rest[1..] else rest;
@@ -508,12 +478,8 @@ fn parseArgs(args: []const []const u8) ParseResult {
             failure = failure orelse unknownArg(&cli, a);
         }
     }
-    // --dump-api ignores --config by construction; refuse it instead of
-    // silently running as if the config had been read. Same rule for the
-    // other one-shot modes: --version and schema read no config or data
-    // directory, so `--config`/`--data-path` there would silently do
-    // nothing (the schema document declares them only for serve, and
-    // --data-path also for dump-api).
+    // Reject `--config` with `--dump-api`, and `--config`/`--data-path` with `--version`/`schema`
+    // (those modes ignore them).
     if (failure == null and cli.dump_api and cli.config_path != null) {
         failure = unsupportedFlag("--config", "--dump-api", cli.config_path.?);
     }
@@ -529,9 +495,7 @@ fn parseArgs(args: []const []const u8) ParseResult {
             }
         }
     }
-    // One output mode per invocation: combining two would silently drop one
-    // (e.g. `--version --dump-api` printed only the version). --help is the
-    // documented exception and wins over every error, conflicts included.
+    // Reject multiple output modes (`--help` overrides all errors/conflicts).
     if (failure == null and !cli.help) {
         const modes = [_]struct { set: bool, name: []const u8 }{
             .{ .set = cli.version, .name = "--version" },
@@ -548,11 +512,7 @@ fn parseArgs(args: []const []const u8) ParseResult {
             first = m.name;
         }
     }
-    // A relative --data-path is a usage error in the modes that accept it
-    // (serve, --dump-api): App rejects it deep in startup, which used to
-    // surface as a generic failure after the daemon logged its bind lines.
-    // Checked last so the unsupported/conflict errors above keep precedence;
-    // the version/schema checks already cover -d in those modes.
+    // Reject relative `--data-path` as exit-2 usage error (checked last so mode conflicts win).
     if (failure == null) {
         if (cli.data_path) |path| {
             if (!std.Io.Dir.path.isAbsolute(path)) {
@@ -564,11 +524,8 @@ fn parseArgs(args: []const []const u8) ParseResult {
     return .{ .cli = cli, .failure = result_failure };
 }
 
-/// Write `bytes` as one JSON string. A subject can be an arbitrary argv
-/// word or path, so it may not be valid UTF-8: `std.json` would then
-/// encode a `[]const u8` as an array of byte values, changing the field's
-/// type. Invalid bytes become U+FFFD instead, so every field stays a
-/// string and the envelope stays one line.
+/// Write `bytes` as a single-line JSON string, replacing invalid UTF-8 with U+FFFD
+/// so `std.json` never encodes arbitrary argv bytes as a JSON number array.
 fn writeJsonString(w: *std.Io.Writer, bytes: []const u8) std.Io.Writer.Error!void {
     const hex = "0123456789abcdef";
     try w.writeByte('"');
@@ -606,10 +563,8 @@ fn writeJsonString(w: *std.Io.Writer, bytes: []const u8) std.Io.Writer.Error!voi
     try w.writeByte('"');
 }
 
-/// Render `f` for stderr: a message and hint line in text, or the CLI Spec
-/// error envelope as one JSON line. Text subjects go through
-/// `writeEscaped` so a subject containing a newline cannot forge a second
-/// stderr line (the hint must stay the last line).
+/// Render failure `f` to stderr (text message+hint via `writeEscaped` to block newline
+/// injection, or single-line CLI Spec JSON error envelope).
 fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.Error!void {
     switch (mode) {
         .auto, .text => {
@@ -674,10 +629,8 @@ fn fail(mode: OutputMode, f: Failure) noreturn {
     std.process.exit(f.kind.exitCode());
 }
 
-/// Report a config load failure. `subject` names the resolved config file,
-/// not the bare data directory: with only `-d <dir>` the file that could not
-/// be read is `<dir>/config/moonraker.conf`. The process exits next, so the
-/// joined path is deliberately not freed.
+/// Report config load failure naming the resolved file (`<dir>/config/moonraker.conf` for `-d`).
+/// Process exits immediately, so joined path is intentionally leaked.
 fn configLoadFail(mode: OutputMode, alloc: std.mem.Allocator, config_path: ?[]const u8, data_path: ?[]const u8, err: anyerror, reason: ?[]const u8) noreturn {
     const subject = config_path orelse if (data_path) |path| std.Io.Dir.path.join(alloc, &.{ path, "config", "moonraker.conf" }) catch path else null;
     // Name the ephemeral-store refusal directly: a parse-generic message
@@ -766,9 +719,7 @@ fn writeStdout(aio: std.Io, bytes: []const u8) !void {
     try writeOutput(std.Io.File.stdout(), aio, bytes);
 }
 
-/// Optimization mode of this binary, spelled as the `-Doptimize=` flag that
-/// builds it. Printed wherever a person reads figures (version line, startup
-/// log), so a Debug build cannot pass for the shipped ReleaseFast one.
+/// Build `-Doptimize=` name printed in version/startup logs so Debug builds aren't mistaken for ReleaseFast.
 inline fn optimizeModeName(optimize: std.builtin.Optimize) []const u8 {
     return switch (optimize) {
         .debug => "Debug",
@@ -795,10 +746,7 @@ pub fn main(init: std.process.Init) !void {
     if (parsed.failure) |f| fail(parsed.cli.output, f);
     restart_argv = args;
     run(init, &parsed.cli) catch |err| {
-        // Writing requested output (`--help`/`--version`/`schema`/`--dump-api`)
-        // to a pipe whose reader has gone away is not a server failure: exit 0
-        // silently, as Unix filters do, instead of reporting "the server
-        // stopped" on stderr and exiting 1.
+        // Exit 0 silently on closed stdout pipe (EPIPE) for one-shot commands.
         if (isBrokenPipeExit(cliMode(parsed.cli), stdoutIsPipe(), err)) std.process.exit(0);
         // One-shot modes never started a server, so "the server stopped"
         // would misdescribe e.g. `--dump-api` failing on a bad data path.
@@ -832,25 +780,16 @@ fn cliMode(cli: Cli) CliMode {
     return .serve;
 }
 
-/// True only for a one-shot stdout write that failed because the reader went
-/// away (EPIPE), in either output mode. `std.Io`'s streaming writer folds
-/// EPIPE into `error.WriteFailed`, so the caller also passes whether stdout
-/// is a pipe; a non-pipe WriteFailed (closed/full) and every serve failure
-/// keep their existing exit-1 reporting.
+/// True for one-shot stdout EPIPE (`std.Io` folds EPIPE into `error.WriteFailed`, so check `stdout_is_pipe`).
+/// Non-pipe WriteFailed and serve failures keep exit 1.
 fn isBrokenPipeExit(mode: CliMode, stdout_is_pipe: bool, err: anyerror) bool {
     if (mode == .serve) return false;
     if (err == error.BrokenPipe) return true;
     return err == error.WriteFailed and stdout_is_pipe;
 }
 
-/// Whether stdout is a named pipe. Only used on the error path, where the
-/// threaded backend's `File.stat` would panic in Debug on a closed stdout
-/// (EBADF is a programmer bug to it), and a closed stdout is exactly the
-/// WriteFailed case that must stay exit 1. Any failure conservatively
-/// answers false. `std.c` is the same typed-libc surface
-/// `transport/listener.zig` already uses for socket options std.Io cannot
-/// express; the stat result type differs per libc (Linux struct stat;
-/// macOS `std.c.stat` is the stat64 function), so branch on the OS tag.
+/// Probe whether stdout is a FIFO via `std.c` (error path only: `File.stat` panics on EBADF in Debug,
+/// which must stay exit 1). Conservatively returns false on error; branches on OS for libc stat type.
 fn stdoutIsPipe() bool {
     if (builtin.os.tag == .windows) return false;
     var st = std.mem.zeroes(if (builtin.os.tag == .macos) std.c.Stat else std.os.linux.Statx);
@@ -924,9 +863,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     server_app.machine_ctx.startServicePolling();
     try server_app.machine_ctx.startUsbIdsUpdate(false);
 
-    // Start the background Klippy Unix-socket bridge. Only the real daemon
-    // path calls start(); tests go through App.init/httpServer which only
-    // calls setIo() so no background task is spawned during testing.
+    // Start Klippy UDS bridge in daemon mode only (tests use App.init/httpServer -> setIo).
     server_app.data_store_ctx.startSampling(aio);
     try server_app.klippy_ctx.start();
     try server_app.sensor_ctx.startSampler();
@@ -949,10 +886,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
 
     std.log.info("listening on http://{s}:{d}", .{ startup.host, startup.port });
     stopAcceptingOnTerm(tcp_listener.server.socket.handle);
-    // serveWith already warns on the accept-loop faults it returns, but an
-    // error reaching here without that line (spawn/concurrency failure in
-    // client reaping) must not end the daemon on a bare stack dump: log it
-    // with the bind address, then fail like the bind error above.
+    // Log any unlogged accept-loop/reap error with bind address instead of bare stack dump.
     tcp_listener.reserve_handler = http_transport.reserveHandler;
     tcp_listener.on_stop = http_transport.onStop;
     term_app = &server_app;
@@ -995,13 +929,8 @@ fn serveLocalSocket(local: *listener.Listener, aio: std.Io, srv: *http_transport
 /// The App whose running job `exitAfterStop` records.
 var term_app: *app.App = undefined;
 
-/// Record the running job and exit without joining the component workers: they
-/// could wait on a network timeout, and a restart needs the port. Core stays
-/// held, so a second caller cannot record the job again.
-///
-/// `server.restart` replaces the process image, so the process id stays the
-/// same and no service manager is needed. Every descriptor but the standard
-/// streams closes on exec. A SIGTERM received meanwhile wins.
+/// Record active job under Core and exit without joining workers (may wait on network timeouts).
+/// `server.restart` exec-replaces in place keeping PID (all non-stdio FDs close-on-exec); SIGTERM wins.
 fn exitAfterStop() noreturn {
     const io = term_app.machine_ctx.clock_io;
     term_app.core.lock(io);
@@ -1096,10 +1025,7 @@ const StartupConfig = struct {
             result.backend = app.StoreBackend.parse(backend) orelse return cfg.refuse("database", "backend", error.InvalidDatabaseBackend);
         }
         if (cfg.get("database", "path")) |path| {
-            // The daemon must never run on the ephemeral in-memory store:
-            // every credential, history record and queue entry would
-            // vanish on restart with no error. Tests and --dump-api use
-            // :memory: through App.initWithStoreTmp directly, never here.
+            // Reject `:memory:` in daemon mode (state vanishes on restart); tests/--dump-api use App.initWithStoreTmp.
             if (std.mem.eql(u8, path, ":memory:")) return error.InvalidDatabasePath;
             if (path.len > 0) result.db_path = path;
         }
@@ -1128,11 +1054,7 @@ const StartupConfig = struct {
     }
 };
 
-/// Extract host/port from an already-parsed ConfigParser.
-/// Testable without filesystem access (pair with parseString).
-/// Fail-fast: a present-but-invalid host/port is a startup error, never a
-/// silent fallback to the default bind: the operator believes the typo'd
-/// port is in effect while clients connect (or fail) elsewhere.
+/// Extract host/port from parsed ConfigParser (fail-fast on invalid values; never silently default).
 pub fn extractBindAddr(cfg: *const config.ConfigParser, default_host: []const u8, default_port: u16) !struct { []const u8, u16 } {
     const host = cfg.get("server", "host") orelse default_host;
     if (host.len == 0) return cfg.refuse("server", "host", error.InvalidValue);
@@ -1148,15 +1070,8 @@ pub fn extractBindAddr(cfg: *const config.ConfigParser, default_host: []const u8
     return .{ host, port };
 }
 
-/// Build an App, enumerate its registrations, and print a deterministic JSON
-/// document to stdout describing phobos's current API surface.
-///
-/// Shape:
-///   { "endpoints": [...], "jsonrpc_methods": [...], "notifications": [...],
-///     "router_routes": [...] }
-///
-/// All arrays are sorted. Does not bind sockets; the database is in memory.
-/// An explicit datadir persists; the default temporary datadir is removed.
+/// Print sorted deterministic JSON API surface (`endpoints`, `jsonrpc_methods`, `notifications`,
+/// `router_routes`). Binds no sockets; uses in-memory DB (removes temp datadir unless `-d` given).
 pub fn dumpApi(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]const u8, tmpdir: ?[]const u8, profile: compat.Profile) !void {
     const out = try buildDumpApiJson(alloc, aio, data_path, tmpdir, profile);
     defer alloc.free(out);
@@ -1245,10 +1160,7 @@ pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]con
     var notifications = notify.all_names;
     sort_strings.sort(&notifications);
 
-    // Transport routes phobos serves (sorted). These are the non-register_endpoint
-    // Tornado routes (api/api_surface.json router_routes): the welcome page
-    // (`<dynamic>` there), the JSON-RPC bridge, the client websocket, the Klippy
-    // bridge socket, and the CORS redirect.
+    // Sorted fixed transport routes (matching api/api_surface.json router_routes).
     const router_routes = [_][]const u8{ "/", "/klippysocket", "/server/jsonrpc", "/server/redirect", "/websocket" };
 
     var aw: std.Io.Writer.Allocating = .init(alloc);
@@ -1377,9 +1289,7 @@ test "parseArgs rejects empty path values as usage errors" {
 }
 
 test "parseArgs rejects a relative --data-path as a usage error" {
-    // App requires an absolute datadir; rejecting it here keeps the error a
-    // usage error (exit 2) instead of a generic startup failure (exit 1)
-    // after the daemon logs its bind lines.
+    // Reject relative datadir as exit-2 usage error before startup bind logs.
     for ([_][]const []const u8{
         &.{ "-d", "relative/path" },
         &.{ "--data-path=data", "--dump-api" },
@@ -1499,10 +1409,7 @@ test "parseArgs rejects --config and --data-path with --version and schema" {
         try std.testing.expectEqualStrings(case.subject, parsed.failure.?.subject.?);
         try std.testing.expectEqual(ErrorKind.usage, parsed.failure.?.kind);
     }
-    // Global flags stay valid with the one-shot modes, and --help still wins.
-    // --output is global (it formats errors everywhere); --compat is read
-    // only by serve and --dump-api, so version/schema reject it rather
-    // than silently ignoring a typed profile.
+    // Global `-o`/`-h` work everywhere; `--compat` is valid only for serve/--dump-api.
     try std.testing.expect(parseArgs(&.{ "--version", "-o", "json" }).failure == null);
     try std.testing.expect(parseArgs(&.{ "--dump-api", "--compat", "forge-x" }).failure == null);
     try std.testing.expect(parseArgs(&.{ "--compat", "forge-x" }).failure == null);
@@ -1579,9 +1486,7 @@ test "writeFailure renders text and the CLI Spec JSON envelope" {
 }
 
 test "writeFailure keeps JSON string fields for non-UTF-8 subjects" {
-    // An arbitrary argv word can be invalid UTF-8. The JSON envelope must
-    // still carry it as one string (invalid bytes become U+FFFD), never as
-    // an array of byte values, and must stay exactly one line.
+    // Invalid UTF-8 argv words must still render as one single-line JSON string (U+FFFD), never a byte array.
     const bad: Failure = .{ .kind = .usage, .message = "unknown argument", .subject = "--bad\xfflag", .hint = "run 'phobos --help' for usage" };
     try expectFailureText(.json, bad, "{\"error\":{\"kind\":\"usage\",\"message\":\"unknown argument\",\"hint\":\"run 'phobos --help' for usage\",\"details\":{\"subject\":\"--bad\\ufffdlag\"}}}\n");
     // Valid multibyte UTF-8 passes through unchanged.
@@ -1645,10 +1550,7 @@ test "renderSchema is clispec 0.3 and filters" {
     defer std.testing.allocator.free(one);
     try std.testing.expect(std.mem.find(u8, one, "\"name\":\"serve\"") != null);
     try std.testing.expect(std.mem.find(u8, one, "\"name\":\"dump-api\"") == null);
-    // Every invocable mode declares the flags it actually accepts, so a
-    // consumer never has to guess: version/dump-api/serve take their
-    // boolean mode flag plus --help, schema takes its command filter
-    // plus --help, and dump-api is a bounded data document, not opaque bytes.
+    // Each mode declares exact accepted flags; dump-api declares a bounded data document.
     try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"--help\"") != null);
     try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"--version\"") != null);
     try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"--dump-api\"") != null);

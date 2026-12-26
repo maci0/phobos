@@ -266,10 +266,8 @@ pub const FileCtx = struct {
         const alloc = arena.allocator();
         const abs = try std.Io.Dir.path.join(alloc, &.{ root.path, rel });
         const resolved: Resolved = .{ .root = root, .rel = rel, .abs = abs };
-        // A file that vanished between the inotify event and this check
-        // (rapid create+delete, or a rename race) never becomes a client
-        // item. That is the expected skip; anything else (permission,
-        // symlink race) must be visible, not a silent drop.
+        // Skip files that vanished between inotify and stat (create+delete/rename
+        // race); surface other errors (permission, symlink race) instead of dropping.
         if (!std.mem.startsWith(u8, action, "delete_")) _ = resolved.stat(io, alloc) catch |err| switch (err) {
             error.NotFound, error.FileNotFound => return,
             else => {
@@ -293,10 +291,8 @@ pub const FileCtx = struct {
         self.io = io;
     }
 
-    /// Host services for `file_observer`: the observer reads live roots,
-    /// excludes and bus through these callbacks and opens directories via
-    /// `Resolved`, so path safety stays here and the observer never imports
-    /// this module.
+    /// Callbacks for `file_observer` (live roots, excludes, bus, `Resolved` dir
+    /// opens) so path safety stays here without a circular import.
     pub fn observerHost(self: *FileCtx) file_observer.Host {
         return .{
             .ctx = self,
@@ -577,10 +573,8 @@ pub const FileCtx = struct {
         return null;
     }
 
-    /// Call `function` with Core released, for work that takes long on a large
-    /// file or directory. The connection's next request may start. A `Root`
-    /// that `function` uses stays valid: the App frees published roots only at
-    /// shutdown. Call under Core.
+    /// Run `function` with Core released (long file/dir work; connection's next
+    /// request may start). `Root` stays valid until shutdown. Call under Core.
     fn outsideCore(self: *const FileCtx, io: std.Io, comptime function: anytype, args: anytype) @typeInfo(@TypeOf(function)).@"fn".return_type.? {
         turn.pass();
         if (self.bus) |bus| bus.core.unlock(io);
@@ -684,10 +678,9 @@ pub const FileCtx = struct {
         };
     }
 
-    /// Moonraker `_handle_operation_check`: while a print is active (printing
-    /// or paused) and Klippy is ready, refuse to change the loaded gcode file
-    /// or, when `is_dir`, a directory holding it. Safe under or off Core: the
-    /// loaded filename is read as an owned copy under the JobState lock.
+    /// Moonraker `_handle_operation_check`: while printing/paused and Klippy is
+    /// ready, refuse modifying the loaded gcode (or enclosing dir when `is_dir`).
+    /// Safe under or off Core (reads owned filename under JobState lock).
     pub fn checkInUse(self: *const FileCtx, path: Resolved, is_dir: bool) error{FileInUse}!void {
         if (!std.mem.eql(u8, path.root.name, "gcodes")) return;
         if (self.server_info) |info| {
@@ -698,10 +691,8 @@ pub const FileCtx = struct {
         }
         const js = self.job_state orelse return;
         if (!js.isActive()) return;
-        // Owned copy read under the JobState leaf lock: borrowed stats race
-        // the Core-held statusUpdate arena recycle (header swap is locked,
-        // backing strings are freed on the next-next tick). Off-Core callers
-        // (analysis checkWritable) reach here without Core.
+        // Owned copy under JobState leaf lock (borrowed stats race Core's
+        // statusUpdate arena recycle; off-Core callers like analysis reach here).
         const loaded = js.getLoadedFilename(self.gpa) orelse return;
         defer self.gpa.free(loaded);
         const name = std.mem.trimStart(u8, loaded, "/");
@@ -757,13 +748,9 @@ pub const FileCtx = struct {
             }
         };
         if (self.queue_gcode_uploads) if (self.job_queue) |queue| {
-            // Uploads only: a retry of the same upload (lost response) must
-            // not queue a second copy that prints again after the first.
-            // Pass a stable job_id so handlePostJob drops the replay while
-            // the first copy waits. A retry arriving after the first attempt
-            // already started this file is likewise already done. OctoPrint
-            // select-to-print is explicit user intent and keeps Moonraker's
-            // queue-each-time behavior.
+            // Uploads only: pass a stable `job_id` so lost-response retries don't
+            // enqueue a duplicate print while waiting or after starting; OctoPrint
+            // select-to-print keeps Moonraker's queue-each-time semantics.
             if (dedupe_upload and active) if (self.job_state) |state| {
                 const loaded = state.getLastStats().get("filename") orelse .null;
                 if (loaded == .string and std.mem.eql(u8, std.mem.trimStart(u8, loaded.string, "/"), filename)) {
@@ -822,11 +809,8 @@ pub const Resolved = struct {
             self.arena.deinit();
         }
 
-        /// fsync this directory so a rename/replace/update performed in it
-        /// survives power loss. `File.Atomic.replace` renames without
-        /// syncing the directory; callers that already sync the file must
-        /// also sync the directory or the new entry can vanish on reboot
-        /// (see docs/BACKUP_RESTORE.md).
+        /// Fsync this directory so renames/replaces survive power loss
+        /// (`File.Atomic.replace` does not fsync parent dirs; see `BACKUP_RESTORE.md`).
         pub fn sync(self: *Parent, io: std.Io) !void {
             // `dir` may be an O_PATH handle, which fsync rejects: reopen
             // through /proc/self/fd (see util/dir_sync.zig).
@@ -890,11 +874,8 @@ pub const Resolved = struct {
                 const next = dir.openDir(io, part, .{ .follow_symlinks = false }) catch |err| blk: {
                     if (err != error.FileNotFound or !options.make_path) return err;
                     try dir.createDirPath(io, part);
-                    // fsync the new entry into its parent so a file later
-                    // published inside it (callers sync this directory,
-                    // not its ancestors) cannot lose its whole path in a
-                    // power loss: the directory entry must be durable
-                    // before anything beneath it is acknowledged.
+                    // Fsync new dir entry into its parent so later publishes
+                    // beneath it cannot lose the path on power loss.
                     try dir_sync.syncHandle(dir, io);
                     break :blk try dir.openDir(io, part, .{ .follow_symlinks = false });
                 };
@@ -1008,10 +989,8 @@ const RootWalker = struct {
         canonical: []u8,
     };
 
-    /// Read one directory fully and sort by name (byte order) so alias
-    /// winners, copy side effects and error order replay identically
-    /// from any readdir order (DST). Names are duped: Dir.Iterator
-    /// storage dies on the next read.
+    /// Read and byte-sort directory entries for deterministic replay across
+    /// readdir orders (DST). Dupes names since `Dir.Iterator` storage is transient.
     fn sortedEntries(io: std.Io, alloc: std.mem.Allocator, dir: Dir, gcodes_only: bool) !std.ArrayList(Dir.Entry) {
         var out: std.ArrayList(Dir.Entry) = .empty;
         errdefer {
@@ -1098,11 +1077,8 @@ const RootWalker = struct {
             }
             const entry = top.entries.items[top.index];
             top.index += 1;
-            // Filesystem names are arbitrary bytes, but JSON listing
-            // consumers need valid UTF-8. A non-UTF-8 name would be
-            // stringified by std.json as a byte array, corrupting the
-            // filename/path type. Skip it in listings (list mode); copy
-            // mode still moves names byte-for-byte.
+            // Skip non-UTF-8 names in listings (std.json would emit them as
+            // byte arrays); copy mode still moves raw names byte-for-byte.
             if (self.mode != .copy and !std.unicode.utf8ValidateSlice(entry.name)) continue;
             if (self.mode != .copy and std.mem.eql(u8, entry.name, ".git")) continue;
             const parent_dir = top.dir;
@@ -1189,12 +1165,9 @@ fn accessError(err: anyerror) anyerror {
     };
 }
 
-/// Lexically normalize a relative path: collapse "." and "" segments, resolve
-/// ".." against the accumulated stack, and REJECT any ".." that would ascend
-/// above the (virtual) root. Returns the normalized slash-joined relative path.
-///
-/// This is lexical normalization. Filesystem containment is enforced by
-/// `Resolved` when opening a path.
+/// Lexically normalize a relative path (collapse `.`/empty, resolve `..`,
+/// reject escapes above virtual root). Filesystem containment is enforced by
+/// `Resolved` on open.
 pub fn normalizeRel(alloc: std.mem.Allocator, rel: []const u8) ResolveError![]const u8 {
     var stack: std.ArrayList([]const u8) = .empty;
     defer stack.deinit(alloc);
@@ -1259,10 +1232,8 @@ pub fn resolveRequestPath(
     return .{ .root = root, .rel = rel, .abs = abs };
 }
 
-/// The two logs Moonraker serves without a root, or null for any other path:
-/// `klippy.log` is the file Klipper reports, `moonraker.log` the file that
-/// receives this process's log lines. A log that goes elsewhere, such as the
-/// journal, fails when the result is opened. Takes Core.
+/// Rootless Moonraker logs (`klippy.log` from Klipper, `moonraker.log` from
+/// this process's log file) or null. Journal-backed logs fail on open. Takes Core.
 pub fn resolveLogFile(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, request_path: []const u8) !?Resolved {
     if (std.mem.eql(u8, request_path, "moonraker.log")) return try resolveFile(io, alloc, "/proc/self/fd/2");
     if (!std.mem.eql(u8, request_path, "klippy.log")) return null;
@@ -1351,13 +1322,9 @@ fn buildNotifyInfo(
     return .{ .object = info };
 }
 
-/// Emit notify_filelist_changed with `[notify_info]` params (single-element
-/// array, matching Moonraker's send_event tuple). No-op when bus is unavailable
-/// (unit tests). The value is always returned for handler reuse.
-///
-/// Uses `emitLocked`: file_manager handlers always run inside `Core.run` (the
-/// HTTP/JSON-RPC transports wrap every handler in it), which already holds the
-/// non-reentrant Core lock. Calling the locking `emit` here would deadlock.
+/// Emit `notify_filelist_changed` with `[notify_info]` via `emitLocked`
+/// (handlers already hold non-reentrant Core; no-op when bus is null). Always
+/// returns the value for handler reuse.
 fn emitFilelistChanged(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, notify_info: std.json.Value) void {
     if (ctx.observer) |observer| if (observer.active.load(.acquire)) {
         const root_name = if (notify_info == .object)
@@ -1682,10 +1649,8 @@ pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: s
 
     ctx.lockChanges(io);
     defer ctx.changes.leave(io);
-    // Lost-response retry of the same logical mkdir: the directory already
-    // exists because the first attempt applied it. A keyed replay reports
-    // success without re-creating or re-notifying; an unkeyed replay keeps
-    // Moonraker os.mkdir semantics below (400 on existing entry).
+    // Keyed lost-response retry: replay success without re-creating/re-notifying;
+    // unkeyed retries keep Moonraker os.mkdir semantics (400 on existing).
     const idem_key = webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null;
     const identity = try replayIdentity(alloc, null, resolved);
     if (ctx.mkdir_replays.find(idem_key, identity) != null) {
@@ -1720,11 +1685,8 @@ pub fn handleDeleteDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
     defer ctx.changes.leave(io);
     if (try resolvedKind(io, alloc, resolved) != .dir) return missingDirectory(path);
     const force = ((try webreq.optional(bool, params, "force")) orelse false);
-    // The loaded-file guard applies to both rmdir flavors: an empty
-    // directory holding the active print's file is impossible, but the
-    // check must not depend on the same `force` flag that selects
-    // recursive deletion: a guard skipped on one entry point is a guard
-    // the other entry point can be used to bypass.
+    // Guard applies to both rmdir flavors regardless of `force` so neither
+    // entry point can bypass the active-print loaded-file check.
     try ctx.checkInUse(resolved, true);
     var parent = resolved.parent(io, alloc, .{}) catch |err| return accessError(err);
     defer parent.close(io);
@@ -1764,12 +1726,9 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     const idem_key = webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null;
     const src_kind = try resolvedKind(io, alloc, src);
     if (src_kind == .missing) {
-        // Keyed lost-response retry of an applied move: the source is gone
-        // because the first attempt moved it. Replay the recorded result
-        // only when the computed target still exists (guards a reused key
-        // whose source simply vanished).
-        // A destination that is a directory now either received the source
-        // or is the moved source itself.
+        // Keyed lost-response retry: source is gone; replay only if computed
+        // target still exists (guards reused key after unrelated deletion).
+        // A directory target either received the source or is the moved dir.
         if (is_move) for ([_]Resolved{ dst, try childResolved(alloc, dst, std.Io.Dir.path.basename(src.abs)) }) |moved| {
             const recorded = ctx.move_replays.find(idem_key, try replayIdentity(alloc, src, moved)) orelse continue;
             if (try resolvedKind(io, alloc, moved) == .missing) continue;
@@ -1802,13 +1761,9 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
 
     const identity = try replayIdentity(alloc, src, target);
     if (!is_move) {
-        // Keyed lost-response retry of an applied copy: replay the recorded
-        // result without re-copying or re-notifying. Copy overwrites its
-        // dest, so a keyless retry deliberately falls through and re-copies
-        // (existing `modify_file` semantics); only a transport-injected key
-        // proves this retry is the same logical operation. Guarded like
-        // move: a recorded target that vanished falls through to a fresh
-        // copy, and a reused key for a different source/target misses.
+        // Keyed lost-response retry: replay without re-copying/re-notifying if
+        // target still exists (reused key for different paths misses; vanished
+        // target re-copies). Keyless retries fall through (`modify_file` parity).
         if (ctx.copy_replays.find(idem_key, identity)) |recorded| {
             if (try resolvedKind(io, alloc, target) != .missing) {
                 return buildNotifyInfo(io, alloc, recorded, target.root, target.rel, target.abs, null);
@@ -1867,10 +1822,9 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     return info;
 }
 
-/// Move between filesystems. A copy that fails is discarded. The source is
-/// removed only after the whole copy succeeded, and from then on the copy stays:
-/// a removal that fails or is canceled may already have deleted part of the
-/// source. Call under Core, which is released during the copy.
+/// Cross-filesystem move (Core held on entry, released during copy). Discards
+/// failed copy; removes source only after full copy succeeds (failed/canceled
+/// removal may leave partial source deleted, copy kept).
 fn moveByCopy(ctx: *const FileCtx, io: std.Io, alloc: std.mem.Allocator, source: Resolved, target: Resolved, source_parent: Resolved.Parent, target_parent: Resolved.Parent, kind: StatKind) !void {
     if (kind == .dir) {
         if (try resolvedKind(io, alloc, target) != .missing) return error.FileExists;
@@ -2497,12 +2451,9 @@ fn commitArchive(ctx: *FileCtx, atomic: *std.Io.File.Atomic, destination: Resolv
 
 // --- Upload result (used by transport/http upload wiring) ---
 
-/// Build the upload response and emit notify_filelist_changed (create_file).
-/// Response shape mirrors Moonraker's `_finish_*_upload`:
-///   { "item": {path, root, size, modified, permissions},
-///     "action": "create_file" }
-/// plus "print_started" and "print_queued" for G-code in the gcodes root.
-/// `user` sent the file, for the history of its print; null when not known.
+/// Build upload response (`_finish_*_upload`: `{item, action:"create_file"}` +
+/// `print_started`/`print_queued` for gcodes) and emit `notify_filelist_changed`.
+/// `user` is recorded in print history (null if unknown).
 pub fn buildUploadResult(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved, start_print: bool, user: ?[]const u8) !std.json.Value {
     const io = try ctx.requireIo();
     const info = try buildNotifyInfo(io, alloc, "create_file", resolved.root, resolved.rel, resolved.abs, null);
@@ -2601,13 +2552,9 @@ fn scanUpload(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved) !void
 }
 
 // --- Registration ---
-//
-// JSON-RPC naming: /server/files/directory is registered RequestType.all() in
-// Moonraker which the baseline classifies as multi_verb=false → single method
-// name "server.files.directory". We replicate the database.item trick: register
-// GET with default transports (derives the single name) and POST/DELETE as
-// HTTP-only (no extra rpc methods). delete_file is WEBSOCKET-only (no HTTP
-// route) so it derives "server.files.delete_file" without an HTTP route.
+// `/server/files/directory` has single JSON-RPC name `server.files.directory`
+// (GET uses default transports; POST/DELETE are HTTP-only). `delete_file` is
+// WS-only (`server.files.delete_file`, no HTTP route).
 
 pub fn registerFileManager(reg: *Registry, ctx: *FileCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
@@ -3939,9 +3886,8 @@ test "handleCopy: keyed retry replays without re-copying newer source bytes" {
     const destination = try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "dst.gcode" });
     try testing.expectEqualStrings("G28\n", try Dir.cwd().readFileAlloc(tr.io, destination, a, .limited(32)));
 
-    // Source changes after the first attempt applied (e.g. slicer re-export).
-    // A lost-response retry with the same key must replay the recorded
-    // result, not overwrite dst with the newer bytes or emit modify_file.
+    // Source modified after first copy: keyed retry must replay recorded result
+    // without overwriting dst or emitting `modify_file`.
     try tr.writeFile("gcodes/src.gcode", "G1 X1\n");
     const retry = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/src.gcode\",\"dest\":\"gcodes/dst.gcode\",\"_idempotency_key\":\"cp1\"}"), a);
     try testing.expectEqualStrings("create_file", retry.object.get("action").?.string);

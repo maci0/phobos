@@ -1,28 +1,12 @@
-//! OctoPrint compatibility shim (`/api/*`).
+//! OctoPrint HTTP-only compatibility shim (`/api/*`, mirrors
+//! `octoprint_compat.py`; `transports=HTTP`, `wrap_result=False`, no JSON-RPC):
+//!   GET  /api/{version,server,currentuser,settings,job,printer,printerprofiles}
+//!   POST /api/{login,printer/command,files/moonraker/<relative_path>}
+//!   POST /api/files/local (streamed upload in `transport/http.zig`)
 //!
-//! Mirrors Moonraker's `components/octoprint_compat.py`: a small set of
-//! HTTP-only endpoints (transports=HTTP, wrap_result=False) that let OctoPrint
-//! API clients (e.g. slicer plugins) talk to Moonraker. None of them derive a
-//! JSON-RPC method.
-//!
-//!   GET  /api/version                              → _get_version
-//!   GET  /api/server                               → _get_server
-//!   POST /api/login                                → _post_login_user
-//!   GET  /api/currentuser                          → _post_login_user
-//!   GET  /api/settings                             → _get_settings
-//!   GET  /api/job                                  → _get_job
-//!   GET  /api/printer                              → _get_printer
-//!   POST /api/printer/command                      → _post_command
-//!   GET  /api/printerprofiles                      → _get_printerprofiles
-//!   POST /api/files/moonraker/(?P<relative_path>.+) → _select_file
-//!   POST /api/files/local                          → slicer upload (streamed;
-//!        handled in transport/http.zig, same reply as /server/files/upload)
-//!
-//! State tracking: `printer_state()` reports live Klippy+print_stats state.
-//! While Klippy is disconnected or starting up → "Offline"; when it finished
-//! startup but is not ready → "Error"; otherwise it maps the last print_stats.state:
-//! standby/complete → "Operational", printing → "Printing", paused → "Paused",
-//! everything else → "Error".
+//! `printer_state()`: disconnected/startup → `"Offline"`, non-ready → `"Error"`,
+//! else maps `print_stats.state` (standby/complete → `"Operational"`, printing →
+//! `"Printing"`, paused → `"Paused"`, other → `"Error"`).
 
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");

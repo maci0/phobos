@@ -1,17 +1,10 @@
-//! server.notifiers.* API component: Moonraker-compatible notifier list.
+//! server.notifiers.* component (mirrors `notifier.py`):
+//!   GET  /server/notifiers/list → server.notifiers.list
+//!   POST /debug/notifiers/test  → debug.notifiers.test (debug only)
 //!
-//! Matches the endpoints registered in
-//! `vendor/moonraker/moonraker/components/notifier.py` (Notifier):
-//!
-//!   GET  /server/notifiers/list   (server.notifiers.list)
-//!   POST /debug/notifiers/test    (debug.notifiers.test, debug only)
-//!
-//! `[notifier <name>]` sections fill the list. Sending needs apprise, which
-//! phobos does not link: the test endpoint and Klipper `notify` remote method
-//! fail with `AppriseNotAvailable` for a configured name and 404 otherwise.
-//!
-//! Notifier record shape (NotifierInstance.as_dict): name, url, title, body,
-//! body_format (null when unset), events (the configured list), attach (null).
+//! Lists `[notifier <name>]` entries (`name`, `url`, `title`, `body`,
+//! `body_format`, `events`, `attach: null`). Sending requires apprise (unlinked):
+//! test endpoint and Klipper `notify` return `AppriseNotAvailable` (404 if unknown).
 
 const std = @import("std");
 const registry = @import("../server/registry.zig");

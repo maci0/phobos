@@ -241,11 +241,8 @@ test "long strings preserve every byte, validation and trailing document checks"
 }
 
 test "long string escape lanes land on the compiled width and scalar tail" {
-    // The output must equal std.json's at the width this binary was built
-    // with (shipped x86_64/aarch64 baseline and cortex_a7: 16; native host:
-    // 32; no-vector profiles: scalar tail only). Positions derived from the
-    // width cover the last and first lane and the short batch on any target;
-    // fixed 16/32 lists cannot do so for a binary built for another width.
+    // Derive positions from compiled SIMD width (16 on baseline/cortex_a7, 32
+    // native, scalar otherwise) to hit first/last lanes and short tail on all targets.
     const a = std.testing.allocator;
     const width = std.simd.suggestVectorLength(u8) orelse 16;
     for ([_]u8{ 'n', '"', '\\', '/', 'b', 'f', 'r', 't', 0, 'x' }) |esc| {
@@ -270,14 +267,9 @@ test "long string escape lanes land on the compiled width and scalar tail" {
 }
 
 test "raw non-ASCII and control bytes in long strings keep the scalar error" {
-    // The output must equal std.json's. Wires built through
-    // Stringify.valueAlloc never carry a raw 0x80/control byte inside a
-    // string (std.json escapes controls and emits invalid UTF-8 as a
-    // byte array), so they cannot test the asciiString lane mask. A
-    // mask that lets one byte kind through (e.g. `> 0x80` instead of
-    // `>= 0x80`) accepts the string and returns raw bytes instead of
-    // std.json's SyntaxError. Build the wire by hand, so that the byte
-    // reaches the lanes, over 'a' filler, at the compiled width edges.
+    // Hand-craft raw 0x80/control bytes at compiled lane edges (`std.json`
+    // Stringify escapes/array-encodes them) to test the `asciiString` lane mask
+    // against `std.json` (must reject with SyntaxError).
     const a = std.testing.allocator;
     const width = std.simd.suggestVectorLength(u8) orelse 16;
     var wire: [4096]u8 = undefined;

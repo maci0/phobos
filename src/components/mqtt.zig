@@ -517,11 +517,9 @@ pub const MqttCtx = struct {
         if (self.on_message) |cb| cb(self.on_message_ctx.?, topic, payload);
     }
 
-    /// Dispatch parsed MQTT requests. The dispatcher screens each validated
-    /// request, including batch entries. MQTT carries no credentials, so
-    /// callers dispatch with `need_auth`: only `auth_required=false` methods
-    /// run; every privileged method answers "Unauthorized". Returns response
-    /// bytes in `alloc`.
+    /// Dispatch parsed MQTT requests (including batches) with `need_auth`:
+    /// MQTT carries no credentials, so only `auth_required=false` methods run
+    /// (others return `"Unauthorized"`). Returns response bytes in `alloc`.
     fn apiResponse(self: *MqttCtx, payload: []const u8, alloc: std.mem.Allocator) !?[]const u8 {
         const dispatch = self.api_dispatch orelse return null;
         const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, payload, .{}) catch

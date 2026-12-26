@@ -1,20 +1,9 @@
-//! Minimal RSS 2.0 XML parser.
-//!
-//! Extracts the channel `<title>` and the `<item>` entries of an RSS 2.0 feed,
-//! following `xml.etree.ElementTree.findtext` as Moonraker's announcements.py
-//! uses it: a field holds the text before its first child element, only the
-//! first occurrence of a field counts, whitespace is kept, the five predefined
-//! entities and numeric character references are decoded, CDATA is literal,
-//! and comments, processing instructions and declarations are skipped. It builds
-//! no DOM and covers only what the Moonlight announcement feeds need.
-//!
-//! Parsed item fields:
-//!   guid, title, link, description, category (priority),
-//!   pubDate (RFC 2822 date as a unix timestamp, null when unparseable)
-//!
-//! Usage:
-//!   const feed = try parse(alloc, xml_data);
-//!   defer feed.deinit(alloc);
+//! Minimal DOM-less RSS 2.0 XML parser for Moonlight announcements (mirrors
+//! `announcements.py` `ElementTree.findtext`): extracts channel `<title>` and
+//! `<item>` fields (`guid`, `title`, `link`, `description`, `category`,
+//! `pubDate` as UTC Unix timestamp or null). First occurrence wins; keeps
+//! whitespace and text before first child; decodes predefined/numeric entities
+//! and literal CDATA; skips comments/PIs/declarations.
 
 const std = @import("std");
 const unicode_case = @import("../util/unicode_case.zig");
@@ -866,11 +855,8 @@ test "fuzz RSS calendar fields agree with the standard epoch calendar" {
 test "fuzz parse: structure-aware mutations of a valid feed preserve invariants" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
-            // Start from a well-formed feed written by hand (no captured
-            // traffic), then mutate or truncate spans, so that the tokenizer,
-            // the entity decoder, the CDATA and comment skips, the latin1
-            // transcode and the RFC 2822 date path are reached. Random bytes
-            // rarely reach them.
+            // Mutate/truncate a hand-built valid feed to exercise tokenizer,
+            // entities, CDATA/comments, latin1 transcode, and RFC 2822 dates.
             const seed =
                 \\<?xml version="1.0" encoding="UTF-8"?>
                 \\<rss version="2.0"><channel><title>Feed &amp; Co</title>

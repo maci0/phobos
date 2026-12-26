@@ -1,17 +1,8 @@
-"""Checks that every dependency has a fixed version that was verified.
+"""Verify pinned, hashed dependency versions and cross-file version alignment.
 
-For the Python packages: each direct dependency has an exact version, uv uses only
-the one named PyPI index, the lock file has a hash for every package, and no
-script calls uv without --locked or --frozen. A bare `uv run` could choose other
-versions than the lock file.
-
-Several versions are written in more than one file. These must agree: Zig in its
-fetch script and in build.zig.zon, uv in its fetch script, in the setup action of
-CI and in check.sh, the apt packages in ci.yml and in check.sh and test.sh, and
-the patch version of Python.
-
-The fetch scripts must also download only over HTTPS and check the hash before
-they unpack anything.
+Checks: exact Python versions, single PyPI index, uv.lock hashes, --locked/--frozen
+in all uv scripts, version parity across Zig/uv/apt/Python files, and HTTPS+SHA-256
+verification in fetch scripts.
 """
 
 from __future__ import annotations
@@ -88,10 +79,7 @@ def test_no_bare_uv_invocation_in_executable_scripts() -> None:
 
 
 def test_every_direct_dependency_is_used() -> None:
-    # A dependency that nothing uses is only a risk. A package can be used by
-    # an import, by __import__ (tree_sitter_cpp and tree_sitter_typescript in
-    # tools/client_api_scanner/scan.py) or as a command in scripts/check.sh
-    # (black, ruff, ty).
+    # Reject unused deps (direct imports, __import__ in scan.py, check.sh CLIs).
     root = _root()
     manifest = tomllib.loads((root / "pyproject.toml").read_text())
     pins = [pin.split("==", 1)[0] for pin in manifest["dependency-groups"]["dev"]]
@@ -119,9 +107,7 @@ def test_zig_fetcher_matches_zon_pin() -> None:
     assert match is not None, "build.zig.zon must pin minimum_zig_version"
     zigver = match.group(1)
     fetcher = _text("scripts/setup-ci-zig.sh")
-    # Every version number in the fetch script must be the one in build.zig.zon.
-    # If only one of the two files is updated, CI would get a compiler that
-    # cannot build phobos.
+    # Fetch script Zig versions must match build.zig.zon.
     assert set(re.findall(r"(?<![0-9a-fA-F])\d+\.\d+\.\d+(?![0-9])", fetcher)) == {
         zigver
     }
@@ -182,8 +168,7 @@ def test_ci_apt_pins_match_local_version_gates() -> None:
         assert re.search(r"\d", pin), pin  # every apt line is an exact version
     check = _text("scripts/check.sh")
     test = _text("scripts/test.sh")
-    # The scripts check only the version of the program itself. The apt version
-    # also has the revision of the distribution, which --version does not print.
+    # Compare upstream version only (apt pins add distro revision).
     assert f"ripgrep {apt['ripgrep'].removesuffix('-1')}" in check
     assert re.search(
         r'shellcheck_version" == "'

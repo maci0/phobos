@@ -1,31 +1,20 @@
-//! Request argument readers with Moonraker's `WebRequest` rules (common.py
-//! `_get_converted_arg` and `_parse_list`). Handlers receive their arguments as
-//! a JSON object: HTTP query values arrive as strings, JSON bodies and JSON-RPC
-//! params keep their JSON types.
+//! Request argument readers matching Moonraker `WebRequest` (`common.py`
+//! `_get_converted_arg`/`_parse_list`): HTTP queries arrive as strings; JSON
+//! bodies/RPC params keep types. Missing keys/non-object params → null
+//! (`optional*`) or `error.InvalidParams` (`required`). Present values (incl.
+//! null) must convert or return `InvalidParams` (HTTP 400, Moonraker text via
+//! `util/error_text.zig`).
 //!
-//! A missing key, or params that are not an object, reads as null from the
-//! `optional*` readers and fails `required` with `error.InvalidParams`. A
-//! present value, JSON null included, must convert; a failed conversion is
-//! `error.InvalidParams` (HTTP 400, as Moonraker's `ServerError` default). Both
-//! give Moonraker's text to the reply (`util/error_text.zig`).
-//!
-//! - `bool`: a JSON bool, or "true"/"false" in any case.
-//! - `i64`: Python `int()`: an integer, a bool (0 or 1), a float truncated
-//!   toward zero, or a base-10 string with an optional sign, surrounding
-//!   Unicode whitespace, Unicode decimal digits (e.g. Arabic-Indic or
-//!   fullwidth) and single `_` separators between digits. "5.0" fails. Values
-//!   outside the i64 range fail.
-//! - `f64`: Python `float()`: a number, a bool, or a decimal string with
-//!   optional exponent, "inf", "infinity" or "nan", surrounding Unicode
-//!   whitespace and Unicode decimal digits.
-//!   Hexadecimal strings fail.
-//! - `[]const u8`: a JSON string only. Moonraker `str()`-converts any value,
-//!   but every phobos caller needs text, and `str()` of the other JSON types
-//!   yields Python reprs ("None", "True", "[1]") that name no file, namespace
-//!   or device; phobos rejects them instead.
-//! - `std.json.Value`: Moonraker `get`: any value, unconverted.
-//! - `optionalList`: `get_list` with `str` items: an array of strings, or a
-//!   string split on ',' with each item trimmed and empty items dropped.
+//! - `bool`: JSON bool or case-insensitive `"true"`/`"false"`.
+//! - `i64` (Python `int()`): int, bool (0/1), float truncated toward 0, or
+//!   base-10 string (optional sign, Unicode whitespace/Nd digits, single `_`
+//!   separators); `"5.0"` and out-of-range fail.
+//! - `f64` (Python `float()`): number, bool, or decimal/exp/`inf`/`infinity`/
+//!   `nan` string with Unicode whitespace/Nd digits; hex fails.
+//! - `[]const u8`: JSON string only (rejects non-strings instead of Python
+//!   `str()` reprs like `"None"`/`"[1]"`).
+//! - `std.json.Value`: unconverted (`get`).
+//! - `optionalList`: string array, or `,`-split trimmed non-empty strings.
 const std = @import("std");
 const jv = @import("value.zig");
 const unicode_case = @import("../util/unicode_case.zig");

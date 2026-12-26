@@ -437,12 +437,10 @@ fn temporary(io: Io, parent: Dir, name_buffer: []u8) ![]const u8 {
     return error.PathAlreadyExists;
 }
 
-/// Install `release` over the target. A normal update returns false when the
-/// installed version already matches. `recover` (Forge-X `ZipDeploy.recover`)
-/// installs over a missing or invalid release and over the same version; an
-/// install that is a git checkout is still refused.
-/// The old directory is retained for rollback. A failed publish restores it, and
-/// `Target.open` repairs an interrupted one.
+/// Install `release` over target (normal update returns false if version
+/// matches; `recover` / Forge-X `ZipDeploy.recover` installs over missing,
+/// invalid, or same version; git checkouts remain refused). Retains prior dir
+/// for rollback; failed publish restores it and `Target.open` repairs crashes.
 pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: Release, recover: bool) !bool {
     if (target.read(alloc, io, src)) |old| {
         if (!recover and std.mem.eql(u8, std.mem.trimStart(u8, old.version, "v"), std.mem.trimStart(u8, release.version, "v"))) return false;
@@ -1410,13 +1408,10 @@ test "fuzz malformed ZIP archives fail inside a private directory" {
                     error.FileNotFound => return error.TestUnexpectedResult,
                     else => {},
                 };
-                // Check what extraction left behind: every regular file in
-                // `out` must be a plain file strictly inside it whose contents
-                // match the bytes the archive claimed. On error `extract` may
-                // leave earlier entries behind (callers install into a private
-                // staging dir, never the live tree). So after success and after
-                // an error, this checks only that nothing escapes, nothing is a
-                // link and the contents are true.
+                // Verify extraction output (both success and error—failed
+                // extracts may leave partial entries in private staging dirs):
+                // every file stays inside `out`, is a plain file (no links),
+                // and matches archived bytes.
                 var stack: std.ArrayList(Io.Dir) = .empty;
                 defer {
                     for (stack.items) |d| d.close(testing.io);

@@ -1,13 +1,6 @@
-//! In-process HTTP test harness.
-//!
-//! `TestServer` owns a `std.Io.Threaded` event loop, binds a `Listener` on an
-//! ephemeral 127.0.0.1 port, and runs the real `transport/http` serveConn accept
-//! loop in the background. `get` / `postJson` issue requests via
-//! `std.http.Client` and return the response body, so tests exercise the
-//! full socket → std.http.Server → registry → handler → std.http.Client path.
-//!
-//! `TestServer` now builds on `App` (src/app.zig) so tests and the production
-//! binary share identical registration wiring.
+//! In-process HTTP test harness (`TestServer`): owns `std.Io.Threaded`, binds
+//! ephemeral 127.0.0.1 `Listener`, runs `transport/http` `serveConn` over `App`
+//! (production wiring), and drives requests via `std.http.Client`.
 
 const std = @import("std");
 const tmp_path = @import("tmp_path.zig");
@@ -225,10 +218,9 @@ pub const TestServer = struct {
         return self.app.bus.emit(self.io, method, params);
     }
 
-    /// Start a Klippy simulator on a background thread and wire the App's
-    /// Klippy bridge to connect to it. Must be called after `init()` and
-    /// before any printer.* requests. The socket is `klippy.sock` in `tmp`,
-    /// by relative path to stay under the 108-byte `sun_path` limit.
+    /// Start background Klippy simulator and connect App's bridge (call after
+    /// `init()`, before `printer.*`). Uses relative `klippy.sock` in `tmp` to
+    /// stay under the 108-byte `sun_path` limit.
     pub fn startKlippyBridge(self: *TestServer) !void {
         var path_buf: [64]u8 = undefined;
         const socket_path = try tmp_path.path(&path_buf, &self.tmp, "klippy.sock");
@@ -256,11 +248,8 @@ pub const TestServer = struct {
         self.klippy_sim = sim;
     }
 
-    /// Point the Klippy bridge at an ALREADY-RUNNING Klippy API socket (a real
-    /// Klippy, not the simulator) and start the background bridge. Used by the
-    /// gated real-Klippy integration test. `socket_path` must outlive the bridge
-    /// (pass a string literal). No simulator is created, so `stop()` tears down
-    /// only the bridge task.
+    /// Attach bridge to an already-running external Klippy socket (gated real-
+    /// Klippy test; `socket_path` must outlive bridge). `stop()` stops bridge only.
     pub fn connectRealKlippy(self: *TestServer, socket_path: []const u8) !void {
         self.app.klippy_ctx.uds_path = socket_path;
         try self.app.klippy_ctx.start();
@@ -483,10 +472,9 @@ test "HTTP test requests time out on silent headers and incomplete bodies" {
     }
 }
 
-/// Connection writer that records every notification frame. Frames use
-/// smp_allocator, not the testing allocator: the write runs on a server thread
-/// while the test thread is inside std.http.Client.fetch, which holds the
-/// testing allocator. Sharing it deadlocks on Zig 0.17.
+/// Records notification frames using `smp_allocator` (not testing allocator:
+/// server writes while test thread holds testing allocator in `Client.fetch`,
+/// which deadlocks on Zig 0.17).
 const RecordWriter = struct {
     frames: std.ArrayList([]u8) = .empty,
     fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
@@ -682,11 +670,9 @@ test "server.info names every configured section like Moonraker, and the calls c
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const info = parsed.value.object.get("result").?.object;
-    // What Moonraker 73e8d79 answers for these sections, sorted. Left out are
-    // `gpio`, which it lists once a button or a GPIO output loads it, and
-    // `history_field`, which it reports as failed although the history
-    // component reads the section. feather_updates and timelapse are separate
-    // components that Moonraker names after their file.
+    // Moonraker 73e8d79 sorted response for these sections (omits `gpio`,
+    // loaded on button/GPIO output, and `history_field`, reported failed even
+    // though history reads it; `feather_updates`/`timelapse` match file names).
     try expectNames(&.{
         "analysis",   "announcements",   "application",       "authorization", "button",        "data_store",         "database",         "dbus_manager",
         "extensions", "feather_updates", "file_manager",      "history",       "http_client",   "internal_transport", "job_queue",        "job_state",
@@ -1415,10 +1401,8 @@ test "access: GET /access/info is reachable without auth and has the shape" {
     const sources = result.object.get("available_sources").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), sources.len);
     try std.testing.expectEqualStrings("moonraker", sources[0].string);
-    // TestServer has no force_logins and an anonymous request: login not
-    // required. An inverted bool (clients skipping login) must fail here,
-    // not pass a bare == .bool type check. Exact mapping is pinned in
-    // authorization.zig's info shape test.
+    // Anonymous request without `force_logins` → `login_required == false`
+    // (catches inverted bool; full mapping tested in authorization.zig).
     try std.testing.expectEqual(false, result.object.get("login_required").?.bool);
 }
 
@@ -2097,10 +2081,8 @@ test "machine: GET /machine/system_info returns full system_info shape with real
     for ([_][]const u8{ "cpu_info", "sd_info", "distribution", "virtualization", "network", "canbus", "python", "available_services", "service_state", "instance_ids", "provider" }) |k| {
         try std.testing.expect(si.get(k) != null);
     }
-    // Exact values parsed from the live host files (not just >0): a
-    // wrong-value bug (e.g. cpu_desc copied from Hardware, name from ID)
-    // would pass non-empty/len>0 checks. aarch64 cpuinfo has no
-    // "model name" line, so cpu_desc is "" there (parseCpuinfo default).
+    // Pin exact live-host parsed values (catches swapped fields; aarch64
+    // cpuinfo omits `model name` → `cpu_desc == ""`).
     const cpu = si.get("cpu_info").?.object;
     const cpuinfo_file = try std.Io.Dir.cwd().openFile(ts.io, "/proc/cpuinfo", .{});
     defer cpuinfo_file.close(ts.io);
@@ -3081,12 +3063,8 @@ test "printer: with Klippy sim, emergency_stop succeeds" {
     try std.testing.expectEqualStrings("ok", p.value.object.get("result").?.string);
 }
 
-// ---------------------------------------------------------------------------
-// Real Klippy integration test (gated). Runs only when a real Klippy API
-// socket is present at /tmp/klippy_uds. Boot one with:
-//   .testenv/run-klippy.sh   (native linux host MCU + klippy via uv)
-// Skipped automatically in CI / normal `zig build test` when absent.
-// ---------------------------------------------------------------------------
+// Gated real-Klippy integration test: runs only if `/tmp/klippy_uds` exists
+// (boot via `.testenv/run-klippy.sh`); skipped automatically when absent.
 
 test "printer: real Klippy proxies info/objects.list/objects.query" {
     const alloc = std.testing.allocator;

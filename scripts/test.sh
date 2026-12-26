@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Build the tests as a program of their own and run it directly, so that they
-# do not run in the listen mode of the Zig build runner.
+# Build standalone test binary and run directly (avoids Zig build runner listen mode).
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
@@ -36,33 +35,21 @@ while [[ ! -f "$BUILD_ROOT/build.zig.zon" ]]; do
     BUILD_ROOT=$(dirname -- "$BUILD_ROOT")
 done
 cd -- "$BUILD_ROOT"
-# Keep Zig's global cache inside this checkout and not in ~/.cache/zig.
-# `zig build` in 0.17.1 has no --global-cache-dir, so XDG_CACHE_HOME has to do
-# it (see scripts/build-release.sh). A value set by the caller is kept.
+# Keep Zig global cache inside checkout (`zig build` 0.17.1 lacks --global-cache-dir; honors caller XDG_CACHE_HOME).
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$PWD/.scratch/zig-global-cache}"
 mkdir -p -- "$XDG_CACHE_HOME"
-# Check the compiler now, so that a problem has a clear message and does not
-# show up in the middle of the build (see CONTRIBUTING.md).
+# Fail fast on missing/wrong Zig before building (see CONTRIBUTING.md).
 command -v "${ZIG:-zig}" >/dev/null 2>&1 || { echo "test.sh: zig not found. Install Zig 0.17.1 (see CONTRIBUTING.md section 1) or fetch the pinned toolchain into this checkout: export PATH=\"\$(scripts/setup-ci-zig.sh):\$PATH\"." >&2; exit 1; }
 zig_version=$("${ZIG:-zig}" version)
 [[ "$zig_version" == 0.17.1 ]] || { echo "test.sh: zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon)." >&2; exit 1; }
-# Tests that need an external tool skip themselves (SkipZigTest) when it is
-# missing. The Zig runner still prints "...OK" and exits 0. This was checked
-# with the MQTT TLS test and no openssl on PATH. So that a passing run does
-# not hide this, a local run warns about every missing tool. In CI (CI=true,
-# which GitHub-hosted runners always set) the script stops here, before the
-# long build. PHOBOS_TEST_STRICT=1 does the same outside CI.
+# Tests skip (SkipZigTest, exit 0) when external tools are absent; warn locally, fail fast in CI=true / PHOBOS_TEST_STRICT=1.
 strict=0
 [[ ${CI:-false} == true || ${PHOBOS_TEST_STRICT:-0} == 1 ]] && strict=1
 missing_tools=()
 for tool in openssl socat ffmpeg; do
     command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
 done
-# These versions must be the same as the apt pins of the tests job in
-# .github/workflows/ci.yml, so that the same TLS and timelapse tests run
-# locally and in CI. Only tools that are present are checked here, because a
-# missing one is already in the list. `socat -V` prints a banner line first
-# and then "socat version X on <date>".
+# Match apt pins in .github/workflows/ci.yml `tests` job for present tools (`socat -V` puts version on line 2).
 if command -v openssl >/dev/null 2>&1; then
     openssl_version="$(openssl version 2>/dev/null | head -n 1)"
     [[ "$openssl_version" == OpenSSL\ 3.0.13\ * ]] || missing_tools+=("openssl(version:$openssl_version)")
@@ -84,13 +71,10 @@ if (( ${#missing_tools[@]} > 0 )); then
 fi
 mode=${1:-Debug}
 prefix=".scratch/tests-$mode"
-# timeout is part of GNU coreutils. BSD and macOS may not have it, and
-# Homebrew installs it as gtimeout. Without either, there is no time limit.
+# Prefer timeout/gtimeout (Homebrew coreutils); run unbounded if neither exists.
 TIMEOUT_CMD=$(command -v timeout || command -v gtimeout || true)
 mkdir -p .scratch
-# Time the build and the test run separately, because one total does not show
-# which of the two became slower. The times are printed at exit, also after a
-# failure, as in check.sh. SECONDS is a bash builtin and starts no process.
+# Time build and run separately via bash SECONDS; print on exit including failure.
 declare -a STEP_NAMES=() STEP_SECS=()
 STEP_START=$SECONDS
 STEP_LABEL="preflight"
@@ -112,19 +96,13 @@ print_step_times() {
 }
 trap print_step_times EXIT
 step_start "build test-artifact ($mode)"
-# The build has no -j limit, so zig uses all cores. The earlier -j2 was slower
-# in a cold build, and no reason for it was recorded. --cache-dir keeps the
-# cache in .scratch, because an old or damaged entry in ~/.cache/zig could
-# change the result.
+# No -j limit (uses all cores); --cache-dir keeps build hermetic in .scratch.
 if [[ -n $TIMEOUT_CMD ]]; then
     "$TIMEOUT_CMD" 600 "${ZIG:-zig}" build --seed=0 --cache-dir .scratch/zig-cache test-artifact -Doptimize="$mode" --prefix "$prefix"
 else
     "${ZIG:-zig}" build --seed=0 --cache-dir .scratch/zig-cache test-artifact -Doptimize="$mode" --prefix "$prefix"
 fi
-# The output also goes to a log, so that skipped tests can be counted. The
-# summary line ("N passed; M skipped; 0 failed") is the runner's own count. In
-# strict mode only the tests against a real Klippy may skip, because CI has no
-# /tmp/klippy_uds. Any other skipped test makes the run fail.
+# Tee to log to parse "N passed; M skipped; 0 failed"; strict mode allows only real-Klippy skips.
 log=".scratch/tests-$mode.log"
 step_start "run phobos-tests ($mode)"
 start=$SECONDS
@@ -138,39 +116,28 @@ rc=${PIPESTATUS[0]}
 set -e
 elapsed=$((SECONDS - start))
 echo "test.sh: $mode run finished in ${elapsed}s (rc=$rc); log: $log"
-# Print the runner's summary and SKIP lines again. This is only for the
-# reader; the strict check below reads the log itself. If the log has no
-# summary line, say so, because printing nothing would hide that the runner
-# never reported how many tests it skipped.
-# The printed lines start with "test.sh: ". The step in CI that makes a table
-# of all tests reads this output, and must not count a line twice.
+# Echo summary/SKIP lines prefixed with "test.sh: " so CI's log parser does not double-count them.
 if ! grep -a -E '^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.' "$log" | sed 's/^/test.sh: summary: /' | grep -a .; then
     echo "test.sh: warning: no runner summary line in $log; strict mode treats this as a failure" >&2
 fi
 grep -a -E '^.*SKIP ' "$log" | sed 's/^/test.sh: skip: /' | grep -a . || echo "test.sh: no SKIP lines in $log"
-# Print the number of skipped tests in every mode. In a local run it would
-# otherwise be visible only somewhere in the log.
+# Always print skip count for visibility in local runs.
 skip_lines=$(grep -a -c 'SKIP ' "$log" || true)
 [[ $skip_lines =~ ^[0-9]+$ ]] || skip_lines=0
 echo "test.sh: $skip_lines SKIP line(s) in $log (strict=$strict; strict mode allows only the tests against a real Klippy to skip)"
 if (( strict )); then
-    # Without a summary line the runner's own count is missing, for example
-    # because a new Zig version words it differently. Then exit code 0 does
-    # not prove that no test was skipped, so the run fails.
+    # Missing summary means skip count is unverified; fail strict mode.
     if ! grep -a -Eq '^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.' "$log"; then
         echo "test.sh: error: no runner summary line in $log, so the number of skipped tests is unknown. The wording of the runner may have changed. Strict mode treats this as a failure." >&2
         rc=1
     fi
     skipped=$(grep -a -Eo '[0-9]+ skipped' "$log" | tail -1 | awk '{print $1}' || true)
-    # A test program without any tests also prints a correct summary ("0
-    # passed; 0 skipped; 0 failed.") and exits 0. So at least one test must
-    # have passed.
+    # Reject 0-test runs ("0 passed; 0 skipped; 0 failed." still exits 0).
     passed_count=$(grep -a -Eo '^[0-9]+ passed' "$log" | tail -1 | awk '{print $1}' || true)
     [[ $passed_count =~ ^[0-9]+$ && $passed_count -ge 1 ]] || { echo "test.sh: error: runner reports ${passed_count:-no} passed test(s) in $log; strict mode needs at least one." >&2; rc=1; }
     klippy_skips=$(grep -a -c 'SKIP real Klippy test' "$log" || true)
     [[ $klippy_skips =~ ^[0-9]+$ ]] || klippy_skips=0
-    # If the count cannot be read from the log, use a very large number, so
-    # that the comparison below fails.
+    # Force comparison failure if skip count cannot be parsed.
     [[ -n $skipped && $skipped =~ ^[0-9]+$ ]] || { echo "test.sh: error: cannot read the number of skipped tests from $log. Strict mode treats this as a failure." >&2; rc=1; skipped=999999; }
     if (( skipped > klippy_skips )); then
         echo "test.sh: error: $skipped test(s) skipped, but only the $klippy_skips test(s) against a real Klippy may be skipped. A skipped test does not count as passed; see the SKIP lines above." >&2

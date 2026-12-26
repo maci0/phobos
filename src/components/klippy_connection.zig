@@ -209,18 +209,11 @@ fn skipValueChecked(scanner: *std.json.Scanner) bool {
     }
 }
 
-/// Single-pass zero-alloc scanner for Klippy JSON-RPC response frames on the
-/// `want_raw` fast path.
-///
-/// Guarantees valid JSON syntax, strict UTF-8 (enforced by `std.json.Scanner`),
-/// nesting depth <= `jv.max_value_depth`, `.end_of_document` (no trailing bytes),
-/// unescaped top-level keys, no top-level duplicate `"id"`/`"result"`, and no
-/// `"method"`/`"error"` keys.
-///
-/// Trade-off: unlike `json_parse.parse`, zero-alloc scanning cannot reject
-/// duplicate keys nested inside `"result"`. This is acceptable only for trusted
-/// Klippy `want_raw` replies; any mismatch, escape, duplicate top-level key, or
-/// error returns `.fallback` so the caller falls back to `json_parse.parse`.
+/// Zero-alloc scanner for trusted Klippy `want_raw` replies. Checks JSON
+/// syntax, strict UTF-8, depth <= `jv.max_value_depth`, `.end_of_document`,
+/// unescaped top-level keys, no duplicate top-level `"id"`/`"result"`, and no
+/// `"method"`/`"error"`. Cannot reject duplicate keys nested inside `"result"`;
+/// returns `.fallback` on any mismatch/escape/error for `json_parse.parse`.
 fn scanRawReply(payload: []const u8) RawReplyScan {
     var stack_buf: [512]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
@@ -358,11 +351,8 @@ pub const State = enum {
     shutdown,
 };
 
-/// Klippy `state` strings (`info` results and `webhooks.state`). Derived
-/// from the `State` tags at comptime so the map stays closed under the
-/// enum: every variant parses, including `disconnected` (phobos-internal,
-/// set on socket loss and never seen on the wire), instead of a hand-listed
-/// entry being forgotten when a variant is added.
+/// Comptime map of `State` tags (`info`/`webhooks.state`), including internal
+/// `disconnected` (socket loss, never on wire), staying closed under `State`.
 const klippy_state_map = blk: {
     const tags = std.meta.tags(State);
     var kvs: [tags.len]struct { []const u8, State } = undefined;
@@ -396,10 +386,8 @@ pub const max_pending_requests: usize = 256;
 const reserved_stop_requests = 16;
 /// Klippy's method for an emergency stop.
 pub const emergency_stop = "emergency_stop";
-/// Bound on registered agent (remote) methods. The extensions layer caps
-/// its own registry at the same value, but the owning map bounds itself so
-/// no caller can grow it without limit; removal is via `removeAgentMethod`
-/// (agent disconnect) or the errdefer in `addAgentMethod`.
+/// Cap on registered agent remote methods (matches extensions registry cap);
+/// freed via `removeAgentMethod` or `addAgentMethod` errdefer.
 pub const max_agent_methods: usize = 256;
 /// Round-trips at/above this duration log one warn line (see `noteKlippyLatency`).
 pub const slow_klippy_ms: u64 = 1_000;
@@ -536,10 +524,8 @@ const Bridge = struct {
         try self.ws.writeMessage(data, op);
     }
 
-    /// Klippy to client. On EOF, a read error or cancellation, closes the
-    /// WebSocket with 1001. A clean EOF (`EndOfStream`) is the normal end and
-    /// stays silent; any other read/write failure logs so a dropped bridge
-    /// is attributable instead of looking like a client disconnect.
+    /// Klippy → client; closes WS with 1001 on EOF/error/cancel (silent on
+    /// clean `EndOfStream`, logs other read/write failures).
     fn relayKlippy(self: *Bridge) void {
         defer self.client_stream.shutdown(self.io, .both) catch {};
         var buf: [4096]u8 = undefined;
@@ -683,13 +669,10 @@ pub const KlippyCtx = struct {
     extra_sub_objects: std.StringHashMapUnmanaged(void) = .empty,
     sub_mutex: std.Io.Mutex = std.Io.Mutex.init,
     subscribe_mutex: std.Io.Mutex = .init,
-    /// Filename of the latest accepted print start, and its monotonic time.
-    /// A second start of that file, or of the `.gcode.3mf` it was extracted
-    /// from, arrives before print_stats leaves its previous state.
-    /// Guarded by `recent_print_mutex`: a Core-holding start releases Core
-    /// for its Klippy round-trip, so a second start (or the same call's
-    /// `repeatPrint` after the reply) can run concurrently with the first
-    /// call's `notePrint`; `repeatPrint` also expires the entry in place.
+    /// Latest accepted print filename + monotonic time (covers second starts
+    /// of the file or its `.gcode.3mf` before `print_stats` updates). Guarded
+    /// by `recent_print_mutex` because Core is released across Klippy calls;
+    /// `repeatPrint` also expires stale entries in place.
     recent_print: [256]u8 = undefined,
     recent_print_len: usize = 0,
     recent_print_at: u64 = 0,
@@ -798,11 +781,9 @@ pub const KlippyCtx = struct {
         self.closeStream(io);
     }
 
-    /// Serve one `/klippysocket` client (Moonraker `BridgeSocket`) on its own
-    /// Klippy Unix connection, relaying ETX-framed payloads both ways until
-    /// either side closes. Klippy keeps one subscription per connection, so a
-    /// bridge client never replaces phobos's. Refused with close 1001 while
-    /// phobos itself is not connected. `session` is registered with the bus.
+    /// Serve one `/klippysocket` client (`BridgeSocket`) over its own Klippy
+    /// Unix socket, relaying ETX frames both ways without replacing phobos's
+    /// subscription. Closes with 1001 while disconnected; `session` is bus-registered.
     pub fn serveBridge(self: *KlippyCtx, io: std.Io, ws: *std.http.Server.WebSocket, session: *connections.Bridge, writer: ?*DeadlineWriter) void {
         if (!self.isConnected()) return closeBridge(ws, writer);
         const addr = net.UnixAddress.init(self.uds_path) catch |err| {
@@ -888,17 +869,11 @@ pub const KlippyCtx = struct {
 
     // --- Handshake ---
 
-    /// Klippy handshake after the socket opens (Moonraker `_check_ready`):
-    ///   1. `info` with `client_info` identifies phobos; poll `info` while
-    ///      Klippy reports `startup`.
-    ///   2. `objects/subscribe` with `response_template` for status pushes.
-    ///   3. When ready: the objects Moonraker requires, then heater sensors
-    ///      for the temperature store.
-    ///      Then `list_endpoints`, for the clients.
-    ///   4. `gcode/subscribe_output` for gcode responses.
-    ///   5. When ready: register remote methods, then `notify_klippy_ready`.
-    /// `shutdown` and `error` keep the connection, as in Moonraker. A Klippy
-    /// error result does not abort the handshake; a socket error does.
+    /// Handshake after connect (`_check_ready`): (1) poll `info` while `startup`;
+    /// (2) `objects/subscribe` for status pushes; (3) if ready, subscribe required
+    /// objects + heater sensors + `list_endpoints`; (4) `gcode/subscribe_output`;
+    /// (5) if ready, register remote methods + `notify_klippy_ready`. `shutdown`/
+    /// `error` keep socket; Klippy error results don't abort, socket errors do.
     fn handshake(self: *KlippyCtx, io: std.Io) !void {
         try self.pollInfo(io);
         {
@@ -1458,10 +1433,8 @@ pub const KlippyCtx = struct {
         wrap_raw_http: bool = false,
     };
 
-    /// Send one request and wait for its response. The result lives in `alloc`.
-    /// The next request of the same connection may start once this one is sent.
-    /// An emergency stop is sent on any open socket, even when no waiter can be
-    /// registered, and then ends without Klippy's answer.
+    /// Send request and wait for reply (result in `alloc`); passes turn once
+    /// sent. `emergency_stop` writes to any open socket without a waiter or reply.
     fn call(
         self: *KlippyCtx,
         method: []const u8,
@@ -1596,11 +1569,8 @@ pub const KlippyCtx = struct {
         }
     }
 
-    /// Copy a JSON tree whose strings and object keys are already validated
-    /// UTF-8 and unique within each object (produced by `json_parse.parse` and
-    /// optionally narrowed by `connections.filterStatus`). Skips per-string
-    /// UTF-8 re-validation and duplicate-key probing; the caller frees the copy
-    /// with `jv.free(alloc, copy)` or by resetting its arena.
+    /// Copy a pre-validated JSON tree (UTF-8 + unique keys from `json_parse.parse`/
+    /// `filterStatus`), skipping re-validation; caller frees via `jv.free` or arena.
     fn cloneValue(alloc: std.mem.Allocator, val: std.json.Value) error{OutOfMemory}!std.json.Value {
         return switch (val) {
             .string => |s| .{ .string = try alloc.dupe(u8, s) },
@@ -1631,11 +1601,8 @@ pub const KlippyCtx = struct {
         };
     }
 
-    /// Slow-only latency note for one Klippy round-trip: a request that
-    /// takes >= `slow_klippy_ms` is the dependency-latency signal an
-    /// operator needs when a client call stalls. Fast calls stay silent
-    /// (no per-request log volume); the timeout warn above covers the
-    /// never-answered case. 1 s mirrors the WS/REST dispatch threshold.
+    /// Log Klippy round-trips >= `slow_klippy_ms` (1 s, matching WS/REST);
+    /// fast calls stay silent and timeouts are warned separately.
     fn noteKlippyLatency(io: std.Io, method: []const u8, id: u64, started_ns: u64) void {
         const elapsed_ms = clock.elapsedMs(io, started_ns);
         if (elapsed_ms >= slow_klippy_ms) std.log.warn("klippy request '{s}' (id {d}) took {d} ms", .{ method, id, elapsed_ms });
@@ -1800,12 +1767,9 @@ pub const KlippyCtx = struct {
         if (script == .string) try ts.pushGcodeCommand(script.string, clock.wallSeconds(io));
     }
 
-    /// Replace one client's subscription and resubscribe Klippy to the active
-    /// aggregate. Return only its requested fields. Called off Core; serialized
-    /// with other subscription requests and bounded to Moonraker's 20 seconds.
-    /// The client gets no update before `releaseUpdatesFor`, which follows its reply.
-    /// A client whose request fails is left without a subscription. `client` holds
-    /// the params of its request (see `CallOptions`).
+    /// Replace a client's subscription, resubscribe Klippy to the aggregate
+    /// (off Core, serialized, 20 s Moonraker bound), and return its requested
+    /// fields. Updates wait for `releaseUpdatesFor`; failure clears its sub.
     pub fn subscribe(self: *KlippyCtx, client: std.json.Value, conn: *connections.Connection, objects: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
         const io = self.io orelse return error.KlippyDisconnected;
         try self.subscribe_mutex.lock(io);
@@ -1857,13 +1821,8 @@ pub const KlippyCtx = struct {
     /// handlers read `state` and `server_info` under it.
     fn setState(self: *KlippyCtx, new_state: State) bool {
         const changed = self.state != new_state;
-        // State transitions are the Klippy lifecycle signal operators watch
-        // (connected -> startup -> ready, -> disconnect/shutdown/error).
-        // Log only real transitions: repeat sets (e.g. handshakeCompleteLocked
-        // re-publishing the current state) must not spam on every handshake.
-        // `disconnected` already logs via the reader-loop/connect warns, but
-        // as the terminal transition it stays visible here too: one line
-        // per drop, not per retry (connect failures never reach setState).
+        // Log only real state transitions (avoid handshake re-publish spam;
+        // logs `disconnected` once per drop, never per reconnect retry).
         if (changed) std.log.info("klippy state {s} -> {s}", .{ @tagName(self.state), @tagName(new_state) });
         self.state = new_state;
         if (new_state == .disconnected) self.state_message_len = 0;
@@ -2805,12 +2764,8 @@ test "fuzz dispatchFrame: arbitrary frames never crash" {
 }
 
 test "fuzz parseKlippyResult: arbitrary frames never crash; success owns and bounds result" {
-    // parseKlippyResult runs on every Klippy reply before dispatch; prior
-    // fuzz coverage reached it only via dispatchFrame with well-formed
-    // frames. Assert the trust-boundary contract directly: errors stay
-    // in the declared set, a successful result is caller-owned (mutating
-    // the payload afterwards must not corrupt it), serializes, and
-    // never exceeds the depth bound later stages rely on.
+    // Directly fuzz `parseKlippyResult`: errors stay in declared set, results
+    // are caller-owned (payload mutation safe), serializable, and depth-bounded.
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

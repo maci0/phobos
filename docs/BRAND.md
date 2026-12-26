@@ -2,111 +2,89 @@
 
 ![The word phobos standing on the horizon of Mars. Behind it the moon Phobos crosses the Sun.](../assets/banner.png)
 
-From the ground on Mars you can watch the moon Phobos cross the Sun: a small, lumpy, black shape on
-a large bright disc. That is also what phobos does, a small program in the place of a big one. The
-sky in the picture is blue because sunsets on Mars are blue. By day the sky there is tan.
+Visual metaphor: Phobos transiting the Sun from Mars — a small, lumpy black moon on a bright disc, against Mars's blue sunset sky (daytime sky is tan).
 
-The program is `phobos`, always lowercase. Phobos with a capital is the moon.
+Always write the program lowercase (`phobos`); capitalize only the moon (`Phobos`).
 
 ## To scale
 
-The disc is Moonraker's idle memory, the moon is that of phobos. The moon always has 16.65% of the
-area of its disc: 6,096 KiB of 36,608 KiB, measured on a FlashForge Adventurer 5M on 2026-12-26 with
-phobos v0.15.0 ([MEMORY.md](MEMORY.md)). Name the version and the date wherever the numbers appear.
-The page that phobos shows at `/` has only the date, because it must not tell visitors without access a
-version.
+Disc = Moonraker idle memory, moon = phobos idle memory. Moon area is always 16.65% of disc area: 6,096 KiB vs 36,608 KiB on a FlashForge Adventurer 5M, 2026-12-26, phobos v0.15.0 ([MEMORY.md](MEMORY.md)). Always cite version and date alongside these figures, except the welcome page at `/` (date only; must not disclose version to unauthenticated visitors).
 
-`tools/site/mark.py` holds the two numbers and stops if a drawn moon is more than 0.02 percentage
-points off. `site/moon.js` takes the radius of a disc with the moon's area, so the share stays true
-at every angle.
+`tools/site/mark.py` stores both numbers and fails if drawn area drifts >0.02 percentage points. `site/moon.js` scales by equivalent-area disc radius so the ratio holds at any rotation.
 
 ## The mark
 
 ![Left: the symbol, a pale disc of 36,608 KiB with a black moon of 6,096 KiB. Right: the wordmark. Dashed lines show the clear space around both.](../assets/brand/mark.png)
 
-The outline is that of Phobos seen from Mars, turned 14 degrees counterclockwise. One outline serves
-all sizes. Every round letter of the wordmark is a disc with the moon in transit: it enters low in
-the p and leaves high in the last o. In the h it stands on the baseline, and the opening runs down
-from its widest points. The s is a disc with two level cuts.
+Single outline of Phobos as seen from Mars, rotated 14° counterclockwise, used at all sizes. Round wordmark letters are discs with the moon in transit (entering low in `p`, leaving high in final `o`); in `h` it sits on the baseline with the opening dropping from its widest points; `s` is a disc with two horizontal cuts.
 
-- **Clear space:** half the height of an o around the wordmark, a quarter of its width around the
-  symbol. The dashed lines show both.
-- **Smallest size:** wordmark 64 px wide, symbol 16 px.
+- **Clear space**: 0.5× `o`-height around wordmark; 0.25× width around symbol (dashed lines).
+- **Minimum size**: wordmark 64 px wide; symbol 16 px.
 
 | File | Use |
 | --- | --- |
-| [`wordmark.svg`](../assets/brand/wordmark.svg), [`symbol.svg`](../assets/brand/symbol.svg) | One color, basalt: on white, sun, sky and dust. |
-| [`wordmark-on-dark.svg`](../assets/brand/wordmark-on-dark.svg), [`symbol-on-dark.svg`](../assets/brand/symbol-on-dark.svg) | One color, sun: on night, basalt and other dark grounds. |
-| [`symbol-color.svg`](../assets/brand/symbol-color.svg) | Sun disc and basalt moon: on sky, dust and night. |
-| [`favicon.svg`](../site/favicon.svg), [`icon-180.png`](../site/icon-180.png) | Browser tab and home screen, with their own sky ground. |
-| [`banner.png`](../assets/banner.png) | Head of the README. |
-| [`social.png`](../site/social.png) | Link previews. For GitHub, upload it under Settings, Social preview. |
+| [`wordmark.svg`](../assets/brand/wordmark.svg), [`symbol.svg`](../assets/brand/symbol.svg) | Monochrome basalt: on white, sun, sky, dust. |
+| [`wordmark-on-dark.svg`](../assets/brand/wordmark-on-dark.svg), [`symbol-on-dark.svg`](../assets/brand/symbol-on-dark.svg) | Monochrome sun: on night, basalt, dark grounds. |
+| [`symbol-color.svg`](../assets/brand/symbol-color.svg) | Sun disc + basalt moon: on sky, dust, night. |
+| [`favicon.svg`](../site/favicon.svg), [`icon-180.png`](../site/icon-180.png) | Browser tab and home screen (built-in sky ground). |
+| [`banner.png`](../assets/banner.png) | README header. |
+| [`social.png`](../site/social.png) | Social preview (upload via GitHub Settings -> Social preview). |
 
-The moons in the one-color files are holes, so the ground shows through.
+Monochrome SVGs cut the moon out as a hole so the background shows through.
 
 ## Colors
 
 ![The eight colors as flat fields with their hex values, each with the version of the mark that belongs on it.](../assets/brand/colors.png)
 
-| Token | Hex | What it is |
+| Token | Hex | Role |
 | --- | --- | --- |
-| `--sky` | `#7db0dc` | Sky at sunset, the main ground |
-| `--sun` | `#fff6dc` | The disc, and text on dark grounds |
-| `--dust` | `#d9a77f` | The ground and the sky by day |
-| `--night` | `#12234f` | Sky at night |
-| `--basalt` | `#14110f` | The moon, and text on light grounds |
-| `--sky-deep` | `#3f78ad` | Sky higher up |
-| `--dust-deep` | `#8a4f2c` | Ground in shade |
-| `--night-low` | `#22407f` | Night sky near the horizon |
+| `--sky` | `#7db0dc` | Sunset sky (primary ground) |
+| `--sun` | `#fff6dc` | Disc; text on dark grounds |
+| `--dust` | `#d9a77f` | Ground and daytime sky |
+| `--night` | `#12234f` | Night sky |
+| `--basalt` | `#14110f` | Moon; text on light grounds |
+| `--sky-deep` | `#3f78ad` | Upper sky |
+| `--dust-deep` | `#8a4f2c` | Shaded ground |
+| `--night-low` | `#22407f` | Horizon night sky |
 
-They are defined in [`site/tokens.css`](../site/tokens.css). Use them as flat fields with hard edges.
+Defined in [`site/tokens.css`](../site/tokens.css); use as flat fields with hard edges.
 
-| Text | Ground and contrast |
+| Text | Ground & contrast ratio |
 | --- | --- |
 | Basalt | sun 17.4, dust 8.8, sky 8.2 |
-| Sun | basalt 17.4, night 14.1, night low 9.2, dust deep 6.0 |
+| Sun | basalt 17.4, night 14.1, night-low 9.2, dust-deep 6.0 |
 | Night | sun 14.1, dust 7.1, sky 6.6 |
 | Sky | basalt 8.2, night 6.6 |
-| Dust | basalt 8.8, night 7.1, night low 4.6 |
+| Dust | basalt 8.8, night 7.1, night-low 4.6 |
 
-Body text needs 4.5 to 1, which all of these reach. Sun on sky deep has 4.3 and basalt on sky deep
-4.0: only for text from 24 px, or bold from 19 px. Sun on sky (2.1), sun on dust (2.0) and sky
-against dust (1.1) are for large shapes that carry no information of their own.
+All pairs above meet 4.5:1 for body text. Sun on sky-deep (4.3) and basalt on sky-deep (4.0) are large text only (>=24 px, or >=19 px bold). Sun on sky (2.1), sun on dust (2.0), and sky/dust (1.1) are decorative non-informational shapes only.
 
 ## Type
 
-[Geologica](https://github.com/monokromskriftforlag/geologisk) for everything, headings at weight 800
-and set tight. [Martian Mono](https://github.com/evilmartians/mono) for code, paths and commands.
-Both are under the SIL Open Font License 1.1. The subsets in `site/fonts/` contain Latin letters,
-digits and common punctuation; the license texts are beside them. The wordmark is drawn, not set in
-a typeface.
+[Geologica](https://github.com/monokromskriftforlag/geologisk) throughout (tight weight-800 headings); [Martian Mono](https://github.com/evilmartians/mono) for code/paths/commands (both SIL OFL 1.1; subsets + licenses in `site/fonts/`). Wordmark is custom-drawn, not typeset.
 
 ## Do not
 
-- change the size of the moon against its disc, or draw it as a circle
-- turn, mirror, stretch or outline the mark, or give it a shadow, glow or gradient
-- set the name in a typeface where the wordmark belongs
-- put the one-color basalt mark on night, or the one-color sun mark on sky or dust
-- make it rust red
-- combine the mark with those of Moonraker or Klipper: phobos is an independent project
+- Alter moon-to-disc area ratio or draw the moon as a circle.
+- Rotate, mirror, stretch, outline, or add shadows/glows/gradients to the mark.
+- Substitute a typeface where the wordmark belongs.
+- Put monochrome basalt on night, or monochrome sun on sky/dust.
+- Recolor rust red.
+- Combine with Moonraker or Klipper marks (independent project).
 
 ## Redraw
 
 ```sh
-python3 tools/site/mark.py             # SVG files and the wordmark of the website
-python3 tools/site/mark.py --check     # exit 1 if one of them differs from the script
-python3 tools/site/mark.py --pictures  # also the PNG files, needs Chromium
+python3 tools/site/mark.py             # SVGs and site wordmark
+python3 tools/site/mark.py --check     # exit 1 on drift
+python3 tools/site/mark.py --pictures  # also PNGs (requires Chromium)
 ```
 
-The script needs Python 3.12 or later and no packages. It reads the shape of the moon from
-`site/moon/radius.bin`, which `tools/site/moon.py` makes from the elevation model. The layout of the
-PNG files is in `assets/brand/pictures.html`; set `CHROMIUM` if the browser is not on the `PATH`.
+Needs Python >=3.12 (stdlib only). Reads `site/moon/radius.bin` (generated by `tools/site/moon.py` from the DEM); PNG layout in `assets/brand/pictures.html` (set `CHROMIUM` if not on `PATH`).
 
 ## Credit for the moon
 
-Shape and surface come from the Mars Express HRSC team (ESA, DLR, FU Berlin). The USGS publishes the
-[elevation model](https://astrogeology.usgs.gov/search/map/phobos_mars_express_hrsc_dem_global_100m)
-in the public domain and asks to cite the authors:
+Shape and surface: Mars Express HRSC team (ESA, DLR, FU Berlin), public-domain USGS [elevation model](https://astrogeology.usgs.gov/search/map/phobos_mars_express_hrsc_dem_global_100m):
 
 > Willner, K., Oberst, J., Hussmann, H., Giese, B., Hoffmann, H., Matz, K.-D., Roatsch, T., and
 > Duxbury, T. (2010). Phobos control point network, rotation, and shape. Earth and Planetary Science
