@@ -13,6 +13,8 @@ The program is `phobos`, always lowercase. Phobos with a capital is the moon.
 The disc is Moonraker's idle memory, the moon is that of phobos. The moon always has 16.65% of the
 area of its disc: 6,096 KiB of 36,608 KiB, measured on a FlashForge Adventurer 5M on 2026-12-26 with
 phobos v0.15.0 ([MEMORY.md](MEMORY.md)). Name the version and the date wherever the numbers appear.
+The page that phobos shows at `/` has only the date, because it must not tell visitors without access a
+version.
 
 `tools/site/mark.py` holds the two numbers and stops if a drawn moon is more than 0.02 percentage
 points off. `site/moon.js` takes the radius of a disc with the moon's area, so the share stays true
