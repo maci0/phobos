@@ -2,7 +2,7 @@
 
 RSS comparison of **phobos v0.16.0 (`db176e8`) vs Moonraker, measured 2026-12-26**. Programs, hashes, test data, and limits: [METHOD.md](perf/20261226-db176e8/METHOD.md); CPU/latency from the same runs: [PERFORMANCE.md](PERFORMANCE.md).
 
-Figures are RSS in KiB (1,024 B); **lower is better**. RSS includes resident code and allocator-retained pages (not heap sum or private memory). Idle = median of 3 fresh-process trials `(min–max)`; load = peak sample across all workloads/repetitions (sampled every 250 ms idle, 100 ms under load — brief spikes may be missed).
+Figures are RSS in KiB (1,024 B); **lower is better**. RSS includes resident code and allocator-retained pages (not heap sum or private memory). Idle = median of 3 fresh-process trials `(min–max)`; load = peak sample across all workloads/repetitions (sampled every 250 ms idle, 100 ms under load; brief spikes may be missed).
 
 ## Printer
 
@@ -30,7 +30,7 @@ Warm-DB measurements (cached `misc/usb.ids`, `enable_moonlight: false`, `Release
 | 4-CPU VM (`sqlite`, live stub) | 2,076 | 472 | 2,252 | 6 | -65.8% RSS (-62.5% anon) |
 | 4-CPU VM (`file`, live stub) | 1,616 | 364 | 1,792 | 6 | -73.4% RSS (-71.1% anon) |
 
-In alternating 3-trial cold-DB `e2e_bench.py` runs on the 4-CPU VM (cold DDL, live TLS `usb.ids` fetch, 18 workloads up to 16 clients and 280-object WS subscriptions), median idle RSS dropped `6,772 -> 3,848 KiB` (`-43.2%`), `ws-subscribe-280` dropped `9,920 -> 5,788 KiB`, peak HWM dropped `12,004 -> 8,120 KiB`, and stripped x86_64 binary size dropped `6,750 -> 5,566 KB` (`-17.5%`). Remaining idle floor is dominated by resident hot code/SQLite pages (~1.2–2.0 MiB), PIE relocations (`.rela.dyn` + `.data.rel.ro`, ~156 KiB on x86_64), and thread stacks.
+In alternating 3-trial cold-DB `e2e_bench.py` runs on the 4-CPU VM (cold DDL, live TLS `usb.ids` fetch, 18 workloads up to 16 clients and 280-object WS subscriptions), median idle RSS dropped `6,772 -> 3,848 KiB` (`-43.2%`), `ws-subscribe-280` `9,920 -> 5,788 KiB`, peak HWM `12,004 -> 8,120 KiB`, and stripped x86_64 size `6,750 -> 5,566 KB` (`-17.5%`). Idle floor is resident hot code/SQLite pages (~1.2–2.0 MiB), PIE relocations (`.rela.dyn` + `.data.rel.ro`, ~156 KiB on x86_64), and thread stacks.
 
 ## PC
 
@@ -85,4 +85,4 @@ File backend still links SQLite, is unmeasured, and parses/rewrites whole namesp
 
 ## What these figures do not cover
 
-`ReleaseFast` binaries are larger than `ReleaseSmall` and may hold more code in RAM; some RAM was traded for lower request CPU. Published studies for [v0.2.2](perf/v0.2.2/) and earlier remain unchanged. Figures do not cover active printing, uploads, long-running stability, or all ARM/AArch64 hardware.
+`ReleaseFast` binaries are larger than `ReleaseSmall` and may hold more code in RAM; some RAM was traded for lower request CPU. Raw data of studies before v0.2.3 is at [tag v0.16.0](https://github.com/maci0/phobos/tree/v0.16.0/docs/perf). Figures do not cover active printing, uploads, long-running stability, or all ARM/AArch64 hardware.

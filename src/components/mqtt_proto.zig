@@ -1,12 +1,6 @@
-//! MQTT 3.1, 3.1.1 and 5 control-packet codec.
-//!
-//! Independent of the transport. The client (`mqtt_client.zig`) and its test
-//! broker double build on this. Implements the subset Moonraker needs:
-//! CONNECT/CONNACK, PUBLISH with the QoS 1 and QoS 2 acknowledgements,
-//! SUBSCRIBE/SUBACK, PINGREQ/PINGRESP and DISCONNECT.
-//!
-//! Protocol levels 3, 4 and 5 use separate wire layouts. The codec does not fall
-//! back to another version.
+//! Transport-independent MQTT 3.1/3.1.1/5 control-packet codec (no cross-version
+//! fallback): CONNECT/CONNACK, PUBLISH (QoS 0/1/2 acks), SUBSCRIBE/SUBACK,
+//! UNSUBSCRIBE/UNSUBACK, PINGREQ/PINGRESP, DISCONNECT. Used by `mqtt_client.zig`.
 
 const std = @import("std");
 
@@ -311,10 +305,8 @@ pub const Packet = struct {
     }
 };
 
-/// Read one packet from `reader` (blocking). The body is stored in `body`,
-/// which is grown with `gpa` and reused across calls; the returned packet
-/// borrows it until the next read. Bodies over `max_len` are rejected before
-/// any allocation.
+/// Blocking packet read into reusable `body` (caller borrows until next read).
+/// Rejects lengths > `max_len` before allocating.
 pub fn readPacket(reader: *std.Io.Reader, gpa: std.mem.Allocator, body: *std.ArrayList(u8), max_len: u32) !Packet {
     const b0 = try reader.takeByte();
     const len = try readVarInt(reader);
@@ -333,8 +325,7 @@ pub const PublishView = struct {
     packet_id: u16, // 0 when qos == 0
 };
 
-/// Interpret the body and flags of a decoded PUBLISH packet. QoS 3 is reserved
-/// and makes the packet malformed (MQTT 3.3.1.2).
+/// Decode PUBLISH packet; QoS 3 or DUP on QoS 0 is malformed (MQTT 3.3.1.2).
 pub fn parsePublish(protocol: Protocol, pkt: Packet) !PublishView {
     if (pkt.ptype != .publish) return error.NotPublish;
     const qos: u2 = @intCast((pkt.flags >> 1) & 0x3);

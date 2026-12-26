@@ -1,22 +1,16 @@
-//! Round-half-even (banker's rounding) of a binary64 value to a decimal
-//! precision, matching Python `round(x, ndigits)`: extra f128 precision
-//! retains binary64's decimal tie direction before rounding, exact ties go
-//! to the even last digit, and a zero result keeps the input's sign.
-//! Shared by `history` (sensor precision, negative allowed) and `paneldue`
-//! (non-negative decimals).
+//! Round-half-even of binary64 to decimal precision, matching Python `round(x, ndigits)`:
+//! retains binary64 decimal tie direction, ties go even, zero keeps input sign.
+//! Shared by `history` (negative precision allowed) and `paneldue` (non-negative).
 
 const std = @import("std");
 
-/// Round `value` to `precision` decimal digits (negative rounds to tens,
-/// hundreds, ...). Non-finite input is returned unchanged; a non-finite
-/// result (overflow past binary64) likewise returns the input.
+/// Round `value` to `precision` decimal digits (negative = tens/hundreds/...).
+/// Non-finite inputs or binary64-overflowing results return `value` unchanged.
 pub fn roundHalfEven(value: f64, precision: i64) f64 {
     if (!std.math.isFinite(value)) return value;
-    // Fast path for small non-negative precisions (0..7, e.g. 4 Hz sensor round2):
-    // uses Dekker's error-free two-product (https://en.wikipedia.org/wiki/Quadruple-precision_floating-point_format#Double-double_arithmetic)
-    // in pure hardware f64 (avoids software f128 on ARM32) while preserving exact
-    // binary64 decimal tie direction (e.g. 2.675 -> 2.67). Requires |value| <= 1e8
-    // so `c * value` cannot overflow and `scale` (<= 1e7 < 2^24) needs no split.
+    // Fast path for precision 0..7 and |value| <= 1e8: Dekker error-free two-product
+    // in f64 (avoids soft f128 on ARM32) preserving binary64 tie direction (2.675 -> 2.67);
+    // `c * value` cannot overflow and `scale` (<= 1e7 < 2^24) needs no split.
     if (precision >= 0 and precision <= 7 and @abs(value) <= 1e8) {
         const scales = [_]f64{ 1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000 };
         const scale = scales[@intCast(precision)];

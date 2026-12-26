@@ -34,7 +34,7 @@ scripts/test.sh ReleaseFast
 # Substring-filtered tests (any file, including src/components/)
 zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug -Dtest-filter="parseBool: true spellings"
 
-# Single-file test (no ../ in file or transitive imports; verified: jsonrpc, util/sleep, server/core, store/datastore, json/value, server/enums)
+# Single-file test (no ../ in file or transitive imports; verified: jsonrpc, util/{alloc,b64,cold,rounding,sleep,sort,sort_strings}, server/{core,enums}, store/datastore, json/{raw_scan,value})
 zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl src/jsonrpc.zig
 zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "unknown method" src/jsonrpc.zig
 zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "formatRequestId renders" src/jsonrpc.zig
@@ -78,7 +78,7 @@ scripts/build-release.sh --verify-only
 
 Differences from older Zig docs:
 
-- **Allocator**: startup `std.process.Init.gpa` passed as `std.mem.Allocator` (checked in Debug/ReleaseSafe; musl libc allocator in ReleaseFast; `GeneralPurposeAllocator` removed). Tests use `std.testing.allocator`; owned `Threaded.init` backends need a thread-safe allocator (e.g. `std.heap.smp_allocator`).
+- **Allocator**: Debug/ReleaseSafe startup `std.process.Init.gpa` is checked; shipped release builds use `CompactAllocator` (`src/util/alloc.zig`, wired into SQLite; `GeneralPurposeAllocator` removed). Tests use `std.testing.allocator`; owned `Threaded.init` backends need a thread-safe allocator (`util_alloc.gpa` / `std.heap.smp_allocator`).
 - **Unmanaged ArrayList**: `var xs: std.ArrayList(T) = .empty;`, `try xs.append(alloc, item)`, `xs.deinit(alloc)`, `xs.items`.
 - **Fuzzing**: `try std.testing.fuzz(ctx, testOne, .{});` with `testOne: fn(@TypeOf(ctx), smith: *std.testing.Smith) anyerror!void` (`smith.bytesWithHash(&buf, 0)`, `smith.valueRangeAtMostWithHash(u8, 0, 255, 0)`). Input is `*Smith`, not a byte slice.
 - **Networking**: `std.Io.net` over `std.Io.Threaded`. Bound/accepted address is in `socket.address` (`getPort()` returns ephemeral ports; accepted socket's address is the peer). `IpAddress.parse` handles IPv4/IPv6; `HostName.connect` resolves DNS.
@@ -120,7 +120,7 @@ Klippy stays internally ready while phobos establishes initial subscriptions. Du
 
 Templates: `src/components/power.zig` (notifications), `src/components/database.zig` (store access).
 
-1. **Read upstream**: `vendor/moonraker/moonraker/components/<name>.py` — capture paths, HTTP methods, params, response/error shapes, and `notify_*` payloads.
+1. **Read upstream**: `vendor/moonraker/moonraker/components/<name>.py`; capture paths, HTTP methods, params, response/error shapes, and `notify_*` payloads.
 2. **Create `src/components/<name>.zig`**:
    - `Ctx` holding dependencies (`DataStore`, `*NotifyBus`, config; add `io: ?std.Io` + `pub fn setIo(self, io)` if emitting).
    - Endpoint handlers: `fn handleX(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value` building results in `alloc`.

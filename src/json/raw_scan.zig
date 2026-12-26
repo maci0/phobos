@@ -1,14 +1,11 @@
 //! Zero-allocation SIMD raw JSON structural scanner for zero-DOM fast paths.
-//!
-//! Validates structural framing, string escapes/control-byte rules, and nesting
-//! depth without building a `std.json.Value` AST. Callers that encounter
-//! escaped keys or malformed input fall back to `json/parse.zig`.
+//! Validates framing, escapes/controls, and nesting depth without building an AST;
+//! callers fall back to `json/parse.zig` on escaped keys or malformed input.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Vector width matched to shipped SIMD targets (16 B on x86_64/aarch64/NEON,
-/// scalar fallback when vector ops are absent).
+/// 16 B SIMD on x86_64/aarch64/NEON; scalar fallback elsewhere.
 const vec_len: usize = if (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64 or
     (builtin.cpu.arch == .arm and std.Target.arm.featureSetHas(builtin.cpu.features, .neon))) 16 else 1;
 const Vec = @Vector(vec_len, u8);
@@ -24,11 +21,8 @@ pub inline fn skipWhitespace(src: []const u8, start: usize) usize {
     return i;
 }
 
-/// Skip a JSON string starting at `src[start] == '"'`. Returns the index
-/// immediately past the closing quote, or null on unterminated string,
-/// unescaped control byte (< 0x20), or invalid escape sequence.
-/// Sets `has_escape.* = true` on any backslash escape and `has_non_ascii.* = true`
-/// on any byte >= 0x80 (letting ASCII-only callers skip a separate UTF-8 pass).
+/// Skip JSON string at `src[start] == '"'`; returns index past closing quote or null
+/// on unterminated/control (<0x20)/bad escape. Tracks escapes and bytes >=0x80.
 pub fn skipStringTracked(src: []const u8, start: usize, has_escape: ?*bool, has_non_ascii: ?*bool) ?usize {
     if (start >= src.len or src[start] != '"') return null;
     if (has_escape) |flag| flag.* = false;
@@ -114,9 +108,7 @@ fn skipNumber(src: []const u8, start: usize) ?usize {
     return i;
 }
 
-/// Skip a structurally valid JSON value starting at `start` (after optional whitespace).
-/// Iterative (bounded stack `max_depth <= 256`, no recursion). Returns the index
-/// immediately past the value's final byte, or null if malformed or deeper than `max_depth`.
+/// Iteratively skip a valid JSON value (max depth <= 256); returns end index or null.
 pub fn skipValue(src: []const u8, start: usize, max_depth: usize) ?usize {
     return skipValueTracked(src, start, max_depth, null);
 }
@@ -236,8 +228,7 @@ pub const ObjectIter = struct {
         return self.nextWithSkip(0, 0);
     }
 
-    /// Like `next`, jumping directly to `skip_val_end` when `val_start == skip_val_start`
-    /// and `skip_val_end > skip_val_start` (for pre-validated large sub-objects).
+    /// Like `next`, jumping to `skip_val_end` when `val_start == skip_val_start` (pre-validated spans).
     pub fn nextWithSkip(self: *ObjectIter, skip_val_start: usize, skip_val_end: usize) error{Malformed}!?Entry {
         if (self.done) return null;
         var i = self.pos;
@@ -274,8 +265,7 @@ pub const ObjectIter = struct {
     }
 };
 
-/// Extract a top-level numeric field (int or float) from raw JSON object bytes
-/// without building a DOM. Returns null if absent, non-numeric, non-finite, or malformed.
+/// Extract a finite top-level numeric field without building a DOM, or null.
 pub fn findNumericField(obj_json: []const u8, field_name: []const u8) ?f64 {
     var it = ObjectIter.init(obj_json, 64) catch return null;
     while (it.next() catch return null) |entry| {

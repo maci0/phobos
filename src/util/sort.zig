@@ -1,7 +1,5 @@
-//! Compact type-erased stable sort replacing `std.mem.sort` (`std.sort.block`).
-//! One shared implementation (~1.5 KiB) replaces ~450 KiB of monomorphized
-//! `sort.block` instantiations across the binary while remaining 100% stable
-//! and allocation-free.
+//! Type-erased allocation-free stable sort (~1.5 KiB) replacing ~450 KiB of
+//! monomorphized `std.sort.block` instantiations.
 const std = @import("std");
 
 const LessFn = *const fn (ctx: *const anyopaque, a: *const anyopaque, b: *const anyopaque) bool;
@@ -98,8 +96,7 @@ fn insertionSort(base: [*]u8, count: usize, elem_size: usize, ctx: *const anyopa
     }
 }
 
-/// Stable merge of `[0..mid)` and `[mid..count)` using a stack scratch buffer
-/// when the smaller half fits, falling back to zero-allocation in-place rotation merge.
+/// Stable merge of `[0..mid)` and `[mid..count)` via stack scratch or in-place rotation.
 fn mergeStable(base: [*]u8, mid: usize, count: usize, elem_size: usize, ctx: *const anyopaque, less: LessFn, scratch: []u8) void {
     if (mid == 0 or mid == count) return;
     if (!less(ctx, base + mid * elem_size, base + (mid - 1) * elem_size)) return;
@@ -209,8 +206,7 @@ test "stable sort preserves order of equal keys and handles large rotation merge
         if (prev.key == cur.key) try std.testing.expect(prev.seq < cur.seq);
     }
 
-    // Exercise both branches of in-place rotation merge (including mid > right_count
-    // with right_bytes > 2048) on 300+ elements across distinct and duplicate keys.
+    // Exercise asymmetric in-place rotation merge (mid > right_count, both > 2048 B).
     var big: [305]Pair = undefined;
     for (&big, 0..) |*it, i| {
         it.* = .{ .key = @intCast(305 - i), .seq = @intCast(i) };

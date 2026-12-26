@@ -4,7 +4,7 @@ Speed comparison of **phobos v0.16.0 (`db176e8`) vs Moonraker, measured 2026-12-
 
 ## Result
 
-phobos used less CPU, lower median p99 latency, and less RAM than Moonraker across **every HTTP and WebSocket workload on both hosts** — including 280-object WebSocket subscriptions (where v0.15.0 previously trailed post-snapshot latency) and PC `klippy-config` (4.4× less CPU, 1.9× lower p99).
+phobos used less CPU, lower median p99 latency, and less RAM than Moonraker across **every HTTP and WebSocket workload on both hosts**, including 280-object WebSocket subscriptions (where v0.15.0 previously trailed post-snapshot latency) and PC `klippy-config` (4.4× less CPU, 1.9× lower p99).
 
 **Lower CPU, latency, and RSS are better.** Fixed offered rates (`<name>-<req/s>`) do not measure saturation. Tables show medians of 3 trials; chart range lines show min–max (not confidence intervals).
 
@@ -65,7 +65,7 @@ Work leading to v0.2.3 eliminated the `klippy-config` gap (previously `ReleaseSm
 - Pure migrated SQL histories use ordered `LIMIT`/`OFFSET` decoding only requested rows (mixed histories keep the checked path).
 - Per-client batched, filtered status messages preserving connection ownership; unit/fuzz tests cover malformed input, OOM/write failures, consecutive large frames, and multiple clients ([MEMORY.md](MEMORY.md) separates allocations from RSS).
 
-[Experiment archive](perf/optimization-20261022-2/experiments/) retains slower variants, overlapping latencies, and harness failures (excluded: one FIFO+idle-poll trial that starved a host kernel worker; an early dual-clock printer script fixed against live Klippy before final runs; short early config trials are not used for speedup claims).
+[Experiment archive](https://github.com/maci0/phobos/tree/v0.16.0/docs/perf/optimization-20261022-2/experiments) retains slower variants, overlapping latencies, and harness failures (excluded: one FIFO+idle-poll trial that starved a host kernel worker; an early dual-clock printer script fixed against live Klippy before final runs; short early config trials are not used for speedup claims).
 
 [Ten profiling rounds](perf/optimization-20261023/profiling/README.md) (separate symbol/instrumented builds; 7 kept, 3 stopped with no gain) yielded:
 - Console snapshots reserve only requested entries (3 fields each).
@@ -74,15 +74,13 @@ Work leading to v0.2.3 eliminated the `klippy-config` gap (previously `ReleaseSm
 - Block-copying adapter on std JSON reader for long ASCII strings (stdlib for short docs/Unicode/keys/structure).
 - 1 MiB worker stacks; child processes inherit real startup environment.
 
-Post-v0.15.0 micro-optimizations (`e290dea`) added ASCII fast paths in `unicode_case` (20.5×) and `json.params.parseFloat` (6.5×), Dekker `f64` rounding (20.9×), and faster `sensor_template` rendering (2.0×). Subsequent memory-reduction work (`CompactAllocator`, SQLite `-Oz` / zero lookaside / `-64 KiB` cache, hot/cold linker scripts, lazy caches/workers, zero-clone WS subscribe) cut idle and active RSS by 32–73% ([MEMORY.md](MEMORY.md)).
-
-Commit `db176e8` then cut request CPU by up to 92.5% without raising idle RSS (`3,936 -> 3,848 KiB` on VM):
-- 16-byte SIMD zero-alloc JSON scanner (`src/json/raw_scan.zig`) and zero-DOM raw JSON handlers for database get/list, history list (with SQLite `since`/`before` `WHERE` pushdown), gcode directory metadata splicing, gcode/temperature stores, access info, and Klippy query/subscribe filtering.
-- Boot-time `hasInProgressHistoryJobs` SQL probe (eliminating full-DB history decode at startup) and `getFileMetadataJobs` projection.
+Post-v0.15.0 optimizations: `e290dea` added ASCII fast paths (`unicode_case` 20.5×, `json.params.parseFloat` 6.5×), Dekker `f64` rounding (20.9×), and faster `sensor_template` rendering (2.0×); memory work cut idle/active RSS 32–73% ([MEMORY.md](MEMORY.md)); `db176e8` then cut request CPU up to 92.5% while lowering VM idle RSS (`3,936 -> 3,848 KiB`):
+- 16-byte SIMD zero-alloc JSON scanner (`src/json/raw_scan.zig`) + zero-DOM raw JSON paths (database get/list, history list with SQLite `since`/`before` `WHERE` pushdown, gcode dir metadata splicing, gcode/temperature stores, access info, Klippy query/subscribe filtering).
+- Boot `hasInProgressHistoryJobs` SQL probe (skips full-DB decode) and `getFileMetadataJobs` projection.
 - Bounded 16-slot SHA-256 verified JWT cache on `AuthCtx` (live `exp`/user/key checks; invalidated on user mutation).
-- Bounded 64 KiB-step large-block reuse cache in `CompactAllocator` (purged post-startup/handshake) + 512 KiB active HTTP keep-alive arena retention + 16 KiB Klippy reader buffer.
+- Bounded 64 KiB-step burst cache in `CompactAllocator` (purged post-startup/handshake) + 512 KiB active HTTP keep-alive arena retention + 16 KiB Klippy reader buffer.
 
-In alternating 3-trial VM A/B `e2e_bench.py` runs (`4fcd7fb` -> `db176e8`): `database64k-json` `1.105 -> 0.082 ms/req` (13.4×, -92.5%), `gcode-dir-warm` `1.155 -> 0.165` (7.0×, -85.7%), `auth-jwt` `0.114 -> 0.019` (6.1×, -83.7%), `klippy-config-http` `1.436 -> 0.402` (3.6×, -72.0%), `history-filtered` `0.907 -> 0.257` (3.5×, -71.7%), `database64k-str` `0.188 -> 0.068` (2.8×, -64.1%), `history-20` `0.533 -> 0.207` (2.6×, -61.1%), `ws-subscribe-280` `3.33 -> 1.43` (2.3×, -57.1%), `independent` `0.094 -> 0.046` (2.0×, -51.0%), `info` `0.020 -> 0.013` (1.5×, -33.8%).
+Alternating 3-trial VM A/B `e2e_bench.py` (`4fcd7fb` -> `db176e8`): `database64k-json` `1.105 -> 0.082 ms/req` (13.4×, -92.5%), `gcode-dir-warm` `1.155 -> 0.165` (7.0×, -85.7%), `auth-jwt` `0.114 -> 0.019` (6.1×, -83.7%), `klippy-config-http` `1.436 -> 0.402` (3.6×, -72.0%), `history-filtered` `0.907 -> 0.257` (3.5×, -71.7%), `database64k-str` `0.188 -> 0.068` (2.8×, -64.1%), `history-20` `0.533 -> 0.207` (2.6×, -61.1%), `ws-subscribe-280` `3.33 -> 1.43` (2.3×, -57.1%), `independent` `0.094 -> 0.046` (2.0×, -51.0%), `info` `0.020 -> 0.013` (1.5×, -33.8%).
 
 ## Limits
 

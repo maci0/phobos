@@ -6,23 +6,19 @@ phobos is a memory-efficient Zig 0.17.1 reimplementation of Moonraker. Status: `
 
 ## Project goals
 
-- **Low memory**: static musl binaries (primary target: 32-bit ARM Cortex-A7; 8 release profiles in `scripts/build-release.sh`). Measurements: `docs/MEMORY.md`, `docs/PERFORMANCE.md`; reproduce with `scripts/measure-memory.sh`.
-  - Use fixed/stack/caller-provided buffers; `std.heap` only for unbounded sizes.
-  - Free per-request arenas on return; avoid long-lived caches for cheap recomputation.
-  - Bound every buffer/ring/queue; avoid per-item heap churn in hot paths (reuse, stream).
-  - Justify any new dependency or large static table by memory cost.
+- **Low memory**: static musl binaries (primary target: 32-bit ARM Cortex-A7; 8 release profiles in `scripts/build-release.sh`; measurements in `docs/MEMORY.md`, `docs/PERFORMANCE.md`; reproduce via `scripts/measure-memory.sh`). Use fixed/stack/caller-provided buffers (`std.heap` only for unbounded sizes), free per-request arenas on return, bound every buffer/ring/queue, avoid long-lived caches for cheap recomputation and per-item hot-path churn (reuse, stream), and justify any new dependency or large static table by memory cost.
 - **100% Moonraker API parity** (surface + behavior); coverage gates and conformance oracle must stay green.
 - **Idiomatic Zig**: `comptime`/`@typeInfo` for tables/dispatch; exhaustive `switch` on owned enums/tagged unions (no `else`); keep `else` on cross-enum maps (e.g. `fromHttp` in `src/server/enums.zig`); explicit error sets with `try`/`errdefer`; slices over pointers; `defer` cleanup.
 
 ## Documentation & comments
 
-Apply to all documentation and code comments added or modified, scoped to affected content and relevant dependencies (do not trigger unprompted repository-wide reviews), and evaluate before task completion:
+Evaluate all added or modified documentation and code comments before task completion, scoped to affected content and relevant dependencies (do not trigger unprompted repository-wide reviews):
 
 - Maximize information density without altering meaning, intent, technical precision, scope, applicability, or precedence; prioritize accuracy, completeness, and clarity over brevity.
 - Remove redundancy, filler, and verbose phrasing; consolidate overlapping statements.
 - Preserve all constraints, invariants, requirements, prohibitions, exceptions, normative distinctions (`MUST`/`SHOULD`/`MAY`), qualifiers, ordering, dependencies, verification steps, paths, commands, references, statuses, and decisions.
 - Preserve functional code, machine-readable directives, annotations, and tooling-sensitive comments unchanged.
-- Do not introduce assumptions, alter behavior, weaken requirements, or omit actionable information; leave content unchanged if semantic equivalence is uncertain.
+- Never introduce assumptions, alter behavior, weaken requirements, or omit actionable information; leave content unchanged if semantic equivalence is uncertain or condensation yields negligible benefit.
 
 ## Zig 0.17.1 constraints
 
@@ -64,7 +60,7 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 
 ## Process spawning
 
-- Use `util/process.zig` `run` for shipped subprocesses (bounds output; deadline covers pipe-close, unlike raw `std.process.run`). No direct `std.process.run`/`spawn` in shipped code except `machine.zig` `runPasswordCheck` (piped stdin/stdout, own process group, stdout drain raced via `Io.Select` — keep, do not copy elsewhere). Other direct uses are `util/process.zig` internals (`spawn`) and test-only fixtures (`NativeFixture.run` in `analysis.zig`, openssl/socat in `ws_client.zig`/`mqtt_client.zig`). Timelapse render uses injected `RunFn` (`runProcess` -> `process.run`), raced via `runCancelable`; tests may use `process.run`.
+- Use `util/process.zig` `run` for shipped subprocesses (bounds output; deadline covers pipe-close, unlike raw `std.process.run`). No direct `std.process.run`/`spawn` in shipped code except `machine.zig` `runPasswordCheck` (piped stdin/stdout, own process group, stdout drain raced via `Io.Select`; keep, do not copy elsewhere). Other direct uses are `util/process.zig` internals (`spawn`) and test-only fixtures (`NativeFixture.run` in `analysis.zig`, openssl/socat in `ws_client.zig`/`mqtt_client.zig`). Timelapse render uses injected `RunFn` (`runProcess` -> `process.run`), raced via `runCancelable`; tests may use `process.run`.
 - `server.restart` replaces the process image via `std.process.replace` (`exitAfterStop` in `src/main.zig`), refused during a print or update. Open all descriptors close-on-exec (`tools/release/restart_smoke.py` verifies).
 - Tests must install mockable `machine.zig` `RunCmdFn` (see `src/testutil/server.zig`) so no real `systemctl` runs.
 - `/machine/reboot` and `/machine/shutdown` are deliberate no-ops returning `ok` (`machine.zig`); never wire reboot/poweroff behind a flag. `apt-get`/`pip` run only via an installed `update_ctx.shell` runner (null by default -> `NoPackageProvider`); never invoke directly.
@@ -79,7 +75,7 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 - Update tests: local temp repos only; never checkout `origin` or real deployments.
 - Fixtures (datadirs, configs, sockets, fake sysfs, missing paths): `std.testing.tmpDir` (never fixed `/tmp`/cwd; datadirs must be absolute since `App.init(alloc, io, data_path)` rejects relative). Build tmp-dir path strings via `src/testutil/tmp_path.zig` `path(buf, &tmp, name)` (cwd-relative so sockets fit 108-byte `sun_path`; never use deprecated `TmpDir.parent_dir_path`). Bound every wait with a deadline.
 - Klippy sim (`src/testutil/klippy_sim.zig`) omits continuous status flood/backpressure and hides bridge concurrency bugs. Validate on a real printer: cross-compile, deploy via SSH, symlink `/tmp/klippy_uds -> /tmp/uds`, run on a non-7125 port, send read-only requests, then kill and remove the symlink. Diagnose hangs with `/proc/<pid>/task/*/wchan` (`unix_stream_read_generic` = blocked read, `futex_wait_queue_me` = lock contention).
-- **Single-file `zig test`** requires no `../` imports in the file or its transitive imports. Verified capable: `src/util/sleep.zig`, `src/jsonrpc.zig`, `src/server/core.zig`, `src/store/datastore.zig`, `src/json/value.zig`, `src/server/enums.zig` (full lists: `DEVELOPMENT.md` §2; re-verify before trusting since a transitive `../` breaks it). Command: `zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "<text>" <file>` (pin musl + hermetic caches; plain `zig test` uses host ABI/ambient cache). All other files: `zig build test` (optional `-Dtest-filter="<text>"`, substring match). Prebuilt `phobos-tests` (`scripts/test.sh`) rejects `--test-filter` at runtime; filter at build time.
+- **Single-file `zig test`** requires no `../` imports in the file or its transitive imports. Verified capable: `src/util/{alloc,b64,cold,rounding,sleep,sort,sort_strings}.zig`, `src/jsonrpc.zig`, `src/server/{core,enums}.zig`, `src/store/datastore.zig`, `src/json/{raw_scan,value}.zig` (full lists: `DEVELOPMENT.md` §2; re-verify before trusting since a transitive `../` breaks it). Command: `zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "<text>" <file>` (pin musl + hermetic caches; plain `zig test` uses host ABI/ambient cache). All other files: `zig build test` (optional `-Dtest-filter="<text>"`, substring match). Prebuilt `phobos-tests` (`scripts/test.sh`) rejects `--test-filter` at runtime; filter at build time.
 
 ## Build
 

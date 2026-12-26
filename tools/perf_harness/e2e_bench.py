@@ -1,10 +1,8 @@
-"""Reproducible end-to-end phobos benchmark suite (stdlib-only Python).
+"""Stdlib-only end-to-end phobos benchmark suite (alternating A/B trials).
 
-Measures startup, HTTP/WS workloads, JWT auth, 280-object WS subscriptions,
-SQLite history/database64k, G-code directory metadata scans, temperature/gcode
-stores, and concurrency saturation against a local Klippy stub. Supports
-alternating A/B trials across two or more binaries and records CPU, latency
-percentiles, RSS/VmHWM, page faults, context switches, and /proc/<pid>/io stats.
+Measures startup, HTTP/WS workloads, JWT auth, 280-object WS subscriptions, SQLite
+history/64K items, G-code dir metadata, stores, and concurrency saturation against
+`klippy_stub.py` (CPU, latency percentiles, RSS/VmHWM, faults, ctx switches, I/O).
 """
 
 from __future__ import annotations

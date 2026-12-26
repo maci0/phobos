@@ -1,9 +1,5 @@
-"""Generate offline interactive SVG/HTML performance and 1->100B scaling charts.
-
-Consumes saved JSON outputs from `bench_micro.zig` (baseline & optimized) and
-`e2e_bench.py` (baseline & optimized) plus optional SVG flamegraphs, producing
-self-contained SVG charts and an offline HTML dashboard (`index.html`).
-"""
+"""Generate offline SVG performance/1->100B scaling charts and HTML dashboard from
+`bench_micro.zig` and `e2e_bench.py` JSON plus optional SVG flamegraphs."""
 
 from __future__ import annotations
 

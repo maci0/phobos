@@ -1,20 +1,8 @@
-//! Minimal Klippy simulator for integration-testing the phobos Klippy bridge.
-//!
-//! Runs as an owned task with a `std.Io.Threaded` backend, creates a
-//! Unix-domain socket, accepts a single connection, and speaks the
-//! \x03-delimited JSON-RPC 2.0 protocol that the real Klippy uses. The
-//! simulator answers the bridge handshake (`info` polls, `objects/subscribe`,
-//! `objects/list` without `pause_resume`, `objects/query`,
-//! `list_endpoints`, `gcode/subscribe_output`), then answers gcode, print and
-//! query requests and its own endpoint `sim/echo` with fixed results. It pushes
-//! status only for the object `sim_changing`, before and after it answers the
-//! subscription.
-//!
-//! Usage:
-//!   var sim = try KlippySim.init(alloc, ".zig-cache/tmp/<sub_path>/klippy.sock");
-//!   defer sim.deinit();
-//!   try sim.start();
-//!   try sim.waitReady();
+//! Minimal Klippy Unix-socket simulator (`\x03`-delimited JSON-RPC 2.0) for bridge
+//! integration tests. Handles handshake (`info`, `objects/{subscribe,list,query}`,
+//! `list_endpoints`, `gcode/subscribe_output`), fixed gcode/print/query/`sim/echo`
+//! replies, and `sim_changing` status pushes before/after subscribe.
+//! `objects/list` intentionally omits `pause_resume`.
 
 const std = @import("std");
 const tmp_path = @import("tmp_path.zig");
@@ -48,8 +36,7 @@ pub const KlippySim = struct {
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    /// How many `info` polls return "startup" before switching to
-    /// "ready" (default 2).
+    /// `info` polls returning "startup" before "ready".
     startup_polls: u32 = 2,
 
     /// Withhold the replies to scripts or emergency stops until `release`.
@@ -85,8 +72,7 @@ pub const KlippySim = struct {
         self.alloc.destroy(self);
     }
 
-    /// Start the simulator as a concurrent task. Returns immediately.
-    /// On error the simulator is left stopped, with no I/O backend.
+    /// Start simulator task asynchronously; leaves stopped without I/O backend on error.
     pub fn start(self: *Self) !void {
         const threaded = try self.alloc.create(std.Io.Threaded);
         errdefer self.alloc.destroy(threaded);

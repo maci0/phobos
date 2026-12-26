@@ -1,12 +1,5 @@
-"""CPU (`perf` + flamegraph) and eBPF (`bpftrace`) profiler for phobos on Linux VMs.
-
-Collects:
-1. On-CPU sampled call stacks (`perf record -F 999 -g --call-graph=fp`), folded
-   stacks, top self/inclusive functions, and a self-contained interactive SVG
-   flamegraph (plus differential flamegraphs when `--diff-against` is provided).
-2. Scoped eBPF measurements (`bpftrace`) for the target PID: syscall counts &
-   cumulative latency, off-CPU scheduling delays, and user page faults.
-"""
+"""CPU (`perf` + SVG/diff flamegraph) and scoped eBPF (`bpftrace`: syscalls, off-CPU,
+page faults) profiler for phobos on Linux VMs."""
 
 from __future__ import annotations
 

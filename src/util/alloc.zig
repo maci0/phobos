@@ -1,10 +1,8 @@
-//! Compact 4 KiB-page bucket allocator for shipped builds.
-//!
-//! Zig 0.17.1's `SmpAllocator` maps 64 KiB–1 MiB slabs per CPU slot per size class
-//! and retains freed slabs indefinitely. This allocator packs small allocations
-//! (<= 1024 B, 7 power-of-two classes) into shared OS-page slabs, forwards larger
-//! allocations directly to `std.heap.page_allocator`, and immediately unmaps empty
-//! slabs (retaining at most one spare page globally) and freed large blocks.
+//! Compact 4 KiB-page bucket allocator for shipped builds (replaces `SmpAllocator`'s
+//! retained per-CPU 64 KiB–1 MiB slabs). Packs <=1024 B allocs (7 power-of-two classes)
+//! into shared OS pages, forwards >1024 B to `page_allocator` with a bounded 16-slot
+//! 64 KiB-step reuse cache (`<=512 KiB/block`, `<=2 MiB` total; released via `purge()`),
+//! and unmaps empty slabs (keeping <=1 spare page globally).
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -61,10 +59,9 @@ pub const CompactAllocator = struct {
         return std.heap.pageSize();
     }
 
-    /// Bucketed OS mapping length for non-small allocations so nearby sizes
-    /// (e.g. 333-384 KiB Klippy/WS/HTTP frames + Arena BufNode headers) reuse
-    /// cached blocks without page faults, while `alloc`/`resize`/`remap`/`free`
-    /// agree on the exact mapped byte length without any per-block header.
+    /// Deterministic bucketed mapping length for >1024 B blocks (power-of-two <=64 KiB,
+    /// 64 KiB steps <=512 KiB) so nearby frame/arena sizes reuse cached blocks without
+    /// headers while `alloc`/`resize`/`remap`/`free` agree on mapped length.
     inline fn mappedLen(len: usize, alignment: std.mem.Alignment, page_bytes: usize) usize {
         const pages = std.mem.alignForward(usize, len, page_bytes);
         if (alignment.toByteUnits() > page_bytes or pages > max_cached_block) return pages;
@@ -276,7 +273,7 @@ pub const CompactAllocator = struct {
         }
     }
 
-    /// Release all idle cached OS pages back to the kernel immediately.
+    /// Release idle cached OS pages and spare slab immediately.
     pub fn purge(self: *CompactAllocator) void {
         const page_bytes = pageSize();
         var to_free: [max_cache_slots]CachedBlock = undefined;
@@ -303,18 +300,15 @@ pub const CompactAllocator = struct {
 
 var global_compact: CompactAllocator = .{};
 
-/// Release idle cached pages from `global_compact` back to the OS.
+/// Release idle cached pages from `global_compact` (no-op in tests).
 pub fn purge() void {
     if (!builtin.is_test) global_compact.purge();
 }
 
-/// Shipped general-purpose allocator: uses `CompactAllocator` in release builds
-/// (eliminating SmpAllocator's per-CPU 64 KiB–1 MiB slab retention) and
-/// `smp_allocator` in unit tests where a non-testing thread-safe allocator is requested.
+/// Shipped GPA: `CompactAllocator` in releases, `smp_allocator` in tests.
 pub const gpa: std.mem.Allocator = if (builtin.is_test) std.heap.smp_allocator else global_compact.allocator();
 
-/// SQLite `sqlite3_mem_methods` callbacks backed by `CompactAllocator` (16-byte
-/// size header for 8-byte+ alignment on all 32-bit and 64-bit targets).
+/// SQLite `sqlite3_mem_methods` over `CompactAllocator` (16 B size header for >=8 B alignment).
 pub const sqlite_mem = struct {
     const header_size = 16;
 
@@ -377,7 +371,7 @@ test "CompactAllocator passes std.heap allocator contract suites" {
     try std.heap.testAllocatorLargeAlignment(alloc);
     try std.heap.testAllocatorAlignedShrink(alloc);
 
-    // Large-block exact-page cache reuses freed block and purge() releases it.
+    // Bucketed large-block cache reuses freed block and purge() releases it.
     compact.purge();
     const big1 = try alloc.alloc(u8, 65536);
     const addr1 = @intFromPtr(big1.ptr);

@@ -23,7 +23,7 @@ Consult installed Zig 0.17.1 sources when picking APIs. Prefer `std.Io` for I/O,
 | JSON | `std.json` |
 | Release archives | `std.zip.Iterator`, `Entry.extractTo`, `Writer.hashed(Crc32)`, checked staging dirs |
 | Request params | `json/params.zig` over stdlib numeric parsers & ASCII helpers |
-| Search, case, hex, Base64 | `std.mem`, `std.ascii`, `std.fmt`, `std.base64` |
+| Search, case, hex, Base64, sort | `std.mem`, `std.ascii`, `std.fmt`, `util/b64.zig` (zero-relocation comptime Base64), `util/sort.zig` (type-erased stable sort) |
 | Test temp dirs & OOM tests | `std.testing.tmpDir`, `checkAllAllocationFailures` |
 | ZIP archive writing | Native `std.zip` structs, `std.compress.flate.Compress`, `std.hash.Crc32`, `std.Io.File.Writer` |
 
@@ -135,13 +135,13 @@ Base32, UUID layout, and CIDR prefix matching remain local. Trusted-client IP co
 
 ### Klippy connection
 
-Frames get one `std.json` parse + depth check on the 64 KiB reader; waiters keep parsed arena, copy into caller allocator, and free it. Method frames dispatch under Core (null methods rejected); handshake ID uses typed envelope. Status updates emit one per-client filtered frame (generic notifications share a prebuilt frame), preserving pins, Core order, and frame write deadlines.
+Frames read through a 16 KiB reader buffer (`readWithHint` avoids growth reallocs). Raw fast paths (`klippy-config`, `printer.objects.subscribe`) scan with 16-byte SIMD `src/json/raw_scan.zig` and forward/filter JSON bytes without building a DOM; other replies get one `std.json` parse + depth check, copying into caller allocator before freeing the parse arena. Method frames dispatch under Core (null methods rejected); handshake ID uses typed envelope. Status updates emit one per-client filtered frame (generic notifications share a prebuilt frame), preserving pins, Core order, and frame write deadlines.
 
 Requests release Core during write+wait; writes use a single 5 s absolute deadline for the full ETX frame. Bridge tears down client sockets on Klippy disconnect without waiting for client close. Remote calls use `Io.Group` + semaphore (16 active, independent of 16-item queue); shutdown cancels/joins group before teardown and drains queues via `getOneUncancelable` (even under cancel/contention or failed worker start).
 
 ### Allocators, threads and SQLite
 
-Entry uses `std.process.Init.gpa` (checked in Debug/ReleaseSafe; `c_allocator` in ReleaseFast/ReleaseSmall via libc); component/request allocators stay explicit. Daemon owns `std.Io.Threaded` on all targets with 1 MiB worker stacks and startup env propagation (tested with real child process).
+Debug/ReleaseSafe entry uses `std.process.Init.gpa` (checked); shipped release builds run `CompactAllocator` (`src/util/alloc.zig`, also wired into SQLite via `SQLITE_CONFIG_MALLOC`, with 4 KiB page buckets <=1024 B and a bounded 64 KiB-step burst cache purged post-startup/handshake); component/request allocators stay explicit. Daemon owns `std.Io.Threaded` on all targets with 1 MiB worker stacks (`64 KiB` `proc_stat`, `512 KiB` startup announcements) and startup env propagation (tested with real child process).
 
 SQLite lazily prepares hot statements (`Query` in `src/store/sqlite_store.zig`) under its op mutex, never caches results, resets on read/OOM, clears table-name bindings promptly, keeps `prepare_v2` schema invalidation, and finalizes before close.
 

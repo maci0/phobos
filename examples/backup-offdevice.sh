@@ -46,8 +46,7 @@ remote_sha256() {
     [[ -n "$out" ]] || return 1
     printf '%s' "$out"
 }
-# sq() puts every path of these commands in single quotes, where the remote shell
-# expands nothing.
+# sq() single-quotes all paths so remote shells expand nothing.
 remote_mkdir() { ssh "${SSH_OPTS[@]}" -- "$remote_host" "mkdir -p -- $(sq "$1")"; }
 remote_mv() { ssh "${SSH_OPTS[@]}" -- "$remote_host" "mv -f -- $(sq "$1") $(sq "$2")"; }
 
@@ -55,8 +54,7 @@ remote_mv() { ssh "${SSH_OPTS[@]}" -- "$remote_host" "mv -f -- $(sq "$1") $(sq "
 api_key=""
 if [[ -n "${PHOBOS_API_KEY_FILE:-}" ]]; then
     [[ -f "$PHOBOS_API_KEY_FILE" ]] || fail "PHOBOS_API_KEY_FILE not found: $PHOBOS_API_KEY_FILE"
-    # Refuse a key file that other local users can read. GNU stat uses -c %a,
-    # BSD/macOS stat -f %Lp.
+    # Refuse group/other-readable key files (GNU `-c %a`, BSD `-f %Lp`).
     if key_mode="$(stat -c %a -- "$PHOBOS_API_KEY_FILE" 2>/dev/null || stat -f %Lp -- "$PHOBOS_API_KEY_FILE" 2>/dev/null)"; then
         case "$key_mode" in
             600|400) ;;
@@ -79,8 +77,7 @@ fi
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=15)
 SCP_OPTS=(-o BatchMode=yes -o ConnectTimeout=15)
 curl_cfg="$(mktemp)" || fail "cannot create temp curl config"
-# Set the trap before the key is written, so that every later exit removes the
-# file with the key.
+# Install trap before writing key so every exit deletes the temp file.
 remote_copy=""
 bundle_dir=""
 cleanup() {
@@ -91,8 +88,7 @@ cleanup() {
 }
 trap cleanup EXIT
 chmod 0600 "$curl_cfg" || fail "cannot restrict $curl_cfg to 0600"
-# In a curl config file (header = "Name: value"), quotes and backslashes in the
-# value need a backslash.
+# Escape backslashes and quotes for curl `-K` `header = "..."`.
 escaped_key="${api_key//\\/\\\\}"
 escaped_key="${escaped_key//\"/\\\"}"
 printf 'header = "X-Api-Key: %s"\n' "$escaped_key" > "$curl_cfg" || fail "cannot write curl config"
@@ -201,8 +197,7 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
       echo "backup-offdevice: warning: $PHOBOS_DATADIR/$bundle_member missing; omitting from files bundle" >&2
     fi
   done
-  # Nothing can recreate config/, which holds moonraker.conf unless --config
-  # names another directory. Fail before the bundle is uploaded.
+  # `config/` holds `moonraker.conf` (unless `--config` names another directory) and cannot be recreated; abort before upload.
   [[ -e "$PHOBOS_DATADIR/config" ]] \
     || fail "files bundle: $PHOBOS_DATADIR/config missing; refusing to ship a bundle without config/ (point PHOBOS_DATADIR at the real datadir, or bundle the --config directory separately)" 
   if [[ -e "$PHOBOS_DATADIR/moonraker.asvc" ]]; then
@@ -342,8 +337,7 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
         fail "PHOBOS_NO_PULLBACK needs an ssh destination (host:path) for the bundle checksum"
         ;;
     esac
-    # The checksum showed that both files are the same, so listing the local one
-    # is enough.
+    # Matching checksum proves remote == local; list local tar.
     bundle_listing="$(tar -tf "$bundle/files-$stamp.tar" 2>/dev/null)" \
       || fail "files bundle is not a readable tar: $bundle_name"
   fi
