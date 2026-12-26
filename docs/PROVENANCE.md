@@ -3997,3 +3997,10 @@ Decision: maintainer, who asked for a cleanup and a minor release. There was no 
 left to merge. The program is the one of v0.14.8 with a new version number. The whole CI had passed on
 the commit before (`950eae8`). Caches and two leftover journal files of a test database were removed
 from the checkout. The printer keeps v0.14.8.
+
+## 2026-12-26: a benchmark that runs on a printer
+
+Decision: maintainer, who asked for current figures in the README and on the website. The program that
+drove the printer in the measurements of 2026-10-23 was never added to the repository.
+`tools/perf_harness/printer_bench.py` replaces it, with the same method and only the Python standard
+library. `klippy_stub.py` can now have a configuration with many macros. The tests of both pass.

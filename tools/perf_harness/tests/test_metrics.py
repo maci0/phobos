@@ -112,6 +112,16 @@ def test_stub_advertises_query_endpoints() -> None:
 
 def test_stub_requires_an_explicit_socket_path() -> None:
     assert klippy_stub.main([]) == 2
+    assert klippy_stub.main(["klippy.sock", "-1"]) == 2
+
+
+def test_stub_can_have_the_configuration_of_a_large_printer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(klippy_stub, "CONFIG", {"config": {}, "settings": {}})
+    klippy_stub.add_macros(145)
+    reply = klippy_stub._handle("objects/query", {"objects": {"configfile": None}})
+    assert 300_000 < len(json.dumps(reply)) < 400_000
 
 
 def test_stub_does_not_replace_existing_paths(

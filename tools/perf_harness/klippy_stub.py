@@ -10,7 +10,10 @@ objects/subscribe. gcode/subscribe_output, register_remote_method, gcode/script
 and everything else get an empty result. It sends no status updates, because the
 benchmarks measure requests and replies.
 
-Usage: uv run --locked python klippy_stub.py .scratch/<run>/klippy.sock
+A number after the socket adds that many macros to the configuration, about
+2.4 KiB of reply each. A printer with many macros has a reply of some 350 KiB.
+
+Usage: uv run --locked python klippy_stub.py .scratch/<run>/klippy.sock [MACROS]
 """
 
 from __future__ import annotations
@@ -44,13 +47,29 @@ OBJECTS = [
 ]
 
 
+CONFIG: dict[str, dict[str, object]] = {
+    "config": {"printer": {"kinematics": "cartesian"}},
+    "settings": {"printer": {"kinematics": "cartesian", "max_velocity": 300.0}},
+}
+
+
+def add_macros(count: int) -> None:
+    """Fill the configuration as Klipper reports it: once as text, once parsed."""
+    lines = (f"G1 X{n} Y{n * 2} F{{speed * 60}} ; step {n}" for n in range(30))
+    gcode = "\n" + "\n".join(lines)
+    for number in range(count):
+        name = f"gcode_macro BENCH_{number}"
+        texts = {"gcode": gcode, "variable_speed": "120", "description": "a move"}
+        CONFIG["config"][name] = texts
+        CONFIG["settings"][name.lower()] = {**texts, "rename_existing": None}
+
+
 def _status_for(name: str) -> dict[str, object]:
     if name == "webhooks":
         return {"state": "ready", "state_message": "Printer is ready"}
     if name == "configfile":
         return {
-            "config": {"printer": {"kinematics": "cartesian"}},
-            "settings": {"printer": {"kinematics": "cartesian", "max_velocity": 300.0}},
+            **CONFIG,
             "save_config_pending": False,
             "warnings": [],
             "save_config_pending_items": {},
@@ -181,13 +200,15 @@ def serve_conn(conn: socket.socket) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 1:
+    if len(argv) not in {1, 2} or not all(text.isdecimal() for text in argv[1:]):
         print(
-            "usage: klippy_stub.py SOCKET (a new path in a directory of your own)",
+            "usage: klippy_stub.py SOCKET [MACROS] "
+            "(a new path in a directory of your own)",
             file=sys.stderr,
         )
         return 2
     path = argv[0]
+    add_macros(int(argv[1]) if argv[1:] else 0)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
         srv.bind(path)
         try:

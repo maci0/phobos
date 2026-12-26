@@ -27,7 +27,8 @@ has the same speed. The VM study contacts no printer.
 | `loadtest.sh` | `loadtest.sh <host:port> <label> [rate] [dur]` sends load to one server and prints a latency report and a histogram. |
 | `compare.sh` | `compare.sh <hostA:portA> <labelA> <hostB:portB> <labelB> [rate] [dur]` sends the same load to two servers, one after the other. |
 | `bench_local.sh` | Builds a ReleaseFast binary of its own, runs both servers with `klippy_stub.py` and writes a report below `.scratch/bench-*/`. |
-| `klippy_stub.py` | Answers the Klipper API protocol with fixed data, so that the latency of Klippy is not part of the measurement. |
+| `klippy_stub.py` | Answers the Klipper API protocol with fixed data, so that the latency of Klippy is not part of the measurement. A number after the socket adds that many macros to its configuration. |
+| `printer_bench.py` | Compares both servers on a printer, one after the other. Needs only Python 3.11 and writes the files that `plot_perf.py` reads. |
 | `profile.sh` | Builds with `-Doptimize=ReleaseFast -Dprofile` (the LTO setting of a release, with symbols and frame pointers), sends load through the stub and draws an on-CPU flamegraph with `perf`, or with bpftrace when `USE_BPFTRACE=1`. |
 | `plot_perf.py` | Draws charts of throughput, p99 latency, process RSS and CPU from a JSON file with measured trials. It writes only to the output directory that you name. |
 
@@ -112,11 +113,26 @@ with `uv run --locked`, so that it gets the matplotlib version of this project.
 
 ## On-printer method
 
-1. Use a printer that is only for tests. Make two copies of the same database and two
-   configurations that are equal in effect. Keep both apart from the live database.
-2. Let the candidate listen on another loopback port and keep the production service
-   running. Do not run a load comparison during a print.
-3. Read `VmRSS` and `Threads` from `/proc/<pid>/status` during the run.
+`printer_bench.py` needs no packages, so it runs with the Python of the Moonraker on the
+printer. The normal server must not run at the same time:
+
+```sh
+/etc/init.d/S90phobos stop
+/root/moonraker-env/bin/python3 printer_bench.py --subscriptions \
+  --phobos ./phobos --python /root/moonraker-env/bin/python3 \
+  --moonraker /root/moonraker-env/moonraker/moonraker.py --klippy /tmp/uds \
+  --make-seed /root/printer_data/database/moonraker-sql.db --out results --work work
+/etc/init.d/S90phobos start
+```
+
+It takes about 14 minutes. Each trial starts a new process on port 7126, with a minimal
+configuration and its own copy of the database. The server runs on CPU 1 and the load on
+CPU 0. The requests only read, except for one database item in the copy. Before each load
+the script checks that the printer is idle with all targets at zero and that 16 MiB of
+memory are free, and stops if not. It refuses port 7125. The files with the results have
+no job names, but the logs can have some.
+
+If you measure another way, keep these rules.
 
 Use the same copied inputs, rates, durations and collectors for each backend. Read the
 user and system CPU ticks of the process before and after each trial and divide them by
