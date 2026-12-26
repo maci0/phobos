@@ -28,9 +28,24 @@ pub const SQLITE_BLOB: c_int = 4;
 /// bind_* destructor: the value outlives the binding, so SQLite need not copy it.
 pub const SQLITE_STATIC: ?*const anyopaque = null;
 
+pub const SQLITE_CONFIG_MALLOC: c_int = 4;
+
+pub const sqlite3_mem_methods = extern struct {
+    xMalloc: *const fn (c_int) callconv(.c) ?*anyopaque,
+    xFree: *const fn (?*anyopaque) callconv(.c) void,
+    xRealloc: *const fn (?*anyopaque, c_int) callconv(.c) ?*anyopaque,
+    xSize: *const fn (?*anyopaque) callconv(.c) c_int,
+    xRoundup: *const fn (c_int) callconv(.c) c_int,
+    xInit: *const fn (?*anyopaque) callconv(.c) c_int,
+    xShutdown: *const fn (?*anyopaque) callconv(.c) void,
+    pAppData: ?*anyopaque = null,
+};
+
+pub extern "c" fn sqlite3_config(op: c_int, ...) c_int;
 pub extern "c" fn sqlite3_initialize() c_int;
 pub extern "c" fn sqlite3_open_v2(filename: [*:0]const u8, ppDb: *?*sqlite3, flags: c_int, zVfs: ?[*:0]const u8) c_int;
 pub extern "c" fn sqlite3_close(db: ?*sqlite3) c_int;
+pub extern "c" fn sqlite3_db_release_memory(db: ?*sqlite3) c_int;
 pub extern "c" fn sqlite3_exec(db: ?*sqlite3, sql: [*:0]const u8, cb: ?*const anyopaque, arg: ?*anyopaque, errmsg: ?*?[*:0]u8) c_int;
 
 pub extern "c" fn sqlite3_prepare_v2(db: ?*sqlite3, zSql: [*]const u8, nByte: c_int, ppStmt: *?*sqlite3_stmt, pzTail: ?*?[*:0]const u8) c_int;

@@ -9,22 +9,44 @@ const sort_strings = @import("util/sort_strings.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 /// Pin production log floor at `.info` (`debug` is dev-only detail; operational
-/// failures log at `warn`+). Explicit so future stdlib default changes cannot leak noise.
-pub const std_options: std.Options = .{ .log_level = .info, .logFn = logFn };
+/// failures log at `warn`+). Release builds disable the segfault handler and its
+/// 256 KiB per-thread `.tbss` signal stack.
+pub const std_options: std.Options = .{
+    .log_level = .info,
+    .logFn = logFn,
+    .enable_segfault_handler = builtin.mode == .debug,
+    .signal_stack_size = if (builtin.mode == .debug) 1 << 18 else null,
+};
 
-/// Startup Io handle for `logFn` timestamps; set once in `main` before spawning workers
-/// (null in unit tests -> omit timestamp).
+/// Startup Io handle for `logFn` timestamps and stderr writes; set once in `main`
+/// before spawning workers (null in unit tests -> omit timestamp).
 var log_io: ?std.Io = null;
+var stderr_mutex: std.Io.Mutex = .init;
 
 pub fn setLogIo(handle: std.Io) void {
     log_io = handle;
+}
+
+/// Write `bytes` to stderr without `std.debug.lockStderr` (which pulls in `std.Progress`'s 18 KiB `.data`).
+fn writeStderrBytes(bytes: []const u8) void {
+    if (log_io) |handle| {
+        stderr_mutex.lockUncancelable(handle);
+        defer stderr_mutex.unlock(handle);
+        std.Io.File.stderr().writeStreamingAll(handle, bytes) catch {};
+        return;
+    }
+    var st: std.Io.Threaded = .init_single_threaded;
+    const handle = st.io();
+    stderr_mutex.lockUncancelable(handle);
+    defer stderr_mutex.unlock(handle);
+    std.Io.File.stderr().writeStreamingAll(handle, bytes) catch {};
 }
 
 /// `std.log` sink escaping control bytes to block log injection (fixed buffer; truncates
 /// instead of allocating). Prefixes ISO-8601 UTC timestamp (`clock.iso8601`) when Io is set
 /// so bare stderr redirects retain timing.
 pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
-    var msg_buf: [4096]u8 = undefined;
+    var msg_buf: [2048]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&msg_buf);
     writer.print(format, args) catch {};
     const msg = writer.buffered();
@@ -32,13 +54,11 @@ pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comp
     var ts_buf: [32]u8 = undefined;
     const timestamp: ?[]const u8 = if (log_io) |handle| clock.iso8601(handle, &ts_buf) else null;
 
-    var err_buf: [64]u8 = undefined;
-    const stderr = std.debug.lockStderr(&err_buf).terminal();
-    defer std.debug.unlockStderr();
-    const w = stderr.writer;
-    writeLogLine(w, level.asText(), if (scope != .default) @tagName(scope) else null, timestamp, msg) catch {};
-    _ = w.writeAll("\n") catch {};
-    _ = w.flush() catch {};
+    var line_buf: [2560]u8 = undefined;
+    var line_w: std.Io.Writer = .fixed(&line_buf);
+    writeLogLine(&line_w, level.asText(), if (scope != .default) @tagName(scope) else null, timestamp, msg) catch {};
+    line_w.writeByte('\n') catch {};
+    writeStderrBytes(line_w.buffered());
 }
 
 /// One log line: `[<timestamp> ]<level>[(<scope>)]: <escaped message>`.
@@ -90,6 +110,10 @@ test "fuzz log line: no raw control byte (except tab) reaches the sink" {
 }
 
 pub const clock = @import("util/clock.zig");
+pub const util_alloc = @import("util/alloc.zig");
+pub const util_sort = @import("util/sort.zig");
+pub const util_cold = @import("util/cold.zig");
+pub const util_b64 = @import("util/b64.zig");
 pub const compat = @import("compat.zig");
 
 pub const datastore = @import("store/datastore.zig");
@@ -197,7 +221,7 @@ pub const test_stress = @import("testutil/test_stress.zig");
 pub const app = @import("app.zig");
 pub const oracle_replay = @import("oracle/replay.zig");
 
-const usage_text =
+const usage_text = util_cold.coldBytes(
     \\phobos: Moonraker-compatible print server
     \\
     \\Usage: phobos [options]
@@ -230,9 +254,9 @@ const usage_text =
     \\
     \\Docs and issues: https://github.com/maci0/phobos
     \\
-;
+);
 
-const usage_hint = "run 'phobos --help' for usage";
+const usage_hint = util_cold.coldBytes("run 'phobos --help' for usage");
 
 const OutputMode = enum { auto, text, json };
 
@@ -565,7 +589,7 @@ fn writeJsonString(w: *std.Io.Writer, bytes: []const u8) std.Io.Writer.Error!voi
 
 /// Render failure `f` to stderr (text message+hint via `writeEscaped` to block newline
 /// injection, or single-line CLI Spec JSON error envelope).
-fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.Error!void {
+noinline fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.Error!void {
     switch (mode) {
         .auto, .text => {
             try w.print("phobos: error: {s}", .{f.message});
@@ -619,19 +643,18 @@ fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.E
 }
 
 /// Report `f` on stderr and exit with its kind's code.
-fn fail(mode: OutputMode, f: Failure) noreturn {
-    var buf: [512]u8 = undefined;
-    const stderr = std.debug.lockStderr(&buf);
+noinline fn fail(mode: OutputMode, f: Failure) noreturn {
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
     // The process exits next; a failed stderr write has nowhere to be reported.
-    writeFailure(&stderr.file_writer.interface, mode, f) catch {};
-    stderr.file_writer.interface.flush() catch {};
-    std.debug.unlockStderr();
+    writeFailure(&w, mode, f) catch {};
+    writeStderrBytes(w.buffered());
     std.process.exit(f.kind.exitCode());
 }
 
 /// Report config load failure naming the resolved file (`<dir>/config/moonraker.conf` for `-d`).
 /// Process exits immediately, so joined path is intentionally leaked.
-fn configLoadFail(mode: OutputMode, alloc: std.mem.Allocator, config_path: ?[]const u8, data_path: ?[]const u8, err: anyerror, reason: ?[]const u8) noreturn {
+noinline fn configLoadFail(mode: OutputMode, alloc: std.mem.Allocator, config_path: ?[]const u8, data_path: ?[]const u8, err: anyerror, reason: ?[]const u8) noreturn {
     const subject = config_path orelse if (data_path) |path| std.Io.Dir.path.join(alloc, &.{ path, "config", "moonraker.conf" }) catch path else null;
     // Name the ephemeral-store refusal directly: a parse-generic message
     // would send the operator hunting for a syntax error that is not there.
@@ -695,22 +718,36 @@ fn specCmds() [4]SpecCmd {
     };
 }
 
-fn renderSchema(alloc: std.mem.Allocator, filter: []const u8) ![]u8 {
-    var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(alloc);
-    try list.appendSlice(alloc, "{\"clispec\":\"0.3\",\"name\":\"phobos\",\"version\":\"");
-    try list.appendSlice(alloc, build_options.phobos_version);
-    try list.appendSlice(alloc, "\",\"description\":\"Moonraker-compatible print server.\",\"output\":{\"tty\":\"text\",\"piped\":\"text\"},\"global_args\":[{\"name\":\"--output\",\"short\":\"-o\",\"type\":\"string\",\"required\":false,\"description\":\"auto, text, or json. auto stays text when piped.\",\"default\":\"auto\",\"enum\":[\"auto\",\"text\",\"json\"]},{\"name\":\"--compat\",\"type\":\"string\",\"required\":false,\"description\":\"Select Moonraker or Forge-X behavior.\",\"default\":\"moonraker\",\"enum\":[\"moonraker\",\"forge-x\"]}],\"commands\":[");
-    var count: usize = 0;
-    for (specCmds()) |cmd| {
-        if (!schemaSelected(cmd.name, filter)) continue;
-        if (count != 0) try list.append(alloc, ',');
-        try list.print(alloc, "{{\"name\":\"{s}\",\"description\":\"{s}\",\"effects\":\"{s}\",{s}}}", .{ cmd.name, cmd.description, cmd.effects, cmd.body });
-        count += 1;
-    }
-    if (count == 0) return error.UnknownPath;
-    try list.appendSlice(alloc, "],\"errors\":[{\"kind\":\"usage\",\"exit_code\":2,\"retryable\":false,\"description\":\"The arguments are not valid.\"},{\"kind\":\"failure\",\"exit_code\":1,\"retryable\":true,\"description\":\"The command failed. For serve, the server failed to start.\"}]}\n");
-    return list.toOwnedSlice(alloc);
+/// Build one CLI Spec document at comptime (placed in `.rodata.cold`, zero runtime formatting).
+fn comptimeSchemaDoc(comptime filter: []const u8) []const u8 {
+    const doc = comptime blk: {
+        var out: []const u8 = "{\"clispec\":\"0.3\",\"name\":\"phobos\",\"version\":\"" ++
+            build_options.phobos_version ++
+            "\",\"description\":\"Moonraker-compatible print server.\",\"output\":{\"tty\":\"text\",\"piped\":\"text\"},\"global_args\":[{\"name\":\"--output\",\"short\":\"-o\",\"type\":\"string\",\"required\":false,\"description\":\"auto, text, or json. auto stays text when piped.\",\"default\":\"auto\",\"enum\":[\"auto\",\"text\",\"json\"]},{\"name\":\"--compat\",\"type\":\"string\",\"required\":false,\"description\":\"Select Moonraker or Forge-X behavior.\",\"default\":\"moonraker\",\"enum\":[\"moonraker\",\"forge-x\"]}],\"commands\":[";
+        var count: usize = 0;
+        for (specCmds()) |cmd| {
+            if (!schemaSelected(cmd.name, filter)) continue;
+            if (count != 0) out = out ++ ",";
+            out = out ++ "{\"name\":\"" ++ cmd.name ++ "\",\"description\":\"" ++ cmd.description ++ "\",\"effects\":\"" ++ cmd.effects ++ "\"," ++ cmd.body ++ "}";
+            count += 1;
+        }
+        out = out ++ "],\"errors\":[{\"kind\":\"usage\",\"exit_code\":2,\"retryable\":false,\"description\":\"The arguments are not valid.\"},{\"kind\":\"failure\",\"exit_code\":1,\"retryable\":true,\"description\":\"The command failed. For serve, the server failed to start.\"}]}\n";
+        break :blk out;
+    };
+    return util_cold.coldBytes(doc);
+}
+
+fn schemaDocSlice(filter: []const u8) error{UnknownPath}![]const u8 {
+    if (filter.len == 0) return comptimeSchemaDoc("");
+    if (std.mem.eql(u8, filter, "schema")) return comptimeSchemaDoc("schema");
+    if (std.mem.eql(u8, filter, "version")) return comptimeSchemaDoc("version");
+    if (std.mem.eql(u8, filter, "dump-api")) return comptimeSchemaDoc("dump-api");
+    if (std.mem.eql(u8, filter, "serve")) return comptimeSchemaDoc("serve");
+    return error.UnknownPath;
+}
+
+noinline fn renderSchema(alloc: std.mem.Allocator, filter: []const u8) ![]u8 {
+    return alloc.dupe(u8, try schemaDocSlice(filter));
 }
 
 /// Write to stdout with a small bounded buffer. Used for --help/--version so
@@ -740,12 +777,19 @@ fn writeOutput(file: std.Io.File, aio: std.Io, bytes: []const u8) !void {
     try sw.interface.flush();
 }
 
-pub fn main(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+pub fn main(minimal: std.process.Init.Minimal) !void {
+    var debug_gpa: std.heap.SafeAllocator = .init(std.heap.c_allocator, .{});
+    defer if (builtin.mode == .debug) {
+        _ = debug_gpa.deinit();
+    };
+    const alloc = if (builtin.mode == .debug) debug_gpa.allocator() else util_alloc.gpa;
+    var arg_arena = std.heap.ArenaAllocator.init(alloc);
+    defer arg_arena.deinit();
+    const args = try minimal.args.toSlice(arg_arena.allocator());
     const parsed = parseArgs(args[@min(args.len, 1)..]);
     if (parsed.failure) |f| fail(parsed.cli.output, f);
     restart_argv = args;
-    run(init, &parsed.cli) catch |err| {
+    run(alloc, minimal.environ, &parsed.cli) catch |err| {
         // Exit 0 silently on closed stdout pipe (EPIPE) for one-shot commands.
         if (isBrokenPipeExit(cliMode(parsed.cli), stdoutIsPipe(), err)) std.process.exit(0);
         // One-shot modes never started a server, so "the server stopped"
@@ -810,9 +854,8 @@ fn startObserver(files: *file_manager.FileCtx) !void {
     };
 }
 
-fn run(init: std.process.Init, cli: *const Cli) !void {
-    const alloc = init.gpa;
-    var threaded = listener.initThreaded(alloc, init.minimal.environ);
+fn run(alloc: std.mem.Allocator, environ: std.process.Environ, cli: *const Cli) !void {
+    var threaded = listener.initThreaded(alloc, environ);
     setLogIo(threaded.io());
     defer threaded.deinit();
     const aio = threaded.io();
@@ -825,16 +868,14 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
         };
     }
     if (cli.schema) {
-        const doc = renderSchema(alloc, cli.schemaFilter()) catch |err| switch (err) {
-            error.UnknownPath => fail(cli.output, .{ .kind = .usage, .message = "unknown command path", .subject = cli.schemaFilter(), .suggestion = suggestName(cli.schemaFilter(), &known_schema_commands), .hint = "run 'phobos schema' to list commands" }),
-            else => return err,
-        };
-        defer alloc.free(doc);
+        const doc = schemaDocSlice(cli.schemaFilter()) catch fail(cli.output, .{ .kind = .usage, .message = "unknown command path", .subject = cli.schemaFilter(), .suggestion = suggestName(cli.schemaFilter(), &known_schema_commands), .hint = "run 'phobos schema' to list commands" });
         return writeStdout(aio, doc);
     }
 
     const data_path = cli.data_path;
-    if (cli.dump_api) return dumpApi(alloc, aio, data_path, init.environ_map.get("TMPDIR"), cli.compatibility);
+    const tmpdir: ?[]const u8 = if (builtin.os.tag == .windows) null else environ.getPosix("TMPDIR");
+    const home_dir: ?[]const u8 = if (builtin.os.tag == .windows) null else environ.getPosix("HOME");
+    if (cli.dump_api) return dumpApi(alloc, aio, data_path, tmpdir, cli.compatibility);
 
     var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| {
         const reason = error_text.take(err);
@@ -844,12 +885,14 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     std.log.info("bind host='{s}' port={d} version={s} mode={s}", .{ startup.host, startup.port, build_options.phobos_version, currentOptimizeModeName() });
     std.log.info("datastore backend={s} path={s}", .{ @tagName(startup.backend), startup.db_path orelse "(data path)" });
     if (data_path) |dp| std.log.info("data path={s}", .{dp});
-    var server_app = startup.createApp(aio, data_path, init.environ_map.get("HOME"), init.environ_map.get("TMPDIR"), cli.compatibility) catch |err| {
+    const server_app = alloc.create(app.App) catch return error.OutOfMemory;
+    defer alloc.destroy(server_app);
+    server_app.* = startup.createApp(aio, data_path, home_dir, tmpdir, cli.compatibility) catch |err| {
         const reason = error_text.take(err) orelse return err;
         configLoadFail(cli.output, alloc, cli.config_path, data_path, err, reason.text);
     };
     defer server_app.deinit(aio);
-    try server_app.update_ctx.setGitEnvironment(init.environ_map);
+    try server_app.update_ctx.setGitEnvironmentFromEnviron(environ);
 
     var srv = server_app.httpServer(aio);
     try server_app.analysis_ctx.start(aio, startup.host, startup.port);
@@ -870,10 +913,6 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     try startObserver(server_app.file_ctx);
     try server_app.announcements_ctx.startWorkers();
     try server_app.update_ctx.startWorkers();
-    // Moonraker fetches announcements at startup; the refresh worker first
-    // waits its interval. Fetch in the background so the listener starts now.
-    var startup_announcements = try aio.concurrent(refreshAnnouncements, .{ &server_app, aio });
-    defer startup_announcements.cancel(aio);
 
     var tcp_listener = listener.Listener.bind(aio, startup.host, startup.port) catch |err| fail(cli.output, .{
         .kind = .failure,
@@ -884,13 +923,24 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     });
     defer tcp_listener.deinit(aio);
 
+    // Moonraker fetches announcements at startup; run on a short-lived thread
+    // (exits and unmaps its TLS stack) rather than growing `Threaded`'s pool.
+    const startup_announcements_thread: ?std.Thread = if (server_app.announcements_ctx.moonlight_enabled or server_app.announcements_ctx.dev_mode)
+        std.Thread.spawn(.{ .stack_size = 512 * 1024 }, refreshAnnouncements, .{ server_app, aio }) catch |err| blk: {
+            std.log.warn("startup announcements thread spawn failed: {s}", .{@errorName(err)});
+            break :blk null;
+        }
+    else
+        null;
+    defer if (startup_announcements_thread) |th| th.join();
+
     std.log.info("listening on http://{s}:{d}", .{ startup.host, startup.port });
     stopAcceptingOnTerm(tcp_listener.server.socket.handle);
     // Log any unlogged accept-loop/reap error with bind address instead of bare stack dump.
     tcp_listener.reserve_handler = http_transport.reserveHandler;
     tcp_listener.on_stop = http_transport.onStop;
-    term_app = &server_app;
-    server_app.core.run(aio, setRestart, .{&server_app});
+    term_app = server_app;
+    server_app.core.run(aio, setRestart, .{server_app});
     tcp_listener.on_overdue = exitOverdue;
     // After the TCP port, which a second daemon on this data path cannot bind.
     var local_listener = if (data_path) |path| openLocalSocket(aio, path) else null;
@@ -931,7 +981,7 @@ var term_app: *app.App = undefined;
 
 /// Record active job under Core and exit without joining workers (may wait on network timeouts).
 /// `server.restart` exec-replaces in place keeping PID (all non-stdio FDs close-on-exec); SIGTERM wins.
-fn exitAfterStop() noreturn {
+noinline fn exitAfterStop() noreturn {
     const io = term_app.machine_ctx.clock_io;
     term_app.core.lock(io);
     term_app.recordExitLocked();
@@ -990,8 +1040,8 @@ fn stopAcceptingOnTerm(socket: std.posix.fd_t) void {
 
 /// Fetch every announcement feed once, under Core like the refresh worker.
 /// A failed fetch is logged; the worker retries on its interval.
-fn refreshAnnouncements(server_app: *app.App, aio: std.Io) void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+noinline fn refreshAnnouncements(server_app: *app.App, aio: std.Io) void {
+    var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
     defer arena.deinit();
     _ = server_app.core.run(aio, announcements.handleUpdate, .{ @as(*anyopaque, server_app.announcements_ctx), std.json.Value.null, arena.allocator() }) catch |err|
         std.log.warn("startup announcements refresh failed: {s}", .{@errorName(err)});
@@ -1072,7 +1122,7 @@ pub fn extractBindAddr(cfg: *const config.ConfigParser, default_host: []const u8
 
 /// Print sorted deterministic JSON API surface (`endpoints`, `jsonrpc_methods`, `notifications`,
 /// `router_routes`). Binds no sockets; uses in-memory DB (removes temp datadir unless `-d` given).
-pub fn dumpApi(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]const u8, tmpdir: ?[]const u8, profile: compat.Profile) !void {
+pub noinline fn dumpApi(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]const u8, tmpdir: ?[]const u8, profile: compat.Profile) !void {
     const out = try buildDumpApiJson(alloc, aio, data_path, tmpdir, profile);
     defer alloc.free(out);
     try writeStdout(aio, out);
@@ -1149,7 +1199,7 @@ pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]con
     const routes = try alloc.dupe(registry.Route, server_app.reg.routes.items);
     defer alloc.free(routes);
     // The sort is stable: the first registered route of a path supplies its flags.
-    std.mem.sort(registry.Route, routes, {}, routePathLessThan);
+    util_sort.stable(registry.Route, routes, {}, routePathLessThan);
 
     var method_names: std.ArrayList([]const u8) = .empty;
     defer method_names.deinit(alloc);
@@ -1177,7 +1227,7 @@ pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]con
         var verb_buf: [std.enums.values(registry.RequestType).len]registry.RequestType = undefined;
         var verbs: std.ArrayList(registry.RequestType) = .initBuffer(&verb_buf);
         while (rest.len > 0 and std.mem.eql(u8, rest[0].path, first.path)) : (rest = rest[1..]) verbs.appendAssumeCapacity(rest[0].method);
-        std.mem.sort(registry.RequestType, verbs.items, {}, verbLessThan);
+        util_sort.stable(registry.RequestType, verbs.items, {}, verbLessThan);
         var name_buf: [registry.max_method_name]u8 = undefined;
         const name: []const u8 = if (verbs.items.len > 1) "" else registry.deriveMethodName(&name_buf, first.path, first.method, false) catch "";
         try w.write(.{

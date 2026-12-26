@@ -23,6 +23,7 @@
 //! Moonraker's `version_info` shape (unknown/default fields when no live state).
 
 const std = @import("std");
+const util_alloc = @import("../util/alloc.zig");
 const webreq = @import("../json/params.zig");
 const error_text = @import("../util/error_text.zig");
 const python_repr = @import("../util/python_repr.zig");
@@ -224,6 +225,22 @@ pub const UpdateCtx = struct {
         self.git_environment = copy;
     }
 
+    pub fn setGitEnvironmentFromEnviron(self: *UpdateCtx, environ: std.process.Environ) !void {
+        var copy = try environ.createMap(self.gpa);
+        errdefer copy.deinit();
+        var i: usize = 0;
+        while (i < copy.count()) {
+            const key = copy.keys()[i];
+            if (std.mem.startsWith(u8, key, "GIT_")) {
+                _ = copy.swapRemove(key);
+            } else {
+                i += 1;
+            }
+        }
+        if (self.git_environment) |*previous| previous.deinit();
+        self.git_environment = copy;
+    }
+
     pub fn gitEnvironment(self: *const UpdateCtx) ?*const std.process.Environ.Map {
         return if (self.git_environment) |*environment| environment else null;
     }
@@ -400,7 +417,7 @@ fn autoRefreshThread(ctx: *UpdateCtx) void {
             continue;
         };
         if (!bus.core.run(io, UpdateCtx.tickAutoRefresh, .{ ctx, hour })) continue;
-        var request_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var request_arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer request_arena.deinit();
         _ = refreshSources(ctx, .null, request_arena.allocator(), true) catch |err|
             std.log.warn("automatic update refresh failed: {}", .{err});

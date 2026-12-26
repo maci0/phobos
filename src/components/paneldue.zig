@@ -1,6 +1,7 @@
 //! PanelDue serial protocol, command queues and Repetier-compatible responses.
 //! Reference: vendor/moonraker/moonraker/components/paneldue.py.
 const std = @import("std");
+const util_sort = @import("../util/sort.zig");
 const bounded = @import("../util/bounded.zig");
 
 pub const ParseError = error{InvalidChecksum};
@@ -127,6 +128,23 @@ pub const PanelDue = struct {
     message: Text(1024) = .{},
     last_message: Text(1024) = .{},
     last_response: Text(max_line) = .{},
+
+    /// Initialize `PanelDue` in place without referencing a 20 KiB static default
+    /// template in `.data.rel.ro` (which static PIE would otherwise dirty at startup).
+    pub noinline fn initInPlace(self: *PanelDue) void {
+        @memset(std.mem.asBytes(self), 0);
+        self.baud = 57600;
+        self.machine_name = "Klipper";
+        self.non_trivial_keys = "Klipper state";
+        self.request_timeout = .fromSeconds(20);
+        self.confirmed_gcode = "";
+        self.stopping = .init(false);
+        self.output = .init(&.{});
+        self.gcodes = .init(&.{});
+        self.last_status = 'O';
+        self.speed_factor = 1;
+        self.extrude_factor = 1;
+    }
 
     /// Config strings borrow cfg, which must outlive this component.
     /// Read `[paneldue]`. After an error `start` does nothing.
@@ -271,8 +289,9 @@ pub const PanelDue = struct {
         self.emergency_stop = false;
         try self.processLine(line);
         if (self.emergency_stop or self.part_count == 0) return;
-        var storage: [scratch_size]u8 = undefined;
-        var fixed = std.heap.FixedBufferAllocator.init(&storage);
+        const storage = try self.gpa.alloc(u8, scratch_size);
+        defer self.gpa.free(storage);
+        var fixed = std.heap.FixedBufferAllocator.init(storage);
         const a = fixed.allocator();
         const cmd = self.parts[0];
         const args = self.parts[1..self.part_count];
@@ -610,7 +629,7 @@ pub const PanelDue = struct {
                 }
                 try entries.append(.{ .string = if (kind == .directory) try a.print("*{s}", .{entry.name}) else try a.dupe(u8, entry.name) });
             }
-            std.mem.sort(Value, entries.items, {}, struct {
+            util_sort.stable(Value, entries.items, {}, struct {
                 fn less(_: void, left: Value, right: Value) bool {
                     return std.mem.lessThan(u8, left.string, right.string);
                 }
@@ -770,7 +789,7 @@ pub const PanelDue = struct {
                 self.heater_count += 1;
                 if (extruder) self.extruder_count += 1;
             }
-            std.mem.sort(Heater, self.heaters[0..self.heater_count], {}, struct {
+            util_sort.stable(Heater, self.heaters[0..self.heater_count], {}, struct {
                 fn less(_: void, left: Heater, right: Heater) bool {
                     const lbed = std.mem.eql(u8, left.name.slice(), "heater_bed");
                     const rbed = std.mem.eql(u8, right.name.slice(), "heater_bed");

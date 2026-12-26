@@ -12,6 +12,7 @@
 //! `wordwrap`, `batch`, `groupby`).
 
 const std = @import("std");
+const util_sort = @import("../util/sort.zig");
 const confighelper = @import("../config/confighelper.zig");
 const jv = @import("../json/value.zig");
 const unicode_case = @import("../util/unicode_case.zig");
@@ -37,7 +38,7 @@ pub const Native = struct {
     dict: []const u8 = "",
 };
 
-/// Temporary render storage stays on the bounded handler stack.
+/// Bounded temporary render storage (heap-allocated to keep handler stacks tiny).
 const max_render_bytes = 64 * 1024;
 /// Counts executed nodes, loop iterations and expression operands per render.
 const max_render_steps = 10_000;
@@ -67,15 +68,17 @@ pub const Template = struct {
     /// does. Evaluation and output are bounded. Variables are borrowed and stay
     /// as they are, but a native `__setitem__` replaces entries of its object.
     pub fn renderText(self: *const Template, alloc: std.mem.Allocator, vars: std.json.ObjectMap, native: ?Native) RenderError![]const u8 {
-        var storage: [max_render_bytes]u8 = undefined;
-        var bounded = std.heap.FixedBufferAllocator.init(&storage);
+        const storage = try alloc.alloc(u8, max_render_bytes);
+        defer alloc.free(storage);
+        var bounded = std.heap.FixedBufferAllocator.init(storage);
         const scratch = bounded.allocator();
         var scope: Scope = .{};
         var ctx = Ctx{ .arena = scratch, .scope = &scope, .out = null, .native = native, .dict = if (native) |n| vars.get(n.dict) orelse .null else .null };
         var it = vars.iterator();
         while (it.next()) |entry| try scope.vars.put(scratch, entry.key_ptr.*, entry.value_ptr.*);
-        var output: [max_render_bytes]u8 = undefined;
-        var writer: std.Io.Writer = .fixed(&output);
+        const output = try alloc.alloc(u8, max_render_bytes);
+        defer alloc.free(output);
+        var writer: std.Io.Writer = .fixed(output);
         try exec(&ctx, self.nodes, &writer);
         return alloc.dupe(u8, unicode_case.trim(writer.buffered()));
     }
@@ -85,8 +88,9 @@ pub const Template = struct {
     /// `arena`; temporary evaluation uses at most `max_render_bytes` and
     /// `max_render_steps`.
     pub fn render(self: *const Template, arena: std.mem.Allocator, payload: []const u8, out: *std.json.ObjectMap) RenderError!void {
-        var storage: [max_render_bytes]u8 = undefined;
-        var bounded = std.heap.FixedBufferAllocator.init(&storage);
+        const storage = try arena.alloc(u8, max_render_bytes);
+        defer arena.free(storage);
+        var bounded = std.heap.FixedBufferAllocator.init(storage);
         const scratch = bounded.allocator();
         var results: std.json.ObjectMap = .empty;
         var scope: Scope = .{};
@@ -1370,7 +1374,7 @@ const Keyed = struct {
     /// Equal items keep their order, also in reverse, as in Python.
     fn sort(arena: std.mem.Allocator, entries: []Keyed, reverse: ?Value) RenderError!Value {
         var order: Order = .{ .before = if (reverse != null and truthy(reverse.?)) .gt else .lt };
-        std.mem.sort(Keyed, entries, &order, Order.lessThan);
+        util_sort.stable(Keyed, entries, &order, Order.lessThan);
         if (order.failed) return error.EvalError;
         const items = try arena.alloc(Value, entries.len);
         for (items, entries) |*item, entry| item.* = entry.item;

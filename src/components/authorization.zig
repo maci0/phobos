@@ -22,6 +22,7 @@
 //! visible only after persistence succeeds.
 
 const std = @import("std");
+const util_alloc = @import("../util/alloc.zig");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const error_text = @import("../util/error_text.zig");
@@ -36,7 +37,8 @@ const Registry = registry.Registry;
 const DataStore = ds.DataStore;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const Ed25519 = std.crypto.sign.Ed25519;
-const b64url = std.base64.url_safe_no_pad;
+const util_b64 = @import("../util/b64.zig");
+const b64url = util_b64.url_safe_no_pad;
 const IpAddress = std.Io.net.IpAddress;
 
 /// Parse an IP string (no port) into an `IpAddress`. Mirrors Python's
@@ -232,14 +234,14 @@ pub fn generateJwt(
 }
 
 fn b64urlEncodeAlloc(alloc: std.mem.Allocator, data: []const u8) ![]const u8 {
-    const out = try alloc.alloc(u8, b64url.Encoder.calcSize(data.len));
-    return b64url.Encoder.encode(out, data);
+    const out = try alloc.alloc(u8, b64url.calcSize(data.len));
+    return b64url.encode(out, data);
 }
 
 fn b64urlDecodeAlloc(alloc: std.mem.Allocator, data: []const u8) ![]u8 {
-    const n = b64url.Decoder.calcSizeForSlice(data) catch return error.Malformed;
+    const n = b64url.calcSizeForSlice(data) catch return error.Malformed;
     const out = try alloc.alloc(u8, n);
-    b64url.Decoder.decode(out, data) catch return error.Malformed;
+    b64url.decode(out, data) catch return error.Malformed;
     return out;
 }
 
@@ -571,7 +573,7 @@ fn reverseName(io: std.Io, ip: IpAddress, buf: []u8) ![]const u8 {
     var text: [80]u8 = undefined;
     const addr = try std.mem.print(&text, "{f}", .{ip});
     const host = if (ip == .ip4) addr[0 .. addr.len - 2] else addr[1 .. addr.len - 3];
-    const a = std.heap.smp_allocator;
+    const a = util_alloc.gpa;
     const deadline: std.Io.Timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) }) };
     const res = try @import("../util/process.zig").run(a, io, .{ .argv = &.{ "getent", "hosts", host }, .stdout_limit = .limited(4096), .stderr_limit = .limited(512), .timeout = deadline });
     defer a.free(res.stdout);
@@ -1316,7 +1318,7 @@ fn issueTokens(
     if (u.jwk_id.len == 0) {
         var rnd: [32]u8 = undefined;
         try c.io.randomSecure(&rnd);
-        u.jwk_id = b64url.Encoder.encode(&jwk_id_buf, &rnd);
+        u.jwk_id = b64url.encode(&jwk_id_buf, &rnd);
         persist = true;
     }
 
@@ -3772,9 +3774,9 @@ test "fuzz jwtKid: crafted headers yield only the encoded kid or null" {
                 hdr[prefix.len + hex_len] = '"';
                 hdr[prefix.len + hex_len + 1] = '}';
                 const header_json = hdr[0 .. prefix.len + hex_len + 2];
-                const enc_len = b64url.Encoder.calcSize(header_json.len);
+                const enc_len = b64url.calcSize(header_json.len);
                 if (enc_len + 2 > token_buf.len) return;
-                _ = b64url.Encoder.encode(token_buf[0..enc_len], header_json);
+                _ = b64url.encode(token_buf[0..enc_len], header_json);
                 token_buf[enc_len] = '.';
                 token_buf[enc_len + 1] = 'x';
                 token = token_buf[0 .. enc_len + 2];

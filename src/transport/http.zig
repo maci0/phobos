@@ -15,6 +15,7 @@ const turn = @import("../server/turn.zig");
 const jv = @import("../json/value.zig");
 const connections = @import("../server/connections.zig");
 const ws = @import("ws.zig");
+const util_alloc = @import("../util/alloc.zig");
 const welcome = @import("welcome.zig");
 const authz = @import("../components/authorization.zig");
 const file_manager = @import("../components/file_manager.zig");
@@ -657,15 +658,15 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
     var sbuf: [16 * 1024]u8 = undefined;
     var read_deadline: SocketDeadline = .{ .base_io = io, .timeout = .none };
     var s_r = stream.reader(read_deadline.io(), &sbuf);
-    var wbuf: [8 * 1024]u8 = undefined;
+    var wbuf: [4 * 1024]u8 = undefined;
     var s_w = stream.writer(io, &wbuf);
 
     var http_server = std.http.Server.init(&s_r.interface, &s_w.interface);
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
     defer arena.deinit();
 
     while (!srv.stopping.load(.acquire)) {
-        _ = arena.reset(.{ .retain_with_limit = 64 * 1024 });
+        _ = arena.reset(.{ .retain_with_limit = 16 * 1024 });
         read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = if (reserved) srv.reserve_timeout else srv.http_header_timeout, .clock = .awake }) };
         var req = http_server.receiveHead() catch |err| {
             // A connection that ends between requests (peer close, or the
@@ -880,7 +881,7 @@ fn refuseRequest(io: Io, req: *std.http.Server.Request, alloc: std.mem.Allocator
 
 /// Answer a request that cannot be parsed safely. The caller closes the
 /// connection: its remaining bytes have no known framing.
-fn refuseHead(w: *std.Io.Writer, status: std.http.Status) void {
+noinline fn refuseHead(w: *std.Io.Writer, status: std.http.Status) void {
     w.print("HTTP/1.1 {d} {s}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", .{ @backingInt(status), status.phrase() orelse "" }) catch return;
     w.flush() catch return;
 }
@@ -932,7 +933,7 @@ fn headUnambiguous(head: []const u8) bool {
 
 /// Access log matching Moonraker `PrimaryRouter.log_request`: 200/204/206/304 silent,
 /// <400 info, >=400 warn (control bytes escaped by log sink; WS upgrades logged separately).
-fn logAccess(status: std.http.Status, method: std.http.Method, target: []const u8, creds: HttpCreds, user: ?[]const u8, started_ns: u64, io: Io) void {
+noinline fn logAccess(status: std.http.Status, method: std.http.Method, target: []const u8, creds: HttpCreds, user: ?[]const u8, started_ns: u64, io: Io) void {
     switch (status) {
         .ok, .no_content, .partial_content, .not_modified => return,
         else => {},
@@ -1485,7 +1486,7 @@ fn requestScheme(creds: HttpCreds, use_xheaders: bool) []const u8 {
 }
 
 /// Stream file in 64 KB chunks (constant RAM). Supports single `Range` (206/416) and `If-Modified-Since` (304); 404 if missing.
-fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_manager.Resolved, creds: HttpCreds, alloc: std.mem.Allocator, headers: []const std.http.Header) !std.http.Status {
+noinline fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_manager.Resolved, creds: HttpCreds, alloc: std.mem.Allocator, headers: []const std.http.Header) !std.http.Status {
     const f = file_request.openFile(io, alloc) catch |err| {
         if (err == error.Forbidden) return sendError(req, alloc, headers, .forbidden, "Forbidden");
         if (err != error.FileNotFound and err != error.NotFound and err != error.NotDir) {
@@ -1550,7 +1551,7 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
     return status;
 }
 
-fn sendError(req: *std.http.Server.Request, alloc: std.mem.Allocator, headers: []const std.http.Header, status: std.http.Status, message: []const u8) !std.http.Status {
+noinline fn sendError(req: *std.http.Server.Request, alloc: std.mem.Allocator, headers: []const std.http.Header, status: std.http.Status, message: []const u8) !std.http.Status {
     try req.respond(try errorBody(alloc, @backingInt(status), message), .{ .status = status, .extra_headers = headers });
     return status;
 }
@@ -1800,7 +1801,7 @@ const max_preamble_bytes = 16 * 1024;
 
 /// Read the full request body into `alloc`, answering `Expect: 100-continue`.
 /// Returns an empty slice when there is no body.
-fn readBody(req: *std.http.Server.Request, alloc: std.mem.Allocator) ![]const u8 {
+noinline fn readBody(req: *std.http.Server.Request, alloc: std.mem.Allocator) ![]const u8 {
     if (req.head.transfer_encoding == .none and (req.head.content_length orelse 0) == 0) return &.{};
     var rbuf: [16 * 1024]u8 = undefined;
     const reader = req.readerExpectContinue(&rbuf) catch |err| switch (err) {
@@ -1962,7 +1963,7 @@ fn streamPart(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8, max: usi
 }
 
 /// Stream multipart/form-data upload to disk in constant memory (fields may precede/follow file; caller auths + responds).
-fn handleUploadStreaming(
+noinline fn handleUploadStreaming(
     srv: *Server,
     fctx: *file_manager.FileCtx,
     req: *std.http.Server.Request,

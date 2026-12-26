@@ -11,6 +11,7 @@
 //! 1 s sampler appends history and emits `notify_sensor_update` on change.
 
 const std = @import("std");
+const util_alloc = @import("../util/alloc.zig");
 const sort_strings = @import("../util/sort_strings.zig");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
@@ -322,7 +323,7 @@ pub const SensorCtx = struct {
         const io = self.io.?;
         while (!sleep.untilStopped(io, .fromSeconds(1), &self.sampler_stop)) {
             if (!self.needs_tick.load(.acquire)) continue;
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             self.bus.?.core.run(io, sampleSensors, .{ self, arena.allocator() });
         }

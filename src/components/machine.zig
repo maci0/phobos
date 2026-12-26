@@ -15,6 +15,7 @@
 //! garbage); unavailable systemd/dbus/RPi fields return Moonraker defaults.
 
 const std = @import("std");
+const util_sort = @import("../util/sort.zig");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
@@ -362,7 +363,7 @@ pub const MachineCtx = struct {
         // Start the periodic proc_stat emission if a bus is wired.
         if (self.bus != null and !self.no_proc_stat_timer and self.proc_stat_thread == null) {
             self.proc_stat_stop.reset();
-            self.proc_stat_thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, procStatTimerThread, .{self}) catch |err| {
+            self.proc_stat_thread = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, procStatTimerThread, .{self}) catch |err| {
                 std.log.warn("machine proc_stat worker spawn failed: {s}", .{@errorName(err)});
                 return err;
             };
@@ -2554,7 +2555,7 @@ fn enumVideo(io: std.Io, alloc: std.mem.Allocator, v4l2: *std.json.Array, libcam
         try dev.put(alloc, "modes", .{ .array = modes });
         try found.append(alloc, .{ .name = name, .dev = .{ .object = dev } });
     }
-    std.mem.sort(VideoEntry, found.items, {}, VideoEntry.lessThan);
+    util_sort.stable(VideoEntry, found.items, {}, VideoEntry.lessThan);
     for (found.items) |e| try v4l2.append(e.dev);
 }
 
@@ -2942,7 +2943,7 @@ test "video entries sort by device index, then name" {
         .{ .name = "v4l-subdev0", .dev = .null },
         .{ .name = "video0", .dev = .null },
     };
-    std.mem.sort(VideoEntry, &entries, {}, VideoEntry.lessThan);
+    util_sort.stable(VideoEntry, &entries, {}, VideoEntry.lessThan);
     for ([_][]const u8{ "v4l-subdev0", "video0", "video2", "video10" }, entries) |want, got| {
         try testing.expectEqualStrings(want, got.name);
     }

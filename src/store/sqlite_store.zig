@@ -4,13 +4,35 @@
 //! Dotted-key semantics live in `datastore.zig`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const json = std.json;
 const json_parse = @import("../json/parse.zig");
 const c = @import("sqlite_c.zig");
 const ds = @import("datastore.zig");
 const dir_sync = @import("../util/dir_sync.zig");
 const jv = @import("../json/value.zig");
+const util_alloc = @import("../util/alloc.zig");
 const Error = ds.Error;
+
+var sqlite_mem_configured: std.atomic.Value(bool) = .init(false);
+const compact_sqlite_methods: c.sqlite3_mem_methods = .{
+    .xMalloc = util_alloc.sqlite_mem.xMalloc,
+    .xFree = util_alloc.sqlite_mem.xFree,
+    .xRealloc = util_alloc.sqlite_mem.xRealloc,
+    .xSize = util_alloc.sqlite_mem.xSize,
+    .xRoundup = util_alloc.sqlite_mem.xRoundup,
+    .xInit = util_alloc.sqlite_mem.xInit,
+    .xShutdown = util_alloc.sqlite_mem.xShutdown,
+};
+
+fn initSqliteSubsystem() Error!void {
+    if (!builtin.is_test and builtin.mode != .debug) {
+        if (!sqlite_mem_configured.swap(true, .acq_rel)) {
+            _ = c.sqlite3_config(c.SQLITE_CONFIG_MALLOC, &compact_sqlite_methods);
+        }
+    }
+    if (c.sqlite3_initialize() != c.SQLITE_OK) return Error.BackendError;
+}
 
 pub const SqliteStore = struct {
     io: std.Io,
@@ -113,15 +135,15 @@ pub const SqliteStore = struct {
         \\);
     ;
 
-    pub fn open(io: std.Io, path: [:0]const u8) Error!SqliteStore {
+    pub noinline fn open(io: std.Io, path: [:0]const u8) Error!SqliteStore {
         if (std.mem.findScalar(u8, path, 0) != null) return Error.BackendError;
         if (std.Io.Dir.path.dirname(path)) |parent| {
             var parent_dir = std.Io.Dir.cwd().createDirPathOpen(io, parent, .{}) catch return Error.BackendError;
             parent_dir.close(io);
         }
-        // Built with SQLITE_OMIT_AUTOINIT: opening after a failed initialize
-        // is undefined.
-        if (c.sqlite3_initialize() != c.SQLITE_OK) return Error.BackendError;
+        // Built with SQLITE_OMIT_AUTOINIT: configure CompactAllocator before
+        // initializing; opening after a failed initialize is undefined.
+        try initSqliteSubsystem();
         var self = SqliteStore{ .io = io, .db = try openDb(path) };
         errdefer self.deinit();
         // The database holds API keys and JWT seeds, and SQLite creates it
@@ -149,6 +171,42 @@ pub const SqliteStore = struct {
         // SQLite defaults this off per connection.
         self.execSql("PRAGMA foreign_keys=ON;") catch |err|
             std.log.warn("sqlite PRAGMA foreign_keys=ON failed: {}", .{err});
+        self.execSql("PRAGMA temp_store=MEMORY;") catch |err|
+            std.log.warn("sqlite PRAGMA temp_store=MEMORY failed: {}", .{err});
+        // Fast-path for already-initialized databases: verify table CHECKs and
+        // history index via plain `sqlite_schema` reads in Zig so warm boots skip
+        // SQLite's DDL parser, `pragma_table_info` vtab, and `LIKE` engine.
+        if (!try self.isNamespaceStoreReady()) try self.ensureNamespaceStoreSchema();
+        // Sidecars left by an earlier process keep the mode they had.
+        if (on_disk) for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const sidecar = std.mem.print(&buf, "{s}{s}", .{ path, suffix }) catch return Error.BackendError;
+            try restrictToOwner(io, sidecar);
+        };
+        try self.importUsers();
+        _ = c.sqlite3_db_release_memory(self.db);
+        return self;
+    }
+
+    /// True when `namespace_store` has CHECK constraints and `idx_namespace_store_ns_lenkey` exists.
+    fn isNamespaceStoreReady(self: *SqliteStore) Error!bool {
+        const stmt = try self.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='namespace_store'");
+        defer _ = c.sqlite3_finalize(stmt);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return false;
+        const ptr = c.sqlite3_column_text(stmt, 0) orelse return false;
+        const len: usize = @intCast(@max(0, c.sqlite3_column_bytes(stmt, 0)));
+        const sql = ptr[0..len];
+        if (std.mem.find(u8, sql, "length(namespace)") == null or
+            std.mem.find(u8, sql, "length(key)") == null or
+            std.mem.find(u8, sql, "length(value)") == null)
+            return false;
+        const idx_stmt = try self.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_namespace_store_ns_lenkey'");
+        defer _ = c.sqlite3_finalize(idx_stmt);
+        return c.sqlite3_step(idx_stmt) == c.SQLITE_ROW;
+    }
+
+    /// Cold first-boot / legacy-upgrade DDL path for `namespace_store`.
+    noinline fn ensureNamespaceStoreSchema(self: *SqliteStore) Error!void {
         try self.execSql("CREATE TABLE IF NOT EXISTS namespace_store " ++ namespace_store_columns);
         // Exact shape only: the rebuild copies three columns and would drop
         // the data of any other.
@@ -162,14 +220,6 @@ pub const SqliteStore = struct {
             // page sorts the whole history namespace.
             try self.execSql("CREATE INDEX IF NOT EXISTS idx_namespace_store_ns_lenkey ON namespace_store (namespace, length(key), key);");
         }
-        // Sidecars left by an earlier process keep the mode they had.
-        if (on_disk) for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
-            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const sidecar = std.mem.print(&buf, "{s}{s}", .{ path, suffix }) catch return Error.BackendError;
-            try restrictToOwner(io, sidecar);
-        };
-        try self.importUsers();
-        return self;
     }
 
     /// Migrate Moonraker accounts and API key only when phobos has no users yet (skips unloadable rows).

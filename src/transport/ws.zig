@@ -5,6 +5,7 @@
 //! run locally; others use `Dispatcher` under `Core`. Input buffer grows lazily up to 10 MiB and shrinks back.
 
 const std = @import("std");
+const util_alloc = @import("../util/alloc.zig");
 const Io = std.Io;
 
 const jsonrpc = @import("../jsonrpc.zig");
@@ -144,14 +145,22 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     defer params.object.deinit(alloc);
 
     error_text.clear();
+    if (std.mem.eql(u8, method, subscribe_method)) {
+        const raw = handleObjectsSubscribeRaw(srv, conn, params, options.sub_gen, alloc) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const reply = try jsonrpc.handlerErrorReply(err, params, alloc);
+            return jv.errorResponse(alloc, id, reply.rpc_code, reply.message);
+        };
+        defer alloc.free(raw);
+        if (id == .null) return alloc.dupe(u8, &.{});
+        return jv.successResponseRaw(alloc, id, raw);
+    }
     const result = (if (std.mem.eql(u8, method, websocket_id_method))
         idResult(alloc, "websocket_id", conn.id)
     else if (std.mem.eql(u8, method, identify_method))
         handleIdentify(srv, conn, params, alloc)
-    else if (std.mem.eql(u8, method, login_method))
-        handleLogin(srv, conn, caller, params, alloc)
     else
-        handleObjectsSubscribe(srv, conn, params, options.sub_gen, alloc)) catch |err| {
+        handleLogin(srv, conn, caller, params, alloc)) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const reply = try jsonrpc.handlerErrorReply(err, params, alloc);
         return jv.errorResponse(alloc, id, reply.rpc_code, reply.message);
@@ -174,12 +183,12 @@ fn subscribes(root: std.json.Value) bool {
 
 /// Service a connection-scoped `printer.objects.subscribe`: register the
 /// requested objects on `conn` (fan-out gating), add them to Klippy's aggregate
-/// subscription + resubscribe with the template, and return the live status.
-fn handleObjectsSubscribe(srv: *WsServer, conn: *Connection, params: std.json.Value, sub_gen: ?*?u64, alloc: std.mem.Allocator) !std.json.Value {
+/// subscription + resubscribe with the template, and return the serialized status.
+fn handleObjectsSubscribeRaw(srv: *WsServer, conn: *Connection, params: std.json.Value, sub_gen: ?*?u64, alloc: std.mem.Allocator) ![]const u8 {
     const objects = params.object.get("objects") orelse std.json.Value{ .object = .empty };
-    const result = try srv.klippy.?.subscribe(params, conn, objects, alloc);
+    const raw = try srv.klippy.?.subscribeRaw(params, conn, objects, alloc);
     if (sub_gen) |slot| slot.* = srv.conns.subscribeGen(srv.io, conn);
-    return result;
+    return raw;
 }
 
 /// Moonraker `_handle_identify`. The client data of a connection never changes:
@@ -384,7 +393,7 @@ const End = enum { closed, eof, failed };
 fn readMessages(requests: *Requests, ws: *std.http.Server.WebSocket) End {
     const srv = requests.srv;
     const conn = requests.conn;
-    var input = MessageBuffer.init(std.heap.smp_allocator, ws.input);
+    var input = MessageBuffer.init(util_alloc.gpa, ws.input);
     defer input.deinit();
     while (true) {
         const msg = input.read(ws) catch |err| return readFailed(requests, err);
@@ -403,7 +412,7 @@ const max_kept_input = 64 * 1024;
 
 /// `readMessages` for the local socket.
 fn readTerminated(requests: *Requests, input: *Io.Reader) End {
-    var message: Io.Writer.Allocating = .init(std.heap.smp_allocator);
+    var message: Io.Writer.Allocating = .init(util_alloc.gpa);
     defer message.deinit();
     while (true) {
         _ = input.streamDelimiterLimit(&message.writer, outbox.terminator, .limited(ws_message.max_message_size + 1)) catch |err| return readFailed(requests, err);
@@ -413,7 +422,7 @@ fn readTerminated(requests: *Requests, input: *Io.Reader) End {
         receive(requests, message.written());
         if (message.writer.buffer.len > max_kept_input) {
             message.deinit();
-            message = .init(std.heap.smp_allocator);
+            message = .init(util_alloc.gpa);
         } else message.clearRetainingCapacity();
     }
 }
@@ -432,8 +441,8 @@ fn readFailed(requests: *Requests, err: anyerror) End {
 
 /// Start the request, or pass on the answer, that `data` holds.
 fn receive(requests: *Requests, data: []const u8) void {
-    const message = Message.parse(std.heap.smp_allocator, data) catch {
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    const message = Message.parse(util_alloc.gpa, data) catch {
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         return respond(requests.srv, requests.conn, jv.errorResponse(arena.allocator(), .null, -32700, "Parse error"), .queue);
     };

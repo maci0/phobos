@@ -13,6 +13,7 @@
 //! `filament_used`, `metadata`, `auxiliary_data`, `user`, `exists`.
 
 const std = @import("std");
+const util_alloc = @import("../util/alloc.zig");
 const webreq = @import("../json/params.zig");
 const error_text = @import("../util/error_text.zig");
 const jv = @import("../json/value.zig");
@@ -267,7 +268,7 @@ pub const HistoryCtx = struct {
     /// must not be stored.
     aux_restored: bool = false,
     /// Allocator for aux-field registrations and the current job's filename.
-    gpa: std.mem.Allocator = std.heap.smp_allocator,
+    gpa: std.mem.Allocator = util_alloc.gpa,
     /// Files under the gcodes root; unset in tests that need none.
     files: ?Files = null,
 
@@ -488,7 +489,7 @@ pub const HistoryCtx = struct {
     /// has registered the auxiliary fields; after an error it can be called again.
     pub fn restoreAuxTotals(self: *HistoryCtx) !void {
         if (self.aux_restored or self.aux_fields.items.len == 0) return;
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         const stored = (try self.store.getItem(arena.allocator(), ns_totals, aux_totals_key)) orelse .null;
         // A migrated table may repeat a field: the last entry counts.
@@ -548,7 +549,7 @@ pub const HistoryCtx = struct {
     /// On startup, mark any stale "in_progress" jobs as "interrupted".
     /// Mirrors Moonraker's component_init interrupted-job detection.
     pub fn markInterruptedJobs(self: *HistoryCtx) !void {
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         for (try loadAllJobs(self, a)) |job| {
@@ -564,7 +565,7 @@ pub const HistoryCtx = struct {
     /// Store a new job started with `pstats`, then track and announce it.
     fn addJob(self: *HistoryCtx, pstats: std.json.ObjectMap) !void {
         self.resetAuxJob();
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         var job: CurrentJob = .{ .id = try self.nextJobId(a), .start_time = clock.wallSeconds(self.clock_io), .filename = statFilename(pstats) };
@@ -581,7 +582,7 @@ pub const HistoryCtx = struct {
     /// be stored, so a later event can finish it.
     fn finishJob(self: *HistoryCtx, status: []const u8, pstats: std.json.ObjectMap) !void {
         const job = if (self.current_job) |*job| job else return self.setJobUser(null);
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         // Stats of another file, or of the same one after a reset, are not
@@ -2967,7 +2968,7 @@ test "finishJob stats guard: discards stats when total_duration went backwards" 
 test "fuzz handleKlippyShutdown/Disconnect/ServerExit: never panics" {
     const Runner = struct {
         fn run() void {
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             const a = arena.allocator();
 

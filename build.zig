@@ -31,6 +31,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = o,
                 .link_libc = true,
                 .strip = strip,
+                .unwind_tables = if (strip) .none else null,
                 // Pin PIE and stack protector explicitly (Zig 0.17.1 supports stack_protector on ARM only; see hasStackProtector).
                 .pic = true,
                 .stack_protector = hasStackProtector(t.result),
@@ -42,8 +43,17 @@ pub fn build(b: *std.Build) void {
             const build_root = bb.root.root_dir.path orelse ".";
             const prefix_map = bb.allocator.print("-ffile-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
             const debug_prefix_map = bb.allocator.print("-fdebug-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
-            addVendoredSqlite(bb, m, c_softfp, prefix_map, debug_prefix_map);
-            const c_flags: []const []const u8 = if (c_softfp) &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", "-mfloat-abi=softfp", prefix_map, debug_prefix_map } else &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", prefix_map, debug_prefix_map };
+            addVendoredSqlite(bb, m, o, strip, c_softfp, prefix_map, debug_prefix_map);
+            const c_flags: []const []const u8 = if (c_softfp)
+                (if (strip)
+                    &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-mfloat-abi=softfp", prefix_map, debug_prefix_map }
+                else
+                    &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", "-mfloat-abi=softfp", prefix_map, debug_prefix_map })
+            else
+                (if (strip)
+                    &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", prefix_map, debug_prefix_map }
+                else
+                    &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", prefix_map, debug_prefix_map });
             m.addCSourceFile(.{ .file = bb.path("src/disk_usage.c"), .flags = c_flags });
             m.addCSourceFile(.{ .file = bb.path("src/local_time.c"), .flags = c_flags });
             m.addOptions("build_options", opts);
@@ -59,6 +69,16 @@ pub fn build(b: *std.Build) void {
     exe.link_z_lazy = false;
     // Cross-Zig/C LTO shrinks release binaries; disabled in Debug for build speed.
     exe.lto = releaseLtoMode(optimize, softfp);
+    // Function/data sections enable LLD dead-section GC and hot/cold section ordering.
+    if (release) {
+        exe.link_function_sections = true;
+        exe.link_data_sections = true;
+        if (optimize == .fast and target.result.os.tag == .linux) switch (target.result.cpu.arch) {
+            .x86_64 => exe.setLinkerScript(b.path("src/linux-x86_64.ld")),
+            .arm => exe.setLinkerScript(b.path("src/linux-arm.ld")),
+            else => {},
+        };
+    }
     b.installArtifact(exe);
 
     const build_root = b.root.root_dir.path orelse ".";
@@ -154,11 +174,14 @@ pub fn build(b: *std.Build) void {
 }
 
 /// Compile vendored SQLite into `module`, omitting unused features (extensions, deprecated APIs, shared cache).
-/// Omit `-O` so module optimize mode applies (`-O2` inflated cortex_a7 ReleaseSmall by 284,112 B).
-fn addVendoredSqlite(b: *std.Build, module: *std.Build.Module, softfp: bool, prefix_map: []const u8, debug_prefix_map: []const u8) void {
-    const flags = &[_][]const u8{
+/// Use `-Oz` in ReleaseFast to cut cold SQLite `.text`; omit `-O` otherwise (`-O2` inflated cortex_a7 ReleaseSmall).
+fn addVendoredSqlite(b: *std.Build, module: *std.Build.Module, optimize: std.builtin.Optimize, strip: bool, softfp: bool, prefix_map: []const u8, debug_prefix_map: []const u8) void {
+    const base_flags = &[_][]const u8{
         "-DSQLITE_THREADSAFE=1",
         "-DSQLITE_DEFAULT_MEMSTATUS=0",
+        "-DSQLITE_DEFAULT_LOOKASIDE=0,0",
+        "-DSQLITE_DEFAULT_CACHE_SIZE=-64",
+        "-DSQLITE_MAX_MMAP_SIZE=0",
         "-DSQLITE_DQS=0",
         "-DSQLITE_OMIT_LOAD_EXTENSION",
         "-DSQLITE_OMIT_DEPRECATED",
@@ -176,16 +199,24 @@ fn addVendoredSqlite(b: *std.Build, module: *std.Build.Module, softfp: bool, pre
         "-DSQLITE_OMIT_AUTOVACUUM",
         "-DSQLITE_OMIT_DATETIME_FUNCS",
         "-DSQLITE_OMIT_COMPILEOPTION_DIAGS",
+        "-DSQLITE_OMIT_TRUNCATE_OPTIMIZATION",
+        "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
         "-DSQLITE_USE_ALLOCA",
         "-DSQLITE_ENABLE_API_ARMOR",
         "-Wno-unused-parameter",
         "-D_FORTIFY_SOURCE=2",
     };
+    var flags: std.ArrayList([]const u8) = .empty;
+    flags.appendSlice(b.allocator, base_flags) catch @panic("OOM");
+    if (optimize == .fast) flags.append(b.allocator, "-Oz") catch @panic("OOM");
+    if (strip) flags.appendSlice(b.allocator, &.{ "-fno-unwind-tables", "-fno-asynchronous-unwind-tables" }) catch @panic("OOM");
+    if (softfp) flags.append(b.allocator, "-mfloat-abi=softfp") catch @panic("OOM");
+    flags.appendSlice(b.allocator, &.{ prefix_map, debug_prefix_map }) catch @panic("OOM");
     module.addIncludePath(b.path("vendor/sqlite"));
     module.addCSourceFiles(.{
         .root = b.path("vendor/sqlite"),
         .files = &.{"sqlite3.c"},
-        .flags = if (softfp) flags ++ &[_][]const u8{ "-mfloat-abi=softfp", prefix_map, debug_prefix_map } else flags ++ &[_][]const u8{ prefix_map, debug_prefix_map },
+        .flags = flags.items,
     });
 }
 

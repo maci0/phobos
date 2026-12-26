@@ -35,7 +35,8 @@ const connections = @import("../server/connections.zig");
 const json_parse = @import("../json/parse.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 const error_text = @import("../util/error_text.zig");
-const read_buffer_size = 64 * 1024;
+const util_alloc = @import("../util/alloc.zig");
+const read_buffer_size = 8 * 1024;
 
 /// Who sent an `objects/subscribe`. Klippy reports what changed since its last
 /// push only in that response, so the reader also publishes it to everyone else.
@@ -1261,7 +1262,7 @@ pub const KlippyCtx = struct {
         if (result != .object) return;
         const status = result.object.get("status") orelse return;
         if (status != .object) return;
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         var objects: std.json.ObjectMap = .empty;
@@ -1315,7 +1316,7 @@ pub const KlippyCtx = struct {
         } else if (std.mem.eql(u8, method, "process_gcode_response") or std.mem.eql(u8, method, "notify_gcode_response")) {
             try self.emitGcodeResponse(io, params);
         } else if (self.remote_handler) |handler| {
-            try handler(self.remote_handler_ctx orelse return, std.heap.smp_allocator, method, params);
+            try handler(self.remote_handler_ctx orelse return, util_alloc.gpa, method, params);
         }
     }
 
@@ -1380,7 +1381,7 @@ pub const KlippyCtx = struct {
         if (resp == .string) {
             if (self.temp_store) |ts| try ts.pushGcodeResponse(resp.string, clock.wallSeconds(io));
         }
-        var arr: std.json.Array = .init(std.heap.smp_allocator);
+        var arr: std.json.Array = .init(util_alloc.gpa);
         defer arr.deinit();
         try arr.append(resp);
         try self.bus.emitLocked(io, notify.names.gcode_response, .{ .array = arr });
@@ -1563,6 +1564,17 @@ pub const KlippyCtx = struct {
                 if (options.subscriber) |from| if (result.? == .object) if (result.?.object.getPtr("status")) |status| {
                     status.* = try connections.filterStatus(response.arena.allocator(), from.objects, status.*, true);
                 };
+                if (want_raw) {
+                    if (isFalsy(result.?)) return if (options.wrap_raw_http) .{ .value = .{ .string = "ok" } } else .{ .raw_json = try alloc.dupe(u8, "\"ok\"") };
+                    var aw: std.Io.Writer.Allocating = .init(alloc);
+                    errdefer aw.deinit();
+                    if (options.wrap_raw_http) aw.writer.writeAll("{\"result\":") catch return error.OutOfMemory;
+                    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+                    jw.write(jv.StringifyValue{ .value = result.? }) catch return error.OutOfMemory;
+                    if (options.wrap_raw_http) aw.writer.writeByte('}') catch return error.OutOfMemory;
+                    const out = try aw.toOwnedSlice();
+                    return if (options.wrap_raw_http) .{ .raw_wrapped = out } else .{ .raw_json = out };
+                }
                 return .{ .value = if (isFalsy(result.?)) .{ .string = "ok" } else try cloneValue(alloc, result.?) };
             }
             return if (waiter.failed) error.KlippyConnectionLost else error.OutOfMemory;
@@ -1785,6 +1797,28 @@ pub const KlippyCtx = struct {
         const params_json = try self.buildSubscribeParams(io, alloc);
         defer alloc.free(params_json);
         return self.call("objects/subscribe", params_json, .{ .timeout = internal_timeout, .client = client, .subscriber = .{ .connection_id = conn.id, .objects = objects.object } }, alloc);
+    }
+
+    /// Like `subscribe`, serializing the filtered response directly to JSON bytes
+    /// without cloning the entire status AST a second time into `alloc`.
+    pub fn subscribeRaw(self: *KlippyCtx, client: std.json.Value, conn: *connections.Connection, objects: std.json.Value, alloc: std.mem.Allocator) anyerror![]const u8 {
+        const io = self.io orelse return error.KlippyDisconnected;
+        try self.subscribe_mutex.lock(io);
+        defer self.subscribe_mutex.unlock(io);
+        if (!self.isConnected()) return error.KlippyDisconnected;
+        errdefer self.bus.conns.clearSubscriptions(io, conn);
+        self.bus.conns.dropUpdates(io, conn);
+        self.bus.conns.replaceSubscriptions(io, conn, objects) catch |err| return switch (err) {
+            error.InvalidParams => error_text.fail(error.InvalidParams, "Invalid argument", .{}),
+            else => |e| e,
+        };
+        const params_json = try self.buildSubscribeParams(io, alloc);
+        defer alloc.free(params_json);
+        return switch (try self.callInner("objects/subscribe", params_json, .{ .timeout = internal_timeout, .client = client, .subscriber = .{ .connection_id = conn.id, .objects = objects.object } }, true, alloc)) {
+            .raw_json, .raw_wrapped => |s| s,
+            .raw_cached => unreachable,
+            .value => |v| std.json.Stringify.valueAlloc(alloc, jv.StringifyValue{ .value = v }, .{}),
+        };
     }
 
     /// Resubscribe after an internal component adds objects. Caller is off Core.

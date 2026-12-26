@@ -61,14 +61,16 @@ pub const GcodeEntry = struct {
 // --- Bounded ring-buffer for gcode entries ---
 
 /// Bounded ring-buffer of GcodeEntry. Entries are heap-allocated (message
-/// strings duplicated). Evicts oldest when full, matching Python's deque(maxlen=N).
+/// strings duplicated). Grows lazily up to `capacity` and evicts oldest when full,
+/// matching Python's deque(maxlen=N) without pre-allocating unused idle memory.
 pub const GcodeRingBuffer = struct {
     alloc: std.mem.Allocator,
-    entries: std.Deque(GcodeEntry),
+    capacity: usize,
+    entries: std.Deque(GcodeEntry) = .empty,
 
     pub fn init(alloc: std.mem.Allocator, capacity: usize) !GcodeRingBuffer {
         if (capacity == 0 or capacity > max_store_capacity) return error.InvalidCapacity;
-        return .{ .alloc = alloc, .entries = try .initCapacity(alloc, capacity) };
+        return .{ .alloc = alloc, .capacity = capacity, .entries = .empty };
     }
 
     pub fn deinit(self: *GcodeRingBuffer) void {
@@ -79,7 +81,13 @@ pub const GcodeRingBuffer = struct {
     /// Duplicates the message before evicting, so allocation failure preserves the store.
     pub fn push(self: *GcodeRingBuffer, message: []const u8, time: f64, entry_type: GcodeEntryType) !void {
         const owned = try self.alloc.dupe(u8, message);
-        if (self.entries.len == self.entries.buffer.len) self.alloc.free(self.entries.popFront().?.message);
+        errdefer self.alloc.free(owned);
+        if (self.entries.len == self.capacity) {
+            self.alloc.free(self.entries.popFront().?.message);
+        } else if (self.entries.len == self.entries.buffer.len) {
+            const next_cap = @min(self.capacity, @max(@as(usize, 16), self.entries.buffer.len *| 2));
+            try self.entries.ensureTotalCapacityPrecise(self.alloc, next_cap);
+        }
         self.entries.pushBackAssumeCapacity(.{ .message = owned, .time = time, .type = entry_type });
     }
 };
@@ -97,11 +105,19 @@ pub const TempField = enum { temperature, target, power, speed };
 /// a reading Klippy reports as null.
 pub const Series = struct {
     last: f64,
-    samples: std.Deque(f64),
+    capacity: usize,
+    samples: std.Deque(f64) = .empty,
 
-    fn sample(self: *Series, count: usize) void {
-        for (0..@min(count, self.samples.buffer.len)) |_| {
-            if (self.samples.len == self.samples.buffer.len) _ = self.samples.popFront();
+    fn sample(self: *Series, alloc: std.mem.Allocator, count: usize) void {
+        const n = @min(count, self.capacity);
+        if (n == 0) return;
+        const needed = @min(self.capacity, self.samples.len + n);
+        if (needed > self.samples.buffer.len) {
+            const target = @min(self.capacity, @max(needed, @max(@as(usize, 16), self.samples.buffer.len *| 2)));
+            self.samples.ensureTotalCapacityPrecise(alloc, target) catch return;
+        }
+        for (0..n) |_| {
+            if (self.samples.len == self.capacity) _ = self.samples.popFront();
             self.samples.pushBackAssumeCapacity(self.last);
         }
     }
@@ -195,9 +211,12 @@ pub const DataStoreCtx = struct {
         // running, so the leaf lock is skipped like in pushGcode*.
         if (self.io) |io| self.gcode_mutex.lockUncancelable(io);
         defer if (self.io) |io| self.gcode_mutex.unlock(io);
-        if (capacity == 0 or capacity == self.gcode_ring.entries.buffer.len) return;
+        if (capacity == 0 or capacity == self.gcode_ring.capacity) return;
         var next = try GcodeRingBuffer.init(self.gpa, capacity);
+        errdefer next.deinit();
         const old = &self.gcode_ring.entries;
+        const keep = @min(old.len, capacity);
+        if (keep > 0) try next.entries.ensureTotalCapacityPrecise(self.gpa, keep);
         while (old.popFront()) |entry| {
             if (old.len < capacity) next.entries.pushBackAssumeCapacity(entry) else self.gpa.free(entry.message);
         }
@@ -255,9 +274,16 @@ pub const DataStoreCtx = struct {
         while (it.next()) |entry| {
             for (&entry.value_ptr.series.values, 0..) |*slot, i| {
                 const series = if (slot.*) |*series| series else continue;
-                if (series.samples.buffer.len == 0)
-                    std.mem.swap(std.Deque(f64), &series.samples, &self.sensors.getPtr(entry.key_ptr.*).?.series.values[i].?.samples);
-                series.sample(1);
+                if (series.samples.buffer.len == 0) {
+                    if (self.sensors.getPtr(entry.key_ptr.*)) |prev_sensor| {
+                        if (prev_sensor.series.values[i]) |*prev_series| {
+                            if (prev_series.capacity == series.capacity) {
+                                std.mem.swap(std.Deque(f64), &series.samples, &prev_series.samples);
+                            }
+                        }
+                    }
+                }
+                series.sample(self.gpa, 1);
             }
         }
         std.mem.swap(@TypeOf(next), &next, &self.sensors);
@@ -265,7 +291,8 @@ pub const DataStoreCtx = struct {
     }
 
     /// The fields `obj` reports, or null when it reports none. A field whose
-    /// samples are kept from `self.sensors` gets no buffer.
+    /// samples are kept from `self.sensors` gets no buffer; new series start
+    /// with a small initial capacity (up to 16 samples) and grow lazily.
     fn newSensor(self: *DataStoreCtx, name: []const u8, obj: std.json.ObjectMap) !?SensorStore {
         const previous = self.sensors.getPtr(name);
         var sensor: SensorStore = .{};
@@ -274,8 +301,9 @@ pub const DataStoreCtx = struct {
         for (std.enums.values(TempField)) |field| {
             const value = reading(obj, field) orelse continue;
             reported = true;
-            const kept = if (previous) |p| if (p.series.get(field)) |series| series.samples.buffer.len == self.temp_capacity else false else false;
-            sensor.series.set(field, .{ .last = value, .samples = if (kept) .empty else try .initCapacity(self.gpa, self.temp_capacity) });
+            const kept = if (previous) |p| if (p.series.get(field)) |series| series.capacity == self.temp_capacity else false else false;
+            const initial = @min(self.temp_capacity, @as(usize, 16));
+            sensor.series.set(field, .{ .last = value, .capacity = self.temp_capacity, .samples = if (kept) .empty else try .initCapacity(self.gpa, initial) });
         }
         return if (reported) sensor else null;
     }
@@ -334,7 +362,7 @@ pub const DataStoreCtx = struct {
     fn addSamples(self: *DataStoreCtx, count: usize) void {
         var it = self.sensors.valueIterator();
         while (it.next()) |sensor| {
-            for (&sensor.series.values) |*slot| if (slot.*) |*series| series.sample(count);
+            for (&sensor.series.values) |*slot| if (slot.*) |*series| series.sample(self.gpa, count);
         }
     }
 
@@ -487,7 +515,7 @@ test "fuzz GcodeRingBuffer: keeps the newest entries in order, also after a resi
             const resized = smith.valueRangeAtMostWithHash(u8, 1, 8, 2);
             try ctx.setGcodeStoreSize(resized);
             const entries = &ctx.gcode_ring.entries;
-            try testing.expectEqual(resized, entries.buffer.len);
+            try testing.expectEqual(resized, ctx.gcode_ring.capacity);
             try testing.expectEqual(@min(pushes, capacity, resized), entries.len);
             for (0..entries.len) |i| {
                 const n = pushes - entries.len + i;

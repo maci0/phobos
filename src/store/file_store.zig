@@ -4,6 +4,7 @@
 //! semantics with SQLite via `datastore.zig`.
 
 const std = @import("std");
+const util_alloc = @import("../util/alloc.zig");
 const sort_strings = @import("../util/sort_strings.zig");
 const json = std.json;
 const ds = @import("datastore.zig");
@@ -31,16 +32,16 @@ pub const FileStore = struct {
     const max_backup: usize = @intCast(@min(@as(u64, max_file) * 64, @as(u64, std.math.maxInt(usize))));
 
     /// Open (creating if absent) the database directory.
-    pub fn open(io: std.Io, dir_path: []const u8) !FileStore {
+    pub noinline fn open(io: std.Io, dir_path: []const u8) !FileStore {
         const cwd = std.Io.Dir.cwd();
         const dir = try cwd.createDirPathOpen(io, dir_path, .{ .open_options = .{ .iterate = true } });
         errdefer dir.close(io);
-        return .{ .io = io, .dir = dir, .path = try dir.realPathFileAlloc(io, ".", std.heap.smp_allocator) };
+        return .{ .io = io, .dir = dir, .path = try dir.realPathFileAlloc(io, ".", util_alloc.gpa) };
     }
 
     pub fn deinit(self: *FileStore) void {
         self.dir.close(self.io);
-        std.heap.smp_allocator.free(self.path);
+        util_alloc.gpa.free(self.path);
     }
 
     // --- namespace file load/save -----------------------------------------

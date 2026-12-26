@@ -231,6 +231,13 @@ pub const Ctx = struct {
         if (@import("builtin").is_test) {
             if (self.gpa.vtable == std.testing.allocator.vtable) return error.TestingAllocatorThread;
         }
+        // Skip spawning a worker when the cache file already exists and refresh isn't forced.
+        if (!force) {
+            if (Dir.cwd().openFile(self.io, self.path, .{})) |file| {
+                file.close(self.io);
+                return;
+            } else |_| {}
+        }
         self.stopping.store(false, .release);
         self.done.reset();
         self.worker = try self.io.concurrent(run, .{ self, force });

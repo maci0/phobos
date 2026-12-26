@@ -1,5 +1,6 @@
 //! GPIO buttons with debounced edge events and bounded action templates.
 const std = @import("std");
+const util_alloc = @import("../util/alloc.zig");
 const sortedKeys = @import("power.zig").sortedKeys;
 const gpio = @import("gpio_input.zig");
 const templates = @import("sensor_template.zig");
@@ -425,7 +426,7 @@ fn runTemplates(button: *Button) void {
 fn renderEvent(button: *Button, pending: Pending) void {
     const ctx = button.owner;
     const io = ctx.io.?;
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
     defer arena.deinit();
     if (ctx.core) |core| core.lock(io);
     defer if (ctx.core) |core| core.unlock(io);

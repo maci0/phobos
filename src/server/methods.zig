@@ -105,10 +105,12 @@ pub const ServerInfo = struct {
     /// Config file path (set by App via setConfig). Used for the `files`
     /// field in server.config response.
     config_file_path: ?[]const u8 = null,
-    /// Pre-serialized `server.config` JSON payload and HTTP `{"result":...}`
-    /// wrapper, owned by `arena` and populated once at startup.
-    cached_config_json: ?[]const u8 = null,
-    cached_config_http: ?[]const u8 = null,
+    /// Lazily serialized `server.config` JSON payload and HTTP `{"result":...}`
+    /// wrapper, owned by `cache_gpa` and populated on first request.
+    cache_gpa: ?std.mem.Allocator = null,
+    cached_config_json: ?[]u8 = null,
+    cached_config_http: ?[]u8 = null,
+    config_cached: std.atomic.Value(bool) = .init(false),
     /// Live connection registry (set by App.httpServer). When non-null,
     /// `serverInfoHandler` queries the live websocket count.
     conns: ?*Connections = null,
@@ -135,21 +137,37 @@ pub const ServerInfo = struct {
         return @ptrCast(self);
     }
 
-    /// Pre-serialize `server.config` once into `self.arena` using a temporary
-    /// scratch arena for the intermediate JSON tree.
-    pub fn cacheConfig(self: *ServerInfo, scratch_gpa: std.mem.Allocator) !void {
-        const arena = self.arena orelse return;
-        var scratch = std.heap.ArenaAllocator.init(scratch_gpa);
+    pub fn deinit(self: *ServerInfo) void {
+        if (self.cache_gpa) |gpa| {
+            if (self.cached_config_json) |raw| gpa.free(raw);
+            if (self.cached_config_http) |http| gpa.free(http);
+        }
+        self.cached_config_json = null;
+        self.cached_config_http = null;
+        self.config_cached.store(false, .monotonic);
+    }
+
+    /// Lazily serialize `server.config` once into `self.cache_gpa` using a
+    /// temporary scratch arena for the intermediate JSON tree.
+    noinline fn cacheConfigLazy(self: *ServerInfo) void {
+        const gpa = self.cache_gpa orelse return;
+        const io = self.io;
+        if (io) |i| self.state_mutex.lockUncancelable(i);
+        defer if (io) |i| self.state_mutex.unlock(i);
+        if (self.config_cached.load(.monotonic)) return;
+        var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
-        const val = try buildServerConfig(scratch.allocator(), self.cfg, self.config_file_path);
-        const raw = try std.json.Stringify.valueAlloc(arena, jv.StringifyValue{ .value = val }, .{});
+        const val = buildServerConfig(scratch.allocator(), self.cfg, self.config_file_path) catch return;
+        const raw = std.json.Stringify.valueAlloc(gpa, jv.StringifyValue{ .value = val }, .{}) catch return;
+        errdefer gpa.free(raw);
         const prefix = "{\"result\":";
-        const http = try arena.alloc(u8, prefix.len + raw.len + 1);
+        const http = gpa.alloc(u8, prefix.len + raw.len + 1) catch return;
         @memcpy(http[0..prefix.len], prefix);
         @memcpy(http[prefix.len..][0..raw.len], raw);
         http[prefix.len + raw.len] = '}';
         self.cached_config_json = raw;
         self.cached_config_http = http;
+        self.config_cached.store(true, .release);
     }
 
     /// Report the optional components of the configured sections, before the
@@ -805,10 +823,13 @@ pub fn serverConfigHandler(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Al
 }
 
 pub fn serverConfigRawHandler(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!jsonrpc.RawReply {
-    const info: *const ServerInfo = @ptrCast(@alignCast(ctx));
-    if (info.cached_config_json) |raw| {
-        if (info.cached_config_http) |http| return .{ .raw_cached = .{ .json = raw, .http = http } };
-        return .{ .raw_json = raw };
+    const info: *ServerInfo = @ptrCast(@alignCast(ctx));
+    if (!info.config_cached.load(.acquire)) info.cacheConfigLazy();
+    if (info.config_cached.load(.acquire)) {
+        if (info.cached_config_json) |raw| {
+            if (info.cached_config_http) |http| return .{ .raw_cached = .{ .json = raw, .http = http } };
+            return .{ .raw_json = raw };
+        }
     }
     return .{ .value = try buildServerConfig(alloc, info.cfg, info.config_file_path) };
 }

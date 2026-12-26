@@ -380,6 +380,7 @@ PY
 
 PYTHON_LINT_FILES=(
     tools/perf_harness/e2e_bench.py
+    tools/perf_harness/gen_linker_script.py
     tools/perf_harness/plot_perf.py
     tools/perf_harness/plot_scaling.py
     tools/perf_harness/printer_bench.py

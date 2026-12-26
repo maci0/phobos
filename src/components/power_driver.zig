@@ -1,6 +1,7 @@
 //! Native power adapters. Configuration strings borrow the immutable startup
 //! parser. Calls run off Core and all transient data belongs to the caller.
 const std = @import("std");
+const util_alloc = @import("../util/alloc.zig");
 const bounded = @import("../util/bounded.zig");
 const Config = @import("../config/confighelper.zig").ConfigParser;
 const gpio = @import("gpio_sysfs.zig");
@@ -219,9 +220,9 @@ pub const Driver = struct {
         const power = @import("power.zig");
         // Status queries are repeated by the timer worker, commands are not.
         const body = if (on == null)
-            try power.deviceRequestHeaders(std.heap.smp_allocator, io, request.method, request.url, request.payload, headers, power.http_timeout, &buf, null)
+            try power.deviceRequestHeaders(util_alloc.gpa, io, request.method, request.url, request.payload, headers, power.http_timeout, &buf, null)
         else
-            try power.requestWithRetry(std.heap.smp_allocator, io, request.method, request.url, request.payload, headers, &buf, null);
+            try power.requestWithRetry(util_alloc.gpa, io, request.method, request.url, request.payload, headers, &buf, null);
         if (d.kind == .homeassistant and on != null) {
             try Io.sleep(io, .fromNanoseconds(@intFromFloat(d.delay * std.time.ns_per_s)), .awake);
             return d.http(globals, io, a, null);
@@ -314,7 +315,7 @@ pub const Driver = struct {
             fn accept(ptr: *anyopaque, bytes: Str) bool {
                 const f: *@This() = @ptrCast(@alignCast(ptr));
                 f.count +|= 1;
-                var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                var scratch = std.heap.ArenaAllocator.init(util_alloc.gpa);
                 defer scratch.deinit();
                 const value = f.driver.message(scratch.allocator(), bytes, f.request, f.count) catch |err| {
                     f.result = err;

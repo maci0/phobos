@@ -24,6 +24,8 @@
 //! Extended gcodes listings share the bounded metadata cache (`buildMetadata`).
 
 const std = @import("std");
+const util_sort = @import("../util/sort.zig");
+const util_b64 = @import("../util/b64.zig");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const error_text = @import("../util/error_text.zig");
@@ -1004,7 +1006,7 @@ const RootWalker = struct {
             errdefer alloc.free(name);
             try out.append(alloc, .{ .name = name, .kind = entry.kind, .inode = entry.inode });
         }
-        std.mem.sort(Dir.Entry, out.items, {}, struct {
+        util_sort.stable(Dir.Entry, out.items, {}, struct {
             fn lessThan(_: void, a: Dir.Entry, b: Dir.Entry) bool {
                 return std.mem.lessThan(u8, a.name, b.name);
             }
@@ -1428,7 +1430,7 @@ fn listRoot(ctx: *const FileCtx, io: std.Io, alloc: std.mem.Allocator, root: Roo
             }
             built = idx + 1;
         }
-        std.mem.sort(Decorated, decorated, {}, struct {
+        util_sort.stable(Decorated, decorated, {}, struct {
             fn lessThan(_: void, a: Decorated, b: Decorated) bool {
                 if (a.owned == null and b.owned == null) return std.ascii.orderIgnoreCase(a.key, b.key) == .lt;
                 if (a.owned != null and b.owned != null) return std.mem.order(u8, a.key, b.key) == .lt;
@@ -1588,7 +1590,7 @@ fn sortByField(alloc: std.mem.Allocator, items: []std.json.Value, field: []const
     for (items, decorated) |item, *slot| {
         slot.* = .{ .name = item.object.get(field).?.string, .value = item };
     }
-    std.mem.sort(Decorated, decorated, {}, struct {
+    util_sort.stable(Decorated, decorated, {}, struct {
         fn lessThan(_: void, a: Decorated, b: Decorated) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
@@ -2101,9 +2103,9 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
     if (!gcode.root.full_access) return .{ .array = thumbs };
     for (thumbnails) |t| {
         if (t.width <= 0 or t.height <= 0) continue;
-        const size = std.base64.standard.Decoder.calcSizeForSlice(t.data) catch continue;
+        const size = util_b64.standard.calcSizeForSlice(t.data) catch continue;
         const image = try alloc.alloc(u8, size);
-        std.base64.standard.Decoder.decode(image, t.data) catch continue;
+        util_b64.standard.decode(image, t.data) catch continue;
         const relative_path = try alloc.print(".thumbs/{s}-{d}x{d}.{s}", .{ std.Io.Dir.path.stem(gcode.rel), t.width, t.height, t.extension });
         const image_rel = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(gcode.rel) orelse "", relative_path });
         storeThumbnail(io, alloc, .{ .root = gcode.root, .rel = image_rel, .abs = "" }, image) catch |err| switch (err) {

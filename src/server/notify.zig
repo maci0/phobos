@@ -11,6 +11,7 @@
 //! broadcast to authenticated connections.
 
 const std = @import("std");
+const util_alloc = @import("../util/alloc.zig");
 const Io = std.Io;
 
 const Core = @import("core.zig").Core;
@@ -110,7 +111,7 @@ pub const NotifyBus = struct {
     /// Core deadlock from handlers running inside `Core.run`).
     pub fn emitLocked(self: *NotifyBus, io: Io, method: []const u8, params: std.json.Value) !void {
         if (self.conns.count(io) == 0) return;
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         const frame = try buildFrame(arena.allocator(), method, params);
         try self.conns.broadcast(io, arena.allocator(), .{ .frame = frame }, null);
@@ -120,7 +121,7 @@ pub const NotifyBus = struct {
     /// client except the connection with id `exclude`. Caller holds Core.
     pub fn emitStatusLocked(self: *NotifyBus, io: Io, objects: std.json.Value, eventtime: std.json.Value, exclude: ?u64) !void {
         if (self.conns.count(io) == 0) return;
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         try self.conns.broadcast(io, arena.allocator(), .{ .status = .{ .objects = objects, .eventtime = eventtime } }, exclude);
     }

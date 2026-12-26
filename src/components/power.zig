@@ -17,6 +17,8 @@
 
 const native = @import("power_driver.zig");
 const std = @import("std");
+const util_sort = @import("../util/sort.zig");
+const util_alloc = @import("../util/alloc.zig");
 const bounded = @import("../util/bounded.zig");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
@@ -731,7 +733,7 @@ pub const PowerCtx = struct {
 
     /// `name` is a map key.
     fn runScheduled(self: *PowerCtx, name: []const u8) void {
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         const io = self.io.?;
         if (self.core) |core| core.lock(io);
@@ -1455,7 +1457,7 @@ pub fn handleDevices(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     const devices = try alloc.alloc(*const Device, ctx.devices.count());
     var it = ctx.devices.valueIterator();
     for (devices) |*dev| dev.* = it.next().?;
-    std.mem.sort(*const Device, devices, {}, struct {
+    util_sort.stable(*const Device, devices, {}, struct {
         fn before(_: void, a: *const Device, b: *const Device) bool {
             return a.order < b.order;
         }
@@ -2342,7 +2344,7 @@ test "fuzz_single_device: arbitrary params never crash handleSingleDevice" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var buf: [32]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             const a = arena.allocator();
             var ctx = PowerCtx.init(a, null);
@@ -2369,7 +2371,7 @@ test "fuzz_batch: arbitrary batch params never crash handleOn/Off/Status" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var buf: [16]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             const a = arena.allocator();
             var ctx = PowerCtx.init(a, null);
@@ -2400,7 +2402,7 @@ test "fuzz_handleDevices: arbitrary params never crash" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var buf: [16]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             const a = arena.allocator();
             var ctx = PowerCtx.init(a, null);
@@ -2527,7 +2529,7 @@ test "fuzz buildDeviceInfo: never panics, returns expected shape" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             const a = arena.allocator();
 
@@ -2554,7 +2556,7 @@ test "fuzz processRequest: never panics, handles all action states" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             const a = arena.allocator();
             var ctx = PowerCtx.init(a, null);
@@ -2579,7 +2581,7 @@ test "fuzz addDevice/findDevice: round-trip, handles duplicates" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var buf: [32]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             const a = arena.allocator();
             var ctx = PowerCtx.init(a, null);
@@ -2612,7 +2614,7 @@ test "fuzz checkPrintingLock: correct gating behaviour" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             const val = smith.valueWithHash(bool, 0);
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             const a = arena.allocator();
             var ctx = PowerCtx.init(a, null);
@@ -2759,7 +2761,7 @@ test "fuzz setState: never panics, updates correctly" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             const a = arena.allocator();
             var ctx = PowerCtx.init(a, null);
@@ -3352,7 +3354,7 @@ test "an unreachable device does not delay requests to another" {
     try ctx.addDevice(.{ .name = "relay", .type_str = "gpio", .state = "off" });
     const Request = struct {
         fn run(c: *PowerCtx, name: []const u8) void {
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             _ = c.core.?.run(c.io.?, PowerCtx.processDevice, .{ c, name, "on", false, arena.allocator() }) catch {};
         }

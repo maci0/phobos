@@ -14,6 +14,7 @@
 //! Daemon execution and pinned downloads require explicit configuration.
 
 const std = @import("std");
+const util_alloc = @import("../util/alloc.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
 const file_manager = @import("file_manager.zig");
@@ -115,7 +116,7 @@ fn download(ctx: *AnalysisCtx, io: Io, a: std.mem.Allocator, work: *Workspace, p
         var queue: [2]Outcome = undefined;
         var tasks = Io.Select(Outcome).init(io, &queue);
         defer tasks.cancelDiscard();
-        try tasks.concurrent(.fetched, fetch, .{ io, std.heap.smp_allocator, url, file, http_get.DownloadOptions{ .max_bytes = max_binary_bytes, .require_nonempty = true, .sync = true, .keep_tls = true } });
+        try tasks.concurrent(.fetched, fetch, .{ io, util_alloc.gpa, url, file, http_get.DownloadOptions{ .max_bytes = max_binary_bytes, .require_nonempty = true, .sync = true, .keep_tls = true } });
         try tasks.concurrent(.expired, Io.sleep, .{ io, Io.Duration.fromSeconds(60), .awake });
         switch (try tasks.await()) {
             .expired => |r| {
@@ -155,7 +156,7 @@ fn readyWorker(ctx: *AnalysisCtx, io: Io) void {
         ctx.ready_event.reset();
         if (ctx.stopping.load(.acquire)) return;
         if (!ctx.klippy_ready.load(.acquire)) continue;
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         if (!ctx.options.dump) {
@@ -229,7 +230,7 @@ pub const AnalysisCtx = struct {
         if (self.runner == null) {
             self.host = host;
             self.port = port;
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
             defer arena.deinit();
             const a = arena.allocator();
             var work = try Workspace.init(self, io, a);
@@ -297,11 +298,11 @@ fn runCommand(ctx: *AnalysisCtx, io: Io, alloc: std.mem.Allocator, argv: []const
         argv: []const []const u8,
         output: ?[]u8 = null,
         fn invoke(self: *@This()) !void {
-            self.output = try self.runner.run(self.runner.context, self.io, std.heap.smp_allocator, self.argv);
+            self.output = try self.runner.run(self.runner.context, self.io, util_alloc.gpa, self.argv);
         }
     };
     var call: Call = .{ .runner = ctx.runner orelse return error.EstimatorNotAvailable, .io = io, .argv = argv };
-    defer if (call.output) |output| std.heap.smp_allocator.free(output);
+    defer if (call.output) |output| util_alloc.gpa.free(output);
     const Outcome = union(enum) { done: anyerror!void, expired: Io.Cancelable!void };
     var outcomes: [2]Outcome = undefined;
     var tasks: Io.Select(Outcome) = .init(io, &outcomes);

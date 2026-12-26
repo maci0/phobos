@@ -17,6 +17,8 @@
 //! `notify_announcement_dismissed` / `notify_announcement_wake` (`[{"entry_id":...}]`).
 
 const std = @import("std");
+const util_sort = @import("../util/sort.zig");
+const util_alloc = @import("../util/alloc.zig");
 const sort_strings = @import("../util/sort_strings.zig");
 const registry = @import("../server/registry.zig");
 const clock = @import("../util/clock.zig");
@@ -129,6 +131,8 @@ pub const AnnouncementsCtx = struct {
     refresh_wake: std.Io.Event = .unset,
     /// Handle for the background refresh timer thread, joined in deinit.
     refresh_thread: ?std.Io.Future(void) = null,
+    /// True after daemon `startWorkers`; allows lazy spawn when disabled at boot.
+    workers_started: bool = false,
     /// `[announcements] enable_moonlight`. Moonraker default is true. When
     /// false, remote Moonlight fetches return no XML.
     moonlight_enabled: bool = true,
@@ -138,26 +142,34 @@ pub const AnnouncementsCtx = struct {
     data_path: ?[]const u8 = null,
     local_mtimes: std.StringHashMapUnmanaged(i96) = .empty,
     pending: std.ArrayList(PendingNotification) = .empty,
-    notification_wake: std.Io.Event = .unset,
-    notification_thread: ?std.Io.Future(void) = null,
 
     pub fn setIo(self: *AnnouncementsCtx, io: std.Io) void {
         self.io = io;
     }
 
-    /// Daemon-only timers. Tests perform refreshes and notification ticks directly.
+    /// Daemon-only timer (handles periodic refreshes, dismissal wakes, and queued notifications).
+    /// Defers spawning until needed when both Moonlight and dev_mode are off and no wake/event is pending.
+    /// Tests perform refreshes and notification ticks directly.
     pub fn startWorkers(self: *AnnouncementsCtx) !void {
         if (self.refresh_thread != null) return;
         const io = self.io orelse return error.IoNotSet;
+        self.workers_started = true;
+        if (!self.moonlight_enabled and !self.dev_mode and self.wake_at.load(.monotonic) == no_wake and self.pending.items.len == 0) return;
+        try self.spawnRefreshWorker(io);
+    }
+
+    fn spawnRefreshWorker(self: *AnnouncementsCtx, io: std.Io) !void {
+        if (self.refresh_thread != null) return;
         self.refresh_stop.reset();
-        self.notification_wake.reset();
+        self.refresh_wake.reset();
         self.refresh_thread = try io.concurrent(announcementsRefreshTimerThread, .{self});
-        errdefer {
-            self.refresh_stop.set(io);
-            self.refresh_thread.?.cancel(io);
-            self.refresh_thread = null;
-        }
-        self.notification_thread = try io.concurrent(notificationThread, .{self});
+    }
+
+    fn ensureWorkerStarted(self: *AnnouncementsCtx) void {
+        if (!self.workers_started or self.refresh_thread != null) return;
+        const io = self.io orelse return;
+        self.spawnRefreshWorker(io) catch |err|
+            std.log.warn("failed to start announcements worker: {}", .{err});
     }
 
     /// Built-in feeds (always present, cannot be deleted).
@@ -185,11 +197,9 @@ pub const AnnouncementsCtx = struct {
 
     pub fn deinit(self: *AnnouncementsCtx) void {
         self.refresh_stop.set(self.clock_io);
-        self.notification_wake.set(self.clock_io);
+        self.refresh_wake.set(self.clock_io);
         // `cancel` joins; the feed lists below are freed right after, so a
         // worker still iterating them would read freed memory.
-        if (self.notification_thread) |*worker| _ = worker.cancel(self.clock_io);
-        self.notification_thread = null;
         if (self.refresh_thread) |*th| {
             _ = th.cancel(self.io.?);
             self.refresh_thread = null;
@@ -515,7 +525,7 @@ pub const AnnouncementsCtx = struct {
             const entry = stored.object.get(key) orelse .null;
             candidate.* = .{ .id = id, .key = key, .date = floatMember(entry, "date") orelse 0, .dismissed = boolMember(entry, "dismissed") };
         }
-        std.mem.sort(Candidate, pool, {}, struct {
+        util_sort.stable(Candidate, pool, {}, struct {
             fn lessThan(_: void, a: Candidate, b: Candidate) bool {
                 if (a.dismissed != b.dismissed) return a.dismissed;
                 if (a.date != b.date) return a.date < b.date;
@@ -570,7 +580,8 @@ pub const AnnouncementsCtx = struct {
             std.log.warn("announcement notification '{s}' not queued: {}", .{ method, err });
             return;
         };
-        self.notification_wake.set(io);
+        self.ensureWorkerStarted();
+        self.refresh_wake.set(io);
     }
 
     /// Deliver due callbacks under Core. Tests supply the tick time explicitly.
@@ -591,27 +602,6 @@ pub const AnnouncementsCtx = struct {
         }
         std.mem.copyForwards(PendingNotification, self.pending.items[0..], self.pending.items[due..]);
         self.pending.shrinkRetainingCapacity(self.pending.items.len - due);
-    }
-
-    fn prepareNotificationWait(self: *AnnouncementsCtx) ?std.Io.Clock.Timestamp {
-        self.notification_wake.reset();
-        self.dispatchNotifications(std.Io.Clock.awake.now(self.clock_io).nanoseconds);
-        if (self.pending.items.len == 0) return null;
-        return .{ .clock = .awake, .raw = .{ .nanoseconds = self.pending.items[0].deadline } };
-    }
-
-    fn notificationThread(self: *AnnouncementsCtx) void {
-        const io = self.io.?;
-        while (!self.refresh_stop.isSet()) {
-            const deadline = self.bus.core.run(io, prepareNotificationWait, .{self});
-            if (self.refresh_stop.isSet()) return;
-            if (deadline) |at| {
-                self.notification_wake.waitTimeout(io, .{ .deadline = at }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => return,
-                };
-            } else self.notification_wake.wait(io) catch return;
-        }
     }
 };
 
@@ -778,12 +768,16 @@ fn refreshDeadline(now: i96, next_refresh: i96, wall_now: i64, wake_at: u32) i96
     return @min(next_refresh, now + wake_in * std.time.ns_per_s);
 }
 
-/// Runs under Core, which `handleDismiss` holds while it moves `wake_at`: a
-/// dismissal is either seen here or sets `refresh_wake` after the reset.
+/// Runs under Core, which `handleDismiss` and `queueNotification` hold: any
+/// dismissal or queued notification is either seen here or sets `refresh_wake`
+/// after the reset.
 fn prepareRefreshWait(self: *AnnouncementsCtx, next_refresh: i96) i96 {
     self.refresh_wake.reset();
     const now = std.Io.Clock.awake.now(self.clock_io).nanoseconds;
-    return refreshDeadline(now, next_refresh, clock.wallSecondsInt(self.clock_io), self.wake_at.load(.monotonic));
+    self.dispatchNotifications(now);
+    var deadline = refreshDeadline(now, next_refresh, clock.wallSecondsInt(self.clock_io), self.wake_at.load(.monotonic));
+    if (self.pending.items.len > 0) deadline = @min(deadline, self.pending.items[0].deadline);
+    return deadline;
 }
 
 fn announcementsRefreshTimerThread(self: *AnnouncementsCtx) void {
@@ -804,8 +798,8 @@ fn announcementsRefreshTimerThread(self: *AnnouncementsCtx) void {
         const refresh_due = now >= next_refresh;
         if (!wake_due and !refresh_due) continue;
 
-        // Arena for one cycle. smp_allocator is thread-safe.
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        // Arena for one cycle. util_alloc.gpa is thread-safe.
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         if (wake_due) {
             self.bus.core.run(io, checkWakes, .{ self, arena.allocator() }) catch |err|
@@ -883,6 +877,7 @@ pub fn handleDismiss(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
         const wake = cur_time + @as(f64, @floatFromInt(wt));
         try entry.object.put(alloc, "dismiss_wake", .{ .float = wake });
         _ = c.wake_at.fetchMin(std.math.lossyCast(u32, @ceil(wake)), .monotonic);
+        c.ensureWorkerStarted();
         c.refresh_wake.set(c.clock_io);
     } else {
         try entry.object.put(alloc, "dismiss_wake", .null);
@@ -2417,7 +2412,7 @@ test "announcement workers are opt-in, deliver delayed callbacks and join before
         defer ctx.deinit();
         try testing.expectError(error.IoNotSet, ctx.startWorkers());
         ctx.setIo(io);
-        try testing.expect(ctx.refresh_thread == null and ctx.notification_thread == null);
+        try testing.expect(ctx.refresh_thread == null);
         try ctx.startWorkers();
         {
             var request = std.heap.ArenaAllocator.init(alloc);

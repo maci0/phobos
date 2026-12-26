@@ -18,6 +18,7 @@
 //! network I/O holds Core.
 
 const std = @import("std");
+const util_alloc = @import("../util/alloc.zig");
 const bounded = @import("../util/bounded.zig");
 const webreq = @import("../json/params.zig");
 const error_text = @import("../util/error_text.zig");
@@ -428,7 +429,7 @@ pub const SpoolmanCtx = struct {
             self.emitStatus();
 
             while (!self.ws_stop.isSet()) {
-                var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
                 defer arena.deinit();
                 const msg = w.readMessage(arena.allocator()) catch |err| {
                     if (!self.ws_stop.isSet()) std.log.warn("Spoolman websocket read failed, will reconnect: {}", .{err});
@@ -612,7 +613,7 @@ pub const SpoolmanCtx = struct {
     /// Parse a Spoolman push frame; on a spool deletion, invoke on_spool_deleted.
     /// {"resource":"spool","type":"deleted","payload":{"id":N}}.
     fn handleWsMessage(self: *SpoolmanCtx, data: []const u8) void {
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = std.heap.ArenaAllocator.init(util_alloc.gpa);
         defer arena.deinit();
         const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), data, .{}) catch return;
         if (parsed.value != .object) return;

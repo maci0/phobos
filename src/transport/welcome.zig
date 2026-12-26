@@ -3,6 +3,7 @@
 //! access learns only what the API tells it without access.
 
 const std = @import("std");
+const util_b64 = @import("../util/b64.zig");
 const net = std.Io.net;
 const Writer = std.Io.Writer;
 const Value = std.json.Value;
@@ -23,8 +24,8 @@ const policy = blk: {
     const end = std.mem.find(u8, template, "</style>").?;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(template[start..end], &digest, .{});
-    var hash: [std.base64.standard.Encoder.calcSize(digest.len)]u8 = undefined;
-    _ = std.base64.standard.Encoder.encode(&hash, &digest);
+    var hash: [util_b64.standard.calcSize(digest.len)]u8 = undefined;
+    _ = util_b64.standard.encode(&hash, &digest);
     break :blk "default-src 'none'; style-src 'sha256-" ++ hash ++ "'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 };
 

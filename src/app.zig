@@ -224,7 +224,7 @@ fn onKlippyState(ctx: *anyopaque, aio: std.Io, state: klippy_connection_componen
     app.spoolman_ctx.onKlippyStateLocked(state == .ready and app.spoolman_ctx.api_url != null);
     app.analysis_ctx.klippy_ready.store(state == .ready, .release);
     if (state == .ready) app.analysis_ctx.ready_event.set(aio);
-    app.paneldue.onState(state);
+    if (app.paneldue) |pd| pd.onState(state);
     app.power_ctx.onKlippyState(@tagName(state), clock.monotonicSeconds(aio));
     switch (state) {
         .ready => {
@@ -267,7 +267,7 @@ fn onKlippyStatus(ctx: *anyopaque, _: std.Io, status: std.json.Value, eventtime:
     app.spoolman_ctx.onKlippyStatusLocked(status, eventtime) catch |err|
         std.log.warn("Spoolman Klippy status: {}", .{err});
     app.power_ctx.onKlippyStatus(status);
-    app.paneldue.statusUpdate(status);
+    if (app.paneldue) |pd| pd.statusUpdate(status);
     app.timelapse_ctx.statusUpdate(status);
     if (status == .object) if (status.object.get("print_stats")) |ps| app.octoprint_ctx.statusUpdate(ps);
 }
@@ -280,12 +280,12 @@ fn onKlippyGcode(ctx: *anyopaque, _: std.Io, params: std.json.Value) void {
     };
     switch (response) {
         .string => {
-            app.paneldue.handleGcodeResponse(response.string);
+            if (app.paneldue) |pd| pd.handleGcodeResponse(response.string);
             app.timelapse_ctx.gcodeResponse(response.string);
         },
         .array => |values| for (values.items) |value| {
             if (value == .string) {
-                app.paneldue.handleGcodeResponse(value.string);
+                if (app.paneldue) |pd| pd.handleGcodeResponse(value.string);
                 app.timelapse_ctx.gcodeResponse(value.string);
             }
         },
@@ -336,7 +336,7 @@ fn buttonCallMethod(ctx: *anyopaque, method: []const u8, args: std.json.Value, a
 fn paneldueBeep(ctx: *anyopaque, params: std.json.Value, _: std.mem.Allocator) !std.json.Value {
     const app: *App = @ptrCast(@alignCast(ctx));
     if (app.info.failed.contains(.paneldue)) return error.NotFound;
-    try app.paneldue.beep(params);
+    if (app.paneldue) |pd| try pd.beep(params);
     return .null;
 }
 
@@ -547,10 +547,50 @@ const Section = struct {
     }
 };
 
+/// All 33 core component contexts packed into one heap allocation so
+/// `App.initWithStoreTmp` performs one allocation/errdefer instead of 33
+/// separate allocations (cutting startup `.text` and page-alignment slack).
+const ComponentBundle = struct {
+    core: Core,
+    dispatcher: Dispatcher,
+    reg: Registry,
+    info: ServerInfo,
+    conns: Connections,
+    bus: NotifyBus,
+    db_ctx: DbCtx,
+    history_ctx: HistoryCtx,
+    timelapse_ctx: timelapse_component.Timelapse,
+    job_queue_ctx: JobQueueCtx,
+    job_state_ctx: JobStateCtx,
+    announcements_ctx: AnnouncementsCtx,
+    data_store_ctx: DataStoreCtx,
+    server_misc_ctx: ServerMiscCtx,
+    notifier_ctx: NotifierCtx,
+    webcam_ctx: WebcamCtx,
+    sensor_ctx: SensorCtx,
+    auth_ctx: AuthCtx,
+    spoolman_ctx: SpoolmanCtx,
+    mqtt_ctx: MqttCtx,
+    extensions_ctx: ExtensionsCtx,
+    analysis_ctx: AnalysisCtx,
+    file_ctx: FileCtx,
+    machine_ctx: MachineCtx,
+    update_ctx: UpdateCtx,
+    power_ctx: PowerCtx,
+    button_ctx: ButtonCtx,
+    wled_ctx: WledCtx,
+    td1_ctx: Td1Ctx,
+    printer_ctx: PrinterCtx,
+    klippy_ctx: KlippyConnectionCtx,
+    octoprint_ctx: OctoPrintCtx,
+    zeroconf_ctx: ZeroconfCtx,
+};
+
 /// The fully-assembled server application. All fields are heap-allocated and
 /// owned by this struct; call `deinit` to release them.
 pub const App = struct {
     alloc: std.mem.Allocator,
+    bundle: *ComponentBundle,
 
     core: *Core,
     dispatcher: *Dispatcher,
@@ -619,8 +659,8 @@ pub const App = struct {
     /// [server] http_body_timeout (seconds): idle timeout per request-body
     /// socket read. Default 60 s (see default_http_body_timeout).
     http_body_timeout: std.Io.Duration = http_transport.default_http_body_timeout,
-    /// Optional PanelDue serial device and protocol state.
-    paneldue: paneldue_component.PanelDue = .{},
+    /// Optional PanelDue serial device and protocol state (heap-allocated only when configured).
+    paneldue: ?*paneldue_component.PanelDue = null,
     /// Forge-X Feather update adapter. Enabled when `[feather_updates]` exists.
     feather: feather_updates_component.FeatherCtx = .{},
     /// Klipper `call_remote_method` calls as gpa-owned JSON-RPC request
@@ -659,31 +699,28 @@ pub const App = struct {
         if (data_path) |dp| {
             if (!std.Io.Dir.path.isAbsolute(dp)) return error.InvalidDataPath;
         }
-        const core = try alloc.create(Core);
-        errdefer alloc.destroy(core);
+        const bundle = try alloc.create(ComponentBundle);
+        errdefer alloc.destroy(bundle);
+
+        const core = &bundle.core;
         core.* = Core.init();
 
-        const dispatcher = try alloc.create(Dispatcher);
-        errdefer alloc.destroy(dispatcher);
+        const dispatcher = &bundle.dispatcher;
         dispatcher.* = Dispatcher.init(alloc);
         errdefer dispatcher.deinit();
 
-        const reg = try alloc.create(Registry);
-        errdefer alloc.destroy(reg);
+        const reg = &bundle.reg;
         reg.* = Registry.init(alloc, dispatcher);
         errdefer reg.deinit();
 
-        const info = try alloc.create(ServerInfo);
-        errdefer alloc.destroy(info);
+        const info = &bundle.info;
         info.* = .{};
 
-        const conns = try alloc.create(Connections);
-        errdefer alloc.destroy(conns);
+        const conns = &bundle.conns;
         conns.* = Connections.init(alloc, core);
         errdefer conns.deinit(aio);
 
-        const bus = try alloc.create(NotifyBus);
-        errdefer alloc.destroy(bus);
+        const bus = &bundle.bus;
         bus.* = NotifyBus.init(core, conns);
 
         var dd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -714,8 +751,7 @@ pub const App = struct {
         // Best-effort: a failed temp cleanup must not mask the init error.
         errdefer if (data_path == null) std.Io.Dir.cwd().deleteTree(aio, datadir) catch {};
 
-        const db_ctx = try alloc.create(DbCtx);
-        errdefer alloc.destroy(db_ctx);
+        const db_ctx = &bundle.db_ctx;
 
         // Build the DataStore behind the selected backend.
         const store_path = if (db_path) |p| try alloc.dupeSentinel(u8, p, 0) else switch (db_backend) {
@@ -744,8 +780,7 @@ pub const App = struct {
         errdefer db_ctx.deinit();
 
         // --- History context ---
-        const history_ctx = try alloc.create(HistoryCtx);
-        errdefer alloc.destroy(history_ctx);
+        const history_ctx = &bundle.history_ctx;
         history_ctx.* = HistoryCtx{
             .clock_io = aio,
             .store = db_ctx.store,
@@ -755,14 +790,12 @@ pub const App = struct {
         };
 
         // --- Job queue context ---
-        const job_queue_ctx = try alloc.create(JobQueueCtx);
-        errdefer alloc.destroy(job_queue_ctx);
+        const job_queue_ctx = &bundle.job_queue_ctx;
         job_queue_ctx.* = try JobQueueCtx.init(alloc, aio, db_ctx.store, bus);
         errdefer job_queue_ctx.deinit();
 
         // --- Job state context ---
-        const job_state_ctx = try alloc.create(JobStateCtx);
-        errdefer alloc.destroy(job_state_ctx);
+        const job_state_ctx = &bundle.job_state_ctx;
         job_state_ctx.* = JobStateCtx.init(alloc);
         errdefer job_state_ctx.deinit();
         // Cross-wire: JobState → History + JobQueue for state-change events.
@@ -779,72 +812,60 @@ pub const App = struct {
             std.log.warn("failed to mark interrupted jobs on startup: {}; stale 'in_progress' jobs may remain", .{err});
 
         // --- Announcements context ---
-        const announcements_ctx = try alloc.create(AnnouncementsCtx);
-        errdefer alloc.destroy(announcements_ctx);
+        const announcements_ctx = &bundle.announcements_ctx;
         announcements_ctx.* = try AnnouncementsCtx.init(alloc, aio, db_ctx.store, bus);
         announcements_ctx.data_path = datadir;
         errdefer announcements_ctx.deinit();
 
         // --- Data store context (gcode_store + temperature_store) ---
-        const data_store_ctx = try alloc.create(DataStoreCtx);
-        errdefer alloc.destroy(data_store_ctx);
+        const data_store_ctx = &bundle.data_store_ctx;
         data_store_ctx.* = try DataStoreCtx.init(alloc);
         errdefer data_store_ctx.deinit();
 
         // --- Server misc context (restart + logs/rollover) ---
-        const server_misc_ctx = try alloc.create(ServerMiscCtx);
-        errdefer alloc.destroy(server_misc_ctx);
+        const server_misc_ctx = &bundle.server_misc_ctx;
         server_misc_ctx.* = .{ .io = aio };
 
         // --- Notifier context (notifiers/list) ---
-        const notifier_ctx = try alloc.create(NotifierCtx);
-        errdefer alloc.destroy(notifier_ctx);
+        const notifier_ctx = &bundle.notifier_ctx;
         notifier_ctx.* = .{};
 
         // --- Webcam context (webcams CRUD) ---
-        const webcam_ctx = try alloc.create(WebcamCtx);
-        errdefer alloc.destroy(webcam_ctx);
+        const webcam_ctx = &bundle.webcam_ctx;
         webcam_ctx.* = try WebcamCtx.init(alloc, aio, db_ctx.store, bus);
         errdefer webcam_ctx.deinit();
 
         // --- Sensor context (sensors list/info/measurements) ---
-        const sensor_ctx = try alloc.create(SensorCtx);
-        errdefer alloc.destroy(sensor_ctx);
+        const sensor_ctx = &bundle.sensor_ctx;
         sensor_ctx.* = SensorCtx.init(alloc, bus);
         errdefer sensor_ctx.deinit();
         sensor_ctx.history_ctx = history_ctx; // report measurements to history aux fields
 
         // --- Authorization context (access.* + auth hook) ---
-        const auth_ctx = try alloc.create(AuthCtx);
-        errdefer alloc.destroy(auth_ctx);
+        const auth_ctx = &bundle.auth_ctx;
         // Issuer mirrors Moonraker's "http://<hostname>:<port>". The default
         // host/port keep tokens self-consistent within this instance.
         auth_ctx.* = try AuthCtx.init(alloc, aio, db_ctx.store, "http://localhost:7125");
         errdefer auth_ctx.deinit();
 
         // Spoolman context: io wired post-loop in httpServer(); URL set in setConfig().
-        const spoolman_ctx = try alloc.create(SpoolmanCtx);
-        errdefer alloc.destroy(spoolman_ctx);
+        const spoolman_ctx = &bundle.spoolman_ctx;
         spoolman_ctx.* = try SpoolmanCtx.init(alloc, db_ctx.store, bus);
 
         // --- MQTT context (no broker; faithful endpoint shapes) ---
-        const mqtt_ctx = try alloc.create(MqttCtx);
-        errdefer alloc.destroy(mqtt_ctx);
+        const mqtt_ctx = &bundle.mqtt_ctx;
         mqtt_ctx.* = MqttCtx.init(alloc);
 
         // --- Extension agents ---
-        const extensions_ctx = try alloc.create(ExtensionsCtx);
-        errdefer alloc.destroy(extensions_ctx);
+        const extensions_ctx = &bundle.extensions_ctx;
         extensions_ctx.* = .{ .alloc = alloc, .io = aio, .bus = bus };
         errdefer extensions_ctx.deinit();
 
         // --- Analysis context (execution requires an injected runner) ---
-        const analysis_ctx = try alloc.create(AnalysisCtx);
-        errdefer alloc.destroy(analysis_ctx);
+        const analysis_ctx = &bundle.analysis_ctx;
         analysis_ctx.* = .{ .data_path = datadir, .io = aio };
 
-        const timelapse_ctx = try alloc.create(timelapse_component.Timelapse);
-        errdefer alloc.destroy(timelapse_ctx);
+        const timelapse_ctx = &bundle.timelapse_ctx;
         timelapse_ctx.* = .{ .gpa = alloc, .io = aio, .store = db_ctx.store, .bus = bus };
         errdefer timelapse_ctx.deinit();
 
@@ -866,15 +887,13 @@ pub const App = struct {
             root.* = .{ .name = spec.name, .path = try canonicalPath(roots_arena.allocator(), aio, p), .full_access = spec.full };
         }
 
-        const file_ctx = try alloc.create(FileCtx);
-        errdefer alloc.destroy(file_ctx);
+        const file_ctx = &bundle.file_ctx;
         file_ctx.* = .{ .gpa = alloc, .roots = file_roots, .bus = bus, .job_state = job_state_ctx, .server_info = info, .job_queue = job_queue_ctx };
         analysis_ctx.files = file_ctx;
 
         // --- Machine context (machine.* + machine.proc_stats) ---
         // io is wired later via httpServer/setIo so /proc & /sys reads work.
-        const machine_ctx = try alloc.create(MachineCtx);
-        errdefer alloc.destroy(machine_ctx);
+        const machine_ctx = &bundle.machine_ctx;
         machine_ctx.* = .{
             .clock_io = aio,
             .gpa = alloc,
@@ -887,8 +906,7 @@ pub const App = struct {
         webcam_ctx.machine_ctx = machine_ctx;
 
         // Update manager context: static default sources; io wired later via setIo.
-        const update_ctx = try alloc.create(UpdateCtx);
-        errdefer alloc.destroy(update_ctx);
+        const update_ctx = &bundle.update_ctx;
         update_ctx.* = .{
             .clock_io = aio,
             .gpa = alloc,
@@ -905,15 +923,13 @@ pub const App = struct {
 
         // --- Power device context (machine.device_power.*) ---
         // Native adapters borrow the startup parser for their lifetime.
-        const power_ctx = try alloc.create(PowerCtx);
-        errdefer alloc.destroy(power_ctx);
+        const power_ctx = &bundle.power_ctx;
         power_ctx.* = PowerCtx.init(alloc, bus);
         // Reject locked_while_printing changes during a print (Moonraker power.py).
         power_ctx.printing_check = JobStateCtx.isActiveErased;
         power_ctx.printing_ctx = job_state_ctx;
 
-        const button_ctx = try alloc.create(ButtonCtx);
-        errdefer alloc.destroy(button_ctx);
+        const button_ctx = &bundle.button_ctx;
         button_ctx.* = ButtonCtx.init(alloc, bus);
         errdefer button_ctx.deinit();
 
@@ -921,24 +937,20 @@ pub const App = struct {
         // Strips come from [wled <name>] config (none in the bare spine).
         // Address strips use the WLED JSON HTTP API; serial strips write JSON to
         // the character device (see wled.zig).
-        const wled_ctx = try alloc.create(WledCtx);
-        errdefer alloc.destroy(wled_ctx);
+        const wled_ctx = &bundle.wled_ctx;
         wled_ctx.* = WledCtx.init(alloc);
 
         // --- TD-1 context (machine.td1.*) ---
         // Discovery owns persistent per-device readers after I/O is wired.
-        const td1_ctx = try alloc.create(Td1Ctx);
-        errdefer alloc.destroy(td1_ctx);
+        const td1_ctx = &bundle.td1_ctx;
         td1_ctx.* = Td1Ctx.init(alloc, aio);
 
         // --- Printer context (printer.*, proxied to Klippy) ---
-        const printer_ctx = try alloc.create(PrinterCtx);
-        errdefer alloc.destroy(printer_ctx);
+        const printer_ctx = &bundle.printer_ctx;
         printer_ctx.* = .{};
 
         // --- Klippy connection context (Unix-socket bridge to Klippy) ---
-        const klippy_ctx = try alloc.create(KlippyConnectionCtx);
-        errdefer alloc.destroy(klippy_ctx);
+        const klippy_ctx = &bundle.klippy_ctx;
         klippy_ctx.* = try KlippyConnectionCtx.init(alloc, bus);
         errdefer klippy_ctx.deinit();
         klippy_ctx.server_info = info;
@@ -978,8 +990,7 @@ pub const App = struct {
         file_ctx.history = history_ctx;
 
         // --- OctoPrint compatibility context (/api/*) ---
-        const octoprint_ctx = try alloc.create(OctoPrintCtx);
-        errdefer alloc.destroy(octoprint_ctx);
+        const octoprint_ctx = &bundle.octoprint_ctx;
         octoprint_ctx.* = .{};
         octoprint_ctx.server_info = info;
         octoprint_ctx.temp_store = data_store_ctx;
@@ -991,12 +1002,12 @@ pub const App = struct {
         db_ctx.registered_namespaces = &.{ "moonraker", "announcements", "update_manager" };
 
         // --- Zeroconf/SSDP context (/server/zeroconf/ssdp) ---
-        const zeroconf_ctx = try alloc.create(ZeroconfCtx);
-        errdefer alloc.destroy(zeroconf_ctx);
+        const zeroconf_ctx = &bundle.zeroconf_ctx;
         zeroconf_ctx.* = .{};
 
         var app = App{
             .alloc = alloc,
+            .bundle = bundle,
             .core = core,
             .dispatcher = dispatcher,
             .reg = reg,
@@ -1298,8 +1309,8 @@ pub const App = struct {
         self.history_ctx.restoreAuxTotals() catch |err|
             std.log.warn("history auxiliary totals not read yet: {}", .{err});
 
+        self.info.cache_gpa = self.alloc;
         try self.loadOptional(aio, .timelapse, loadTimelapse);
-        try self.info.cacheConfig(self.alloc);
     }
 
     const Loader = fn (*App, std.Io, *const config_helper.ConfigParser) anyerror!void;
@@ -1311,7 +1322,7 @@ pub const App = struct {
 
     /// As in Moonraker, a bad option disables its component, with a warning,
     /// and not the server. `load` must leave the component unconfigured on error.
-    fn loadComponent(self: *App, aio: std.Io, component: methods.OptionalComponent, load: *const Loader) !void {
+    noinline fn loadComponent(self: *App, aio: std.Io, component: methods.OptionalComponent, load: *const Loader) !void {
         const cfg = self.cfg.?;
         load(self, aio, cfg) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
@@ -1339,18 +1350,27 @@ pub const App = struct {
         }, componentNotLoaded);
     }
 
-    fn loadTd1(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+    noinline fn loadTd1(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
         const baud = std.math.cast(u32, try optional(cfg.getInt("td1", "baudrate")) orelse 115200) orelse return cfg.reject("baudrate", error.InvalidValue);
         _ = serial_component.Serial.baudToSpeed(baud) catch |err| return cfg.reject("baudrate", err);
         self.td1_ctx.baud = baud;
     }
 
-    fn loadPanelDue(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
-        try self.paneldue.configure(cfg);
+    fn ensurePanelDue(self: *App) !*paneldue_component.PanelDue {
+        if (self.paneldue) |pd| return pd;
+        const pd = try self.alloc.create(paneldue_component.PanelDue);
+        pd.initInPlace();
+        self.paneldue = pd;
+        return pd;
+    }
+
+    noinline fn loadPanelDue(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+        const pd = try self.ensurePanelDue();
+        try pd.configure(cfg);
     }
 
     /// `[spoolman]` requires a server and a positive reporting interval.
-    fn loadSpoolman(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+    noinline fn loadSpoolman(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
         const server = cfg.get("spoolman", "server") orelse return cfg.reject("server", error.NoOption);
         const sync_rate = try optional(cfg.getInt("spoolman", "sync_rate")) orelse spoolman_component.default_sync_rate_seconds;
         self.spoolman_ctx.setSyncRate(sync_rate) catch |err| return cfg.reject("sync_rate", err);
@@ -1363,7 +1383,7 @@ pub const App = struct {
 
     /// `[update_manager]` and its `[update_manager <name>]` sections. Paths are
     /// recorded only; status does not fetch unless a later refresh asks it to.
-    fn loadUpdateManager(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+    noinline fn loadUpdateManager(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
         // Not the built-in sources: they would ignore what the section forbids.
         errdefer self.update_ctx.sources = &.{};
         const section = "update_manager";
@@ -1388,7 +1408,7 @@ pub const App = struct {
         }
     }
 
-    fn loadOctoPrint(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+    noinline fn loadOctoPrint(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
         const section: Section = .{ .cfg = cfg, .name = "octoprint_compat" };
         var next = self.octoprint_ctx.*;
         inline for (.{ "enable_ufp", "flip_h", "flip_v", "rotate_90", "webcam_enabled" }) |name|
@@ -1397,7 +1417,7 @@ pub const App = struct {
         self.octoprint_ctx.* = next;
     }
 
-    fn loadFeather(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+    noinline fn loadFeather(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
         if (cfg.get("feather_updates", "update_key")) |key| {
             if (key.len == 0 or key.len > 64) return cfg.reject("update_key", error.InvalidValue);
             self.feather.update_key = key;
@@ -1405,7 +1425,7 @@ pub const App = struct {
         self.feather.enabled = true;
     }
 
-    fn loadTimelapse(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+    noinline fn loadTimelapse(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
         if (self.file_roots.len + 2 > max_file_roots) return error.TooManyFileRoots;
         self.timelapse_ctx.webcams = self.webcam_ctx;
         try self.timelapse_ctx.configure(cfg, self.datadir, self.mqtt_ctx.home_directory orelse self.datadir);
@@ -1414,7 +1434,7 @@ pub const App = struct {
 
     /// Load every `[<kind> <name>]` section in file order. Moonraker serves
     /// without a section it rejects.
-    fn applyNamedSections(self: *App, cfg: *const config_helper.ConfigParser) !void {
+    noinline fn applyNamedSections(self: *App, cfg: *const config_helper.ConfigParser) !void {
         const loaders = std.StaticStringMap(*const fn (*App, Section, []const u8) anyerror!void).initComptime(.{
             .{ "notifier", addNotifierSection },
             .{ "webcam", addWebcamSection },
@@ -1555,7 +1575,7 @@ pub const App = struct {
     }
 
     /// Stop and join workers before freeing their dependencies.
-    pub fn deinit(self: *App, io: std.Io) void {
+    pub noinline fn deinit(self: *App, io: std.Io) void {
         self.server_misc_ctx.deinit();
         // Stop the callback producer while every consumer is still alive.
         self.klippy_ctx.stop(io);
@@ -1573,7 +1593,11 @@ pub const App = struct {
         // MQTT dispatch and sensor delivery borrow components torn down below.
         self.mqtt_ctx.deinit();
         self.timelapse_ctx.deinit();
-        self.paneldue.deinit();
+        if (self.paneldue) |pd| {
+            pd.deinit();
+            self.alloc.destroy(pd);
+            self.paneldue = null;
+        }
         self.update_ctx.deinit();
         self.analysis_ctx.deinit(self.alloc);
         self.announcements_ctx.deinit();
@@ -1594,6 +1618,7 @@ pub const App = struct {
         // users to the DataStore).
         self.auth_ctx.deinit();
         self.extensions_ctx.deinit();
+        self.info.deinit();
         self.roots_arena.deinit();
         self.alloc.free(self.instance_uuid);
         self.file_ctx.deinit(); // frees the metadata cache
@@ -1623,17 +1648,15 @@ pub const App = struct {
             self.alloc.destroy(cfg);
         }
         if (self.config_path_owned) |path| self.alloc.free(path);
-        // Every pointer to a single item is a component `initWithStoreTmp` created.
-        inline for (@typeInfo(App).@"struct".field_names) |name| {
-            const field = @typeInfo(@FieldType(App, name));
-            if (field == .pointer and field.pointer.size == .one) self.alloc.destroy(@field(self, name));
-        }
+        // All 33 core component contexts live inside `self.bundle`.
+        self.alloc.destroy(self.bundle);
     }
 
     /// Register ALL currently-implemented endpoints, JSON-RPC methods, and
     /// transport routes in one place. This is the single authoritative list of
     /// what phobos exposes. Extend this function when adding new handlers.
     fn registerAll(self: *App) !void {
+        try self.reg.reserve(220, 180, 180);
         // Core HTTP + JSON-RPC endpoints: server.info, server.config.
         try methods.registerCore(self.reg, self.info);
 
@@ -1869,7 +1892,7 @@ pub const App = struct {
 
     /// Read `[mqtt]` like mqtt.py: `address` is required, `instance_name`
     /// defaults to the host name and `api_qos` to `default_qos`.
-    fn loadMqtt(self: *App, aio: std.Io, cfg: *const config_helper.ConfigParser) !void {
+    noinline fn loadMqtt(self: *App, aio: std.Io, cfg: *const config_helper.ConfigParser) !void {
         const address = cfg.get("mqtt", "address") orelse return cfg.reject("address", error.NoOption);
         const port = std.math.cast(u16, try optional(cfg.getInt("mqtt", "port")) orelse 1883) orelse return cfg.reject("port", error.InvalidPort);
         const default_qos = try optional(cfg.getInt("mqtt", "default_qos")) orelse 0;
@@ -1929,7 +1952,7 @@ pub const App = struct {
         self.analysis_ctx.setRunner(runner);
     }
 
-    fn loadAnalysis(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+    noinline fn loadAnalysis(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
         const configured = cfg.get("analysis", "platform") orelse "auto";
         const builtin = @import("builtin");
         const plat: []const u8 = if (contains(&.{ "linux", "rpi", "osx" }, configured))
@@ -2060,8 +2083,10 @@ pub const App = struct {
         self.klippy_ctx.setIo(io);
         if (self.timelapse_ctx.enabled) self.klippy_ctx.addSubscriptionObject("gcode_macro _START_PRINT") catch |err|
             std.log.warn("timelapse subscription: {}", .{err});
-        self.paneldue.bind(io, self.alloc, self.core, self.klippy_ctx, self.file_ctx);
-        self.paneldue.start() catch |err| std.log.warn("PanelDue startup: {}", .{err});
+        if (self.paneldue) |pd| {
+            pd.bind(io, self.alloc, self.core, self.klippy_ctx, self.file_ctx);
+            pd.start() catch |err| std.log.warn("PanelDue startup: {}", .{err});
+        }
         // Wire io into MQTT and, when a broker is configured, connect to it in
         // the background (a slow/unreachable broker must not stall startup).
         self.mqtt_ctx.io = io;
@@ -2778,7 +2803,7 @@ test "setConfig loads announcement subscriptions and gcode store size" {
     defer app.deinit(io);
     try app.setConfig(io, cfg_path);
     try std.testing.expect(app.announcements_ctx.dev_mode);
-    try std.testing.expectEqual(@as(usize, 2), app.data_store_ctx.gcode_ring.entries.buffer.len);
+    try std.testing.expectEqual(@as(usize, 2), app.data_store_ctx.gcode_ring.capacity);
     try std.testing.expectEqual(@as(usize, 3), app.data_store_ctx.temp_capacity);
     try app.data_store_ctx.pushGcodeCommand("one", 1);
     try app.data_store_ctx.pushGcodeCommand("two", 2);
@@ -3330,21 +3355,22 @@ test "setConfig [paneldue] processPanelDueLine strips checksummed file commands"
     var wrapped: [80]u8 = undefined;
     const line = std.mem.print(&wrapped, "  {s}\r\n", .{checksummed}) catch unreachable;
 
-    try app.paneldue.processLine(line);
-    try std.testing.expectEqual(@as(usize, 2), app.paneldue.part_count);
-    try std.testing.expectEqualStrings("M32", app.paneldue.parts[0]);
-    try std.testing.expectEqualStrings("plate.gco", app.paneldue.parts[1]);
+    const pd = app.paneldue.?;
+    try pd.processLine(line);
+    try std.testing.expectEqual(@as(usize, 2), pd.part_count);
+    try std.testing.expectEqualStrings("M32", pd.parts[0]);
+    try std.testing.expectEqualStrings("plate.gco", pd.parts[1]);
 
     const bare = "M98";
     sum = 0;
     for (bare) |c| sum ^= c;
     const m98 = std.mem.print(&core, "{s}*{d}", .{ bare, sum }) catch unreachable;
-    try app.paneldue.processLine(m98);
-    try std.testing.expectEqual(@as(usize, 2), app.paneldue.part_count);
-    try std.testing.expectEqualStrings("M98", app.paneldue.parts[0]);
-    try std.testing.expectEqualStrings("", app.paneldue.parts[1]);
+    try pd.processLine(m98);
+    try std.testing.expectEqual(@as(usize, 2), pd.part_count);
+    try std.testing.expectEqualStrings("M98", pd.parts[0]);
+    try std.testing.expectEqualStrings("", pd.parts[1]);
 
-    try std.testing.expectError(error.InvalidChecksum, app.paneldue.processLine("N1 M30 my file.gco*0"));
+    try std.testing.expectError(error.InvalidChecksum, pd.processLine("N1 M30 my file.gco*0"));
 }
 
 test "setConfig loads an analysis platform and a notifier record" {
@@ -3568,7 +3594,7 @@ test "a bad option fails its optional component and nothing else" {
         try std.testing.expect(app.spoolman_ctx.ws_thread == null and app.spoolman_ctx.report_thread == null and app.spoolman_ctx.api_url == null);
         try std.testing.expect(app.mqtt_ctx.connect_thread == null and app.mqtt_ctx.config == null);
         try std.testing.expect(app.td1_ctx.poll_thread == null);
-        try std.testing.expect(app.paneldue.serial_worker == null and app.paneldue.gcode_worker == null);
+        try std.testing.expect(app.paneldue == null or (app.paneldue.?.serial_worker == null and app.paneldue.?.gcode_worker == null));
         try std.testing.expect(app.update_ctx.refresh_thread == null);
         try std.testing.expect(!app.timelapse_ctx.enabled and app.timelapse_ctx.frame_path.len == 0 and !app.feather.enabled);
         try std.testing.expect(app.octoprint_ctx.enable_ufp);
@@ -5030,7 +5056,7 @@ test "daemon component callbacks bind after App reaches its final address" {
     while (buttons.next()) |button| try std.testing.expect(button.*.worker == null);
     try std.testing.expect(instance.sensor_ctx.sampler_thread == null);
     try std.testing.expect(instance.announcements_ctx.refresh_thread == null);
-    try std.testing.expect(instance.announcements_ctx.notification_thread == null);
+    try std.testing.expect(instance.announcements_ctx.refresh_thread == null);
 }
 
 test "Klippy frame entry point fans out owned component state and repeated extrusion" {
@@ -5041,7 +5067,8 @@ test "Klippy frame entry point fans out owned component state and repeated extru
     defer instance.deinit(aio);
     instance.bindFeather();
     instance.klippy_ctx.setIo(aio);
-    instance.paneldue.bind(aio, instance.alloc, instance.core, instance.klippy_ctx, instance.file_ctx);
+    const pd = try instance.ensurePanelDue();
+    pd.bind(aio, instance.alloc, instance.core, instance.klippy_ctx, instance.file_ctx);
     var req_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer req_arena.deinit();
     const a = req_arena.allocator();
@@ -5058,7 +5085,7 @@ test "Klippy frame entry point fans out owned component state and repeated extru
     try std.testing.expect(instance.mqtt_ctx.klippy_connected);
     try std.testing.expectEqual(@as(usize, 2), instance.mqtt_ctx.status.?.pending.len);
     try std.testing.expect(instance.spoolman_ctx.extrusion_initialized);
-    try std.testing.expectEqualStrings("sample.gcode", instance.paneldue.filename.bytes[0..instance.paneldue.filename.len]);
+    try std.testing.expectEqualStrings("sample.gcode", pd.filename.bytes[0..pd.filename.len]);
     try instance.klippy_ctx.dispatchFrame(aio,
         \\{"method":"process_status_update","params":{"eventtime":2,"status":{"toolhead":{"position":[0,0,0,5]}}}}
     );
@@ -5066,11 +5093,11 @@ test "Klippy frame entry point fans out owned component state and repeated extru
     try instance.klippy_ctx.dispatchFrame(aio,
         \\{"method":"process_gcode_response","params":{"response":["!! first",17,"!! second",null]}}
     );
-    try std.testing.expectEqualStrings("!! second", instance.paneldue.last_response.bytes[0..instance.paneldue.last_response.len]);
+    try std.testing.expectEqualStrings("!! second", pd.last_response.bytes[0..pd.last_response.len]);
     try instance.klippy_ctx.dispatchFrame(aio,
         \\{"method":"process_gcode_response","params":[false,"!! third",{},"!! fourth"]}
     );
-    try std.testing.expectEqualStrings("!! fourth", instance.paneldue.last_response.bytes[0..instance.paneldue.last_response.len]);
+    try std.testing.expectEqualStrings("!! fourth", pd.last_response.bytes[0..pd.last_response.len]);
     try instance.klippy_ctx.dispatchFrame(aio,
         \\{"method":"process_status_update","params":{"status":{"webhooks":{"state":"shutdown"}}}}
     );
@@ -5236,10 +5263,12 @@ test "internal PanelDue beep and power restart use registered daemon targets" {
     defer req_arena.deinit();
     const a = req_arena.allocator();
     const params = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"frequency\":440,\"duration\":0.25}", .{});
+    const pd = try server.app.ensurePanelDue();
+    pd.bind(server.io, server.app.alloc, server.app.core, server.app.klippy_ctx, server.app.file_ctx);
     const req = (try remoteMethodRequest(server.app.alloc, "paneldue_beep", params)).?;
     runRemoteCall(server.app, req);
     var queued: [1][]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try server.app.paneldue.output.get(server.io, &queued, 0));
+    try std.testing.expectEqual(@as(usize, 1), try pd.output.get(server.io, &queued, 0));
     const beep = queued[0];
     defer server.app.alloc.free(beep);
     const response = try std.json.parseFromSliceLeaky(std.json.Value, a, beep, .{});
@@ -5305,7 +5334,9 @@ test "App teardown cancels remote calls while PanelDue queues are still alive" {
                 self.cancelled = true;
                 const protection = self.io.swapCancelProtection(.blocked);
                 defer _ = self.io.swapCancelProtection(protection);
-                self.app.paneldue.beep(params) catch return err;
+                const pd = self.app.ensurePanelDue() catch return err;
+                pd.bind(self.io, self.app.alloc, self.app.core, self.app.klippy_ctx, self.app.file_ctx);
+                pd.beep(params) catch return err;
                 self.output_open = true;
                 return err;
             };

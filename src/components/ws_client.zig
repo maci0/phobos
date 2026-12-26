@@ -6,6 +6,7 @@
 //! writes for pong/close, with bounded message assembly.
 
 const std = @import("std");
+const util_b64 = @import("../util/b64.zig");
 const net = std.Io.net;
 const Io = std.Io;
 const tls_transport = @import("../util/tls.zig");
@@ -147,7 +148,7 @@ pub const WsClient = struct {
         var nonce: [16]u8 = undefined;
         try self.io.randomSecure(&nonce);
         var key: [24]u8 = undefined;
-        _ = std.base64.standard.Encoder.encode(&key, &nonce);
+        _ = util_b64.standard.encode(&key, &nonce);
         const w = self.output();
         try w.print(
             "GET {s} HTTP/1.1\r\nHost: {s}{s}{s}:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n",
@@ -254,7 +255,7 @@ fn validateHandshake(bytes: []const u8, key: []const u8) !void {
     var digest: [20]u8 = undefined;
     sha1.final(&digest);
     var accept: [28]u8 = undefined;
-    _ = std.base64.standard.Encoder.encode(&accept, &digest);
+    _ = util_b64.standard.encode(&accept, &digest);
     var headers = std.http.HeaderIterator.init(bytes);
     var upgraded = false;
     var connected = false;

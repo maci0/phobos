@@ -8,6 +8,7 @@
 //! equality against the captures is `conformance/replay.py`.
 
 const std = @import("std");
+const util_sort = @import("../util/sort.zig");
 const jsonrpc = @import("../jsonrpc.zig");
 const methods_mod = @import("../server/methods.zig");
 
@@ -116,7 +117,7 @@ test "conformance: every golden case matches the Moonraker result keys or error 
                 if (result != .object) return error.TestUnexpectedResult;
                 const got = try alloc.dupe([]const u8, result.object.keys());
                 defer alloc.free(got);
-                std.mem.sort([]const u8, got, {}, lessThanStr);
+                util_sort.stable([]const u8, got, {}, lessThanStr);
                 try testing.expectEqual(want.len, got.len);
                 for (want, got) |w, g| try testing.expectEqualStrings(w, g);
             },

@@ -16,6 +16,7 @@
 //! DNS and snapshot GET run off Core with 2 s deadlines each.
 
 const std = @import("std");
+const util_sort = @import("../util/sort.zig");
 const jv = @import("../json/value.zig");
 const registry = @import("../server/registry.zig");
 const sleep = @import("../util/sleep.zig");
@@ -319,7 +320,7 @@ pub const WebcamCtx = struct {
             var it = ns_data.object.iterator();
             while (it.next()) |e| try entries.append(a, .{ .uid = e.key_ptr.*, .data = e.value_ptr.* });
         }
-        std.mem.sort(Entry, entries.items, {}, struct {
+        util_sort.stable(Entry, entries.items, {}, struct {
             fn lessThan(_: void, x: Entry, y: Entry) bool {
                 return std.mem.lessThan(u8, x.uid, y.uid);
             }

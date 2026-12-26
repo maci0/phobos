@@ -1,5 +1,7 @@
 //! Agent registration, bidirectional RPC and Klippy remote methods.
 const std = @import("std");
+const util_sort = @import("../util/sort.zig");
+const util_alloc = @import("../util/alloc.zig");
 const Io = std.Io;
 const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
@@ -24,7 +26,7 @@ const Waiter = struct {
 };
 
 pub const ExtensionsCtx = struct {
-    alloc: std.mem.Allocator = std.heap.smp_allocator,
+    alloc: std.mem.Allocator = util_alloc.gpa,
     bus: ?*notify.NotifyBus = null,
     io: ?Io = null,
     klippy: ?*KlippyCtx = null,
@@ -167,7 +169,7 @@ pub fn handleList(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) 
         // a seeded replay must give the same list.
         const ids = try alloc.dupe(u64, self.agents.values());
         defer alloc.free(ids);
-        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+        util_sort.stable(u64, ids, {}, std.sort.asc(u64));
         for (ids) |id| {
             const conn = conns.pin(io, id) catch continue;
             defer conns.unpin(io, conn);

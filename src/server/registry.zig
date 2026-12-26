@@ -107,10 +107,34 @@ pub const Registry = struct {
         find: *const fn (*anyopaque, RequestType, path: []const u8) ?*const Route,
     };
 
-    const VerbSlots = std.EnumArray(RequestType, ?u32);
+    const VerbSlots = struct {
+        const empty_slot: u16 = std.math.maxInt(u16);
+        idx: [3]u16 = @splat(empty_slot),
+
+        inline fn initEmpty() @This() {
+            return .{};
+        }
+
+        inline fn get(self: @This(), verb: RequestType) ?usize {
+            const v = self.idx[@backingInt(verb)];
+            return if (v == empty_slot) null else v;
+        }
+
+        inline fn set(self: *@This(), verb: RequestType, route_idx: u16) void {
+            self.idx[@backingInt(verb)] = route_idx;
+        }
+    };
 
     pub fn init(alloc: std.mem.Allocator, dispatcher: *jsonrpc.Dispatcher) Registry {
         return .{ .alloc = alloc, .dispatcher = dispatcher };
+    }
+
+    /// Pre-size routing tables before `App.registerAll` so startup performs zero
+    /// hash-map or list rehashes and leaves no fragmented half-sized slabs.
+    pub fn reserve(self: *Registry, route_cap: usize, path_cap: usize, method_cap: u32) !void {
+        try self.routes.ensureTotalCapacityPrecise(self.alloc, route_cap);
+        try self.path_index.ensureTotalCapacity(self.alloc, @intCast(path_cap));
+        try self.dispatcher.methods.ensureTotalCapacity(method_cap);
     }
 
     pub fn deinit(self: *Registry) void {
@@ -139,6 +163,137 @@ pub const Registry = struct {
         return self.registerEndpointWithRaw(def, ctx, handler, raw_handler);
     }
 
+    const max_compiled_routes = 4;
+
+    /// Pack a `[]const TransportType` into a 4-bit mask at comptime so
+    /// endpoint descriptors store zero transport pointers.
+    fn transportMask(comptime transports: []const TransportType) u4 {
+        var mask: u4 = 0;
+        for (transports) |t| mask |= @as(u4, 1) << @backingInt(t);
+        return mask;
+    }
+
+    /// Map a 4-bit transport mask to its static `.rodata` slice without a
+    /// `.data.rel.ro` pointer table (zero PIE relocations).
+    fn transportSlice(mask: u4) []const TransportType {
+        inline for (0..16) |m| {
+            if (mask == m) {
+                const arr = comptime blk: {
+                    var count: usize = 0;
+                    for (std.enums.values(TransportType)) |t| {
+                        if ((m & (@as(usize, 1) << @backingInt(t))) != 0) count += 1;
+                    }
+                    var out: [count]TransportType = undefined;
+                    var k: usize = 0;
+                    for (std.enums.values(TransportType)) |t| {
+                        if ((m & (@as(usize, 1) << @backingInt(t))) != 0) {
+                            out[k] = t;
+                            k += 1;
+                        }
+                    }
+                    break :blk out;
+                };
+                return &arr;
+            }
+        }
+        unreachable;
+    }
+
+    /// Pointer-free endpoint descriptor stored in pure `.rodata` (zero `.data.rel.ro`
+    /// dirty pages and zero PIE relocations across all ~180 registered endpoints).
+    const EndpointMeta = struct {
+        flags: u8,
+        route_len: u8,
+        remote_verb: RequestType,
+        identity_mask: u4,
+        verbs: [max_compiled_routes]RequestType,
+        path_len: u16,
+        rpc_lens: [max_compiled_routes]u16,
+        remote_rpc_len: u16,
+
+        inline fn wrapResult(self: EndpointMeta) bool {
+            return (self.flags & 0x01) != 0;
+        }
+        inline fn authRequired(self: EndpointMeta) bool {
+            return (self.flags & 0x02) != 0;
+        }
+        inline fn offCore(self: EndpointMeta) bool {
+            return (self.flags & 0x04) != 0;
+        }
+        inline fn keepsTurn(self: EndpointMeta) bool {
+            return (self.flags & 0x08) != 0;
+        }
+        inline fn transportsMask(self: EndpointMeta) u4 {
+            return @intCast(self.flags >> 4);
+        }
+    };
+
+    /// Single non-inlined runtime registration path shared by all ~180 endpoints
+    /// so `App.registerAll` stays compact (~4 KiB instead of ~50 KiB).
+    noinline fn registerCompiled(
+        self: *Registry,
+        meta: *const EndpointMeta,
+        strings: []const u8,
+        ctx: *anyopaque,
+        handler: HandlerFn,
+        raw_handler: ?RawHandlerFn,
+    ) !void {
+        const m = meta.*;
+        var pos: usize = 0;
+        const path = strings[pos .. pos + m.path_len];
+        pos += m.path_len;
+        const transports = transportSlice(m.transportsMask());
+        const slots = try self.path_index.getOrPutValue(self.alloc, path, .initEmpty());
+        for (0..m.route_len) |i| {
+            const verb = m.verbs[i];
+            const idx: u16 = @intCast(self.routes.items.len);
+            try self.routes.append(self.alloc, .{
+                .path = path,
+                .method = verb,
+                .wrap_result = m.wrapResult(),
+                .auth_required = m.authRequired(),
+                .transports = transports,
+                .ctx = ctx,
+                .handler = handler,
+                .raw_handler = raw_handler,
+                .off_core = m.offCore(),
+                .identity = (m.identity_mask & (@as(u4, 1) << @intCast(i))) != 0,
+            });
+            slots.value_ptr.set(verb, idx);
+        }
+        const has_rpc = m.remote_rpc_len != 0 or blk: {
+            for (0..m.route_len) |i| if (m.rpc_lens[i] != 0) break :blk true;
+            break :blk false;
+        };
+        if (has_rpc) {
+            const base_entry: jsonrpc.Entry = .{
+                .ctx = ctx,
+                .handler = handler,
+                .raw_handler = raw_handler,
+                .off_core = m.offCore(),
+                .keeps_turn = m.keepsTurn(),
+                .auth_required = m.authRequired(),
+                .verb = m.remote_verb,
+                .transports = transports,
+            };
+            if (m.remote_rpc_len != 0) {
+                const name = strings[pos .. pos + m.remote_rpc_len];
+                try self.dispatcher.registerEntry(name, base_entry);
+            } else {
+                for (0..m.route_len) |i| {
+                    const len = m.rpc_lens[i];
+                    if (len != 0) {
+                        const name = strings[pos .. pos + len];
+                        pos += len;
+                        var verb_entry = base_entry;
+                        verb_entry.verb = m.verbs[i];
+                        try self.dispatcher.registerEntry(name, verb_entry);
+                    }
+                }
+            }
+        }
+    }
+
     fn registerEndpointWithRaw(
         self: *Registry,
         comptime def: ApiDef,
@@ -146,51 +301,66 @@ pub const Registry = struct {
         handler: HandlerFn,
         raw_handler: ?RawHandlerFn,
     ) !void {
-        const multi = comptime (def.methods.len > 1 or def.multi_verb);
-
-        // HTTP routes: one per verb.
-        inline for (def.methods) |verb| {
-            const idx: u32 = @intCast(self.routes.items.len);
-            try self.routes.append(self.alloc, .{
-                .path = def.path,
-                .method = verb,
-                .wrap_result = def.wrap_result,
-                .auth_required = def.auth_required,
-                .transports = def.transports,
-                .ctx = ctx,
-                .handler = handler,
-                .raw_handler = raw_handler,
-                .off_core = def.off_core,
-                .identity = comptime jsonrpc.takesIdentity(deriveNameConst(def.path, verb, multi)),
-            });
-            const slots = try self.path_index.getOrPutValue(self.alloc, def.path, .initFill(null));
-            slots.value_ptr.set(verb, idx);
-        }
-
-        // JSON-RPC methods: derived only when a non-HTTP transport exists, to
-        // mirror Moonraker (`transports != TransportType.HTTP`).
-        if (comptime hasNonHttpTransport(def.transports)) {
-            const entry: jsonrpc.Entry = .{
-                .ctx = ctx,
-                .handler = handler,
-                .raw_handler = raw_handler,
-                .off_core = def.off_core,
-                .keeps_turn = def.brief or def.is_remote,
-                .auth_required = def.auth_required,
-                .verb = def.methods[0],
-                .transports = def.transports,
-            };
-            if (comptime def.is_remote) {
-                // Klipper-proxied: one plain dotted method regardless of verbs.
-                try self.dispatcher.registerEntry(comptime deriveNameConst(def.path, def.methods[0], false), entry);
-            } else {
-                inline for (def.methods) |verb| {
-                    var verb_entry = entry;
-                    verb_entry.verb = verb;
-                    try self.dispatcher.registerEntry(comptime deriveNameConst(def.path, verb, multi), verb_entry);
+        comptime std.debug.assert(def.methods.len <= max_compiled_routes);
+        const compiled = comptime blk: {
+            const multi = def.methods.len > 1 or def.multi_verb;
+            const non_http = hasNonHttpTransport(def.transports);
+            var verbs: [max_compiled_routes]RequestType = @splat(.GET);
+            var rpc_lens: [max_compiled_routes]u16 = @splat(0);
+            var identity_mask: u4 = 0;
+            var total_bytes: usize = def.path.len;
+            var rpc_names: [max_compiled_routes][]const u8 = @splat("");
+            for (def.methods, 0..) |verb, i| {
+                verbs[i] = verb;
+                const derived = deriveNameConst(def.path, verb, multi);
+                if (jsonrpc.takesIdentity(derived)) identity_mask |= @as(u4, 1) << @intCast(i);
+                if (non_http and !def.is_remote) {
+                    rpc_names[i] = derived;
+                    rpc_lens[i] = @intCast(derived.len);
+                    total_bytes += derived.len;
                 }
             }
-        }
+            const remote_name: []const u8 = if (non_http and def.is_remote) deriveNameConst(def.path, def.methods[0], false) else "";
+            total_bytes += remote_name.len;
+            var buf: [total_bytes]u8 = undefined;
+            var pos: usize = 0;
+            @memcpy(buf[pos .. pos + def.path.len], def.path);
+            pos += def.path.len;
+            if (remote_name.len != 0) {
+                @memcpy(buf[pos .. pos + remote_name.len], remote_name);
+                pos += remote_name.len;
+            } else {
+                for (0..def.methods.len) |i| {
+                    const name = rpc_names[i];
+                    if (name.len != 0) {
+                        @memcpy(buf[pos .. pos + name.len], name);
+                        pos += name.len;
+                    }
+                }
+            }
+            const flags: u8 =
+                (@as(u8, @intFromBool(def.wrap_result)) << 0) |
+                (@as(u8, @intFromBool(def.auth_required)) << 1) |
+                (@as(u8, @intFromBool(def.off_core)) << 2) |
+                (@as(u8, @intFromBool(def.brief or def.is_remote)) << 3) |
+                (@as(u8, transportMask(def.transports)) << 4);
+            break :blk .{
+                .meta = EndpointMeta{
+                    .flags = flags,
+                    .route_len = def.methods.len,
+                    .remote_verb = def.methods[0],
+                    .identity_mask = identity_mask,
+                    .verbs = verbs,
+                    .path_len = @intCast(def.path.len),
+                    .rpc_lens = rpc_lens,
+                    .remote_rpc_len = @intCast(remote_name.len),
+                },
+                .strings = buf,
+            };
+        };
+        const meta: EndpointMeta = compiled.meta;
+        const strings = compiled.strings;
+        return self.registerCompiled(&meta, &strings, ctx, handler, raw_handler);
     }
 
     /// Answer every endpoint registered with `ctx` through `handler`. Routes,

@@ -1,8 +1,9 @@
 const std = @import("std");
+const util_sort = @import("sort.zig");
 
 /// Stably sorts byte strings in lexicographic order without allocating.
 pub inline fn sort(strings: [][]const u8) void {
-    std.mem.sort([]const u8, strings, {}, lessThan);
+    util_sort.stable([]const u8, strings, {}, lessThan);
 }
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
