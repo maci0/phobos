@@ -26,7 +26,7 @@ No minimum kernel version is guaranteed; release validation checks ELF/ABI only 
 ### What was verified
 
 - **v0.2.3**: all 7 profiles passed ELF/ABI/static/checksum checks; native CI ran full suites + smoke tests on x86-64 and AArch64; all 5 ARM32 binaries ran inside Forge-X 1.4.2 chroot with real Klippy (262-object subscriptions, private Fluidd DB keys, dir capacity, history, advancing temperature stores) plus C/Zig FP probes; Cortex-A7 installed on printer ([verification.json](perf/optimization-20261023/verification.json)).
-- **v0.15.1+ (`db176e8`)**: all 8 profiles built and ELF/ABI/static/checksum verified via `scripts/build-release.sh`; Cortex-A7 and x86-64 benchmarked vs Moonraker on printer and 4-CPU VM on 2026-12-26 ([PERFORMANCE.md](PERFORMANCE.md), [MEMORY.md](MEMORY.md)). Other models uncertified.
+- **v0.16.0**: all 8 static profiles built, ELF/ABI/reproducibility/checksum verified, native-smoked on x86-64 and AArch64, and SLSA-attested in CI; Cortex-A7 and x86-64 benchmarked at `db176e8` vs Moonraker on printer and 4-CPU VM on 2026-12-26 ([PERFORMANCE.md](PERFORMANCE.md), [MEMORY.md](MEMORY.md)). Other models uncertified.
 - **v0.15.0**: Cortex-A7 and x86-64 benchmarked vs Moonraker on printer and VM on 2026-12-26 ([v0.15.0 METHOD](perf/20261226-v0.15.0/METHOD.md)). Other models uncertified.
 - **v0.2.1**: all 5 ARM32 binaries passed Forge-X 1.4.2 chroot smoke tests on Cortex-A7 / Linux 5.4.61 (startup, Klippy queries, SQLite history/FP checks, dir stats; [arm32-smoke-v0.2.1.json](perf/arm32-smoke-v0.2.1.json)). Running ARMv6 on ARMv7 does not certify native ARMv6; v0.2.1 AArch64 was ELF-checked only (native AArch64 CI is not a printer test).
 

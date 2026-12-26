@@ -1,6 +1,6 @@
 # Performance
 
-Speed comparison of **phobos v0.15.1+ (`db176e8`) vs Moonraker, measured 2026-12-26** on printer and PC. Programs, hashes, test data, and limits: [METHOD.md](perf/20261226-db176e8/METHOD.md); earlier [v0.15.0](perf/20261226-v0.15.0/METHOD.md) and October v0.2.3 archive [below](#v023-on-2026-10-23).
+Speed comparison of **phobos v0.16.0 (`db176e8`) vs Moonraker, measured 2026-12-26** on printer and PC. Programs, hashes, test data, and limits: [METHOD.md](perf/20261226-db176e8/METHOD.md); earlier [v0.15.0](perf/20261226-v0.15.0/METHOD.md) and October v0.2.3 archive [below](#v023-on-2026-10-23).
 
 ## Result
 
@@ -16,21 +16,21 @@ FlashForge Adventurer 5M, Forge-X 1.4.2, dual-core Cortex-A7, Forge-X Moonraker 
 | --- | ---: | ---: | ---: | ---: |
 | info-50 | 0.37 | 6.22 | 3.09 | 9.42 |
 | independent-75 | 0.98 | 8.99 | 6.85 | 24.8 |
-| database64k-10 | 2.00 | 11.3 | 5.74 | 17.1 |
+| database64k-10 | 2.00 | 11.3 | 5.74 | 17.0 |
 | history-10 | 3.92 | 21.3 | 7.73 | 24.1 |
 | klippy-config-2 | 8.33 | 43.2 | 291 | 319 |
 
 Workloads: `info` = `/server/info`; `independent` = mixed reads; `database64k` = 64 KiB DB item; `history` = 20 jobs; `klippy-config` = ~350 KB full Klipper config (Klipper replies on its 250 ms tick; at 60 req/trial, p99 is max).
 
-![CPU on the printer in percent of one core, phobos db176e8 against Moonraker: server info 1.83 and 31.0, mixed reads 7.30 and 67.1, job history 3.93 and 21.4, database item 2.01 and 11.3, large Klipper config 1.69 and 8.73](perf/20261226-db176e8/printer/cpu.png)
-![p99 reply time on the printer in milliseconds, phobos db176e8 against Moonraker, as in the table above](perf/20261226-db176e8/printer/latency.png)
-![Requests served on the printer: phobos db176e8 and Moonraker both keep up with every offered rate](perf/20261226-db176e8/printer/throughput.png)
+![CPU on the printer in percent of one core, phobos v0.16.0 against Moonraker: server info 1.83 and 31.0, mixed reads 7.30 and 67.1, job history 3.93 and 21.4, database item 2.01 and 11.3, large Klipper config 1.69 and 8.73](perf/20261226-db176e8/printer/cpu.png)
+![p99 reply time on the printer in milliseconds, phobos v0.16.0 against Moonraker, as in the table above](perf/20261226-db176e8/printer/latency.png)
+![Requests served on the printer: phobos v0.16.0 and Moonraker both keep up with every offered rate](perf/20261226-db176e8/printer/throughput.png)
 
 ### Subscriptions
 
 21 new WebSocket subscriptions to all 280 objects per trial (126 total). Medians (trial ranges in [subscriptions.json](perf/20261226-db176e8/printer/subscriptions.json)):
 
-| | phobos (`db176e8`) | Moonraker |
+| | phobos v0.16.0 (`db176e8`) | Moonraker |
 | --- | ---: | ---: |
 | CPU ms/subscription ↓ | 35.2 | 72.9 |
 | Planned start to decoded reply p50 (ms) ↓ | 239 | 272 |
@@ -50,9 +50,9 @@ Zero-DOM raw JSON subscription forwarding cut phobos CPU from 50.0 to 35.2 ms/su
 | database64k-100 | 0.130 | 0.660 | 0.57 | 1.58 |
 | klippy-config-50 | 0.440 | 1.92 | 2.77 | 5.17 |
 
-![CPU on the PC in percent of one core, phobos db176e8 against Moonraker: server info 2.19 and 28.3, mixed reads 1.00 and 13.2, database item 1.29 and 6.57, large Klipper config 2.20 and 9.58](perf/20261226-db176e8/pc/cpu.png)
-![p99 reply time on the PC in milliseconds, phobos db176e8 against Moonraker, as in the table above](perf/20261226-db176e8/pc/latency.png)
-![Requests served on the PC: phobos db176e8 and Moonraker both keep up with every offered rate](perf/20261226-db176e8/pc/throughput.png)
+![CPU on the PC in percent of one core, phobos v0.16.0 against Moonraker: server info 2.19 and 28.3, mixed reads 0.995 and 13.2, database item 1.29 and 6.57, large Klipper config 2.20 and 9.58](perf/20261226-db176e8/pc/cpu.png)
+![p99 reply time on the PC in milliseconds, phobos v0.16.0 against Moonraker, as in the table above](perf/20261226-db176e8/pc/latency.png)
+![Requests served on the PC: phobos v0.16.0 and Moonraker both keep up with every offered rate](perf/20261226-db176e8/pc/throughput.png)
 
 ## v0.2.3 on 2026-10-23
 

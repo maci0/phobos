@@ -1,11 +1,11 @@
-# phobos v0.15.1+ (`db176e8`) against Moonraker, 2026-12-26
+# phobos v0.16.0 (`db176e8`) against Moonraker, 2026-12-26
 
-Both runs used [`printer_bench.py`](../../../tools/perf_harness/printer_bench.py), following the [2026-10-23 method](../optimization-20261023/METHOD.md). Measured binaries were built by `scripts/build-release.sh` (`ReleaseFast`, Zig 0.17.1, static musl) from commit `db176e8`:
+Both runs used [`printer_bench.py`](../../../tools/perf_harness/printer_bench.py), following the [2026-10-23 method](../optimization-20261023/METHOD.md). Measured binaries were built by `scripts/build-release.sh` (`ReleaseFast`, Zig 0.17.1, static musl) from commit `db176e8` (released as `v0.16.0` with only a `src/util/sort.zig` asymmetric rotation-merge fix, updated welcome-page SVG, and version bump):
 
 | Program | SHA-256 |
 | --- | --- |
-| `phobos-v0.15.1-arm-linux-musleabihf` | `0dfd1150cec5f9c87fa408e5d1ab9e9fda7c421104240ae9b49961d92d832920` |
-| `phobos-v0.15.1-x86_64-linux-musl` | `2212a2e0990667f7e670c0576ed38a7fcee1509cc97fe4f7480095ec0b5a06de` |
+| `phobos-v0.15.1-arm-linux-musleabihf` (`db176e8`) | `0dfd1150cec5f9c87fa408e5d1ab9e9fda7c421104240ae9b49961d92d832920` |
+| `phobos-v0.15.1-x86_64-linux-musl` (`db176e8`) | `2212a2e0990667f7e670c0576ed38a7fcee1509cc97fe4f7480095ec0b5a06de` |
 
 ## Shared protocol
 
@@ -35,5 +35,5 @@ Published: `summary.json`, `idle-trials.json`, `checks.json`, `{phobos,moonraker
 uv run --locked python tools/perf_harness/plot_perf.py \
   --input docs/perf/20261226-db176e8/printer/summary.json \
   --output-dir docs/perf/20261226-db176e8/printer \
-  --title 'phobos v0.15.1+ (db176e8) vs Moonraker, Forge-X Cortex-A7'
+  --title 'phobos v0.16.0 (db176e8) vs Moonraker, Forge-X Cortex-A7'
 ```

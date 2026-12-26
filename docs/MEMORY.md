@@ -1,6 +1,6 @@
 # Memory footprint
 
-RSS comparison of **phobos v0.15.1+ (`db176e8`) vs Moonraker, measured 2026-12-26**. Programs, hashes, test data, and limits: [METHOD.md](perf/20261226-db176e8/METHOD.md); CPU/latency from the same runs: [PERFORMANCE.md](PERFORMANCE.md).
+RSS comparison of **phobos v0.16.0 (`db176e8`) vs Moonraker, measured 2026-12-26**. Programs, hashes, test data, and limits: [METHOD.md](perf/20261226-db176e8/METHOD.md); CPU/latency from the same runs: [PERFORMANCE.md](PERFORMANCE.md).
 
 Figures are RSS in KiB (1,024 B); **lower is better**. RSS includes resident code and allocator-retained pages (not heap sum or private memory). Idle = median of 3 fresh-process trials `(min–max)`; load = peak sample across all workloads/repetitions (sampled every 250 ms idle, 100 ms under load — brief spikes may be missed).
 
@@ -10,10 +10,10 @@ FlashForge Adventurer 5M (117,664 KiB RAM), Forge-X 1.4.2, Forge-X Moonraker on 
 
 | Process | Median idle KiB ↓ (trial range) | Max sampled load KiB ↓ | Peak swap KiB ↓ |
 | --- | ---: | ---: | ---: |
-| phobos (`db176e8`) | 4,088 (3,848–5,600) | 8,868 | 0 |
+| phobos v0.16.0 (`db176e8`) | 4,088 (3,848–5,600) | 8,868 | 0 |
 | Moonraker | 28,064 (27,876–29,584) | 32,828 | 5,408 |
 
-![Memory on the printer: phobos db176e8 between 3.99 and 8.66 MiB, Moonraker between 27.4 and 28.1 MiB in HTTP loads plus swap, idle and under five loads](perf/20261226-db176e8/printer/memory.png)
+![Memory on the printer: phobos v0.16.0 between 3.99 and 6.64 MiB, Moonraker between 26.9 and 28.0 MiB in HTTP loads plus swap, idle and under five loads](perf/20261226-db176e8/printer/memory.png)
 
 phobos peaked at 8,868 KiB during `klippy-config-2` (280-object WS subscriptions peaked at 6,708 KiB; excluded from HTTP chart). Idle RSS is 1,508 KiB `RssAnon` + resident binary pages (0 KiB `RssFile` on tmpfs/squashfs; trial 1 was 5,600 KiB before reclaim, trials 2–3 settled at 3,848–4,088 KiB). Moonraker peaked at 32,828 KiB during subscriptions (HTTP peak 28,736 KiB) and swapped out 3,928 KiB idle (2,780–4,320 KiB) and up to 5,408 KiB under load (uncounted in RSS); phobos swapped 0. Available RAM stayed >24,156 KiB (Moonraker) vs >36,980 KiB (phobos).
 
@@ -38,10 +38,10 @@ In alternating 3-trial cold-DB `e2e_bench.py` runs on the 4-CPU VM (cold DDL, li
 
 | Process | Median idle KiB ↓ (trial range) | Max sampled load KiB ↓ |
 | --- | ---: | ---: |
-| phobos (`db176e8`) | 4,904 (4,900–4,984) | 9,316 |
+| phobos v0.16.0 (`db176e8`) | 4,904 (4,900–4,984) | 9,316 |
 | Moonraker | 55,592 (55,528–61,068) | 61,692 |
 
-![Memory on the PC: phobos db176e8 between 4.79 and 9.10 MiB, Moonraker between 54.3 and 60.2 MiB, idle and under four loads](perf/20261226-db176e8/pc/memory.png)
+![Memory on the PC: phobos v0.16.0 between 4.79 and 8.80 MiB, Moonraker between 54.3 and 56.2 MiB, idle and under four loads](perf/20261226-db176e8/pc/memory.png)
 
 ## Earlier releases
 

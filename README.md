@@ -15,9 +15,9 @@ Static single-binary [Klipper](https://www.klipper3d.org/) API server implementi
 
 ## Why it is small
 
-The banner above is to scale: disc = Moonraker idle memory on AD5M (28,064 KiB, plus 3,928 KiB swapped out), moon = phobos v0.15.1+ (`db176e8`, 4,088 KiB, 0 KiB swap), [measured 2026-12-26](docs/MEMORY.md). PC idle: 55,592 KiB vs 4,904 KiB.
+The banner above is to scale: disc = Moonraker idle memory on AD5M (28,064 KiB, plus 3,928 KiB swapped out), moon = phobos v0.16.0 (`db176e8`, 4,088 KiB, 0 KiB swap), [measured 2026-12-26](docs/MEMORY.md). PC idle: 55,592 KiB vs 4,904 KiB.
 
-| On the Adventurer 5M | phobos (`db176e8`) | Moonraker |
+| On the Adventurer 5M | phobos v0.16.0 | Moonraker |
 | --- | ---: | ---: |
 | Idle memory | 4,088 KiB | 28,064 KiB (+3,928 KiB swap) |
 | Peak memory under load | 8,868 KiB | 32,828 KiB (+5,408 KiB swap) |
