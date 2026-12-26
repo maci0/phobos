@@ -127,6 +127,24 @@ pub fn build(b: *std.Build) void {
         b.step("test", "Run unit tests").dependOn(&run_unit.step);
     }
     b.step("test-artifact", "Install test binary without running it").dependOn(&b.addInstallBinFile(unit.getEmittedBin(), "phobos-tests").step);
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("tools/perf_harness/bench_micro.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = release,
+        .pic = true,
+        .stack_protector = hasStackProtector(target.result),
+        .omit_frame_pointer = release,
+    });
+    bench_mod.addImport("phobos", mkmod(b, target, optimize, build_opts, release, softfp));
+    const bench_exe = b.addExecutable(.{ .name = "phobos-bench-micro", .root_module = bench_mod });
+    bench_exe.pie = true;
+    bench_exe.link_z_relro = true;
+    bench_exe.link_z_lazy = false;
+    bench_exe.lto = releaseLtoMode(optimize, softfp);
+    b.step("bench-micro", "Build the standalone microbenchmark and 1->100B scaling binary").dependOn(&b.addInstallArtifact(bench_exe, .{}).step);
+
     // Expose `fmt` (check-only) and `check` (CI checks script) in `zig build --help`.
     const fmt_step = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--check", "build.zig", "build.zig.zon", "src", "tests", "examples", "tools", "conformance", "api" });
     b.step("fmt", "Check formatting (same file set as scripts/check.sh)").dependOn(&fmt_step.step);

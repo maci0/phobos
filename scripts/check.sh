@@ -379,8 +379,11 @@ print("check.sh: pytest junit OK: 0 skipped")
 PY
 
 PYTHON_LINT_FILES=(
+    tools/perf_harness/e2e_bench.py
     tools/perf_harness/plot_perf.py
+    tools/perf_harness/plot_scaling.py
     tools/perf_harness/printer_bench.py
+    tools/perf_harness/profile_vm.py
     tools/perf_harness/report.py
     tools/perf_harness/klippy_stub.py
     tools/perf_harness/tests
