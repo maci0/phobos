@@ -4033,3 +4033,10 @@ goes back to Moonraker with `--remove`. Its tests run it against a printer made 
 v0.14.8 in 4 seconds, went back to Moonraker, and installed v0.14.8 over it: Klipper ready, no failed component,
 no warning. The boot script of the owner was kept in the update. The Forge-X setting `moonraker_api` was put back to
 `DISABLED` afterwards. The printer was not restarted.
+
+## 2026-12-26: v0.15.0 published and installed on the printer
+
+Decision: maintainer. The release has 21 files, their checksums match and all eight programs have an attestation. The
+Cortex-A7 and x86-64 files are the ones that were measured. The command from the website, run against its public
+address, updated the AD5M from v0.14.8 to v0.15.0: Klipper ready, no failed component, no warning, standby, targets
+zero. The previous program and the database are in `/data/phobos-backup-20261226-125828`.
