@@ -105,7 +105,7 @@ async function startPass() {
         settled,
         disc,
         rest,
-        radius: (settled.r * 2) / 2.597,
+        radius: (settled.r * 2) / 2.620,
         out: upright ? { x: width * 0.7, y: height * 0.21 } : { x: width * 0.825, y: height * 0.29 },
         low: upright ? { x: disc.x - width * 0.1, y: disc.y + height * 0.42 } : { x: disc.x - width * 0.15, y: disc.y + height * 0.42 },
         from: pass.top + window.scrollY,

@@ -28,8 +28,8 @@
   --sun-r: min(25.7vw, var(--h) * 0.411);
   --sun-x: 66.7%;
   --sun-y: calc(var(--h) * 0.46);
-  /* The square root of 6,096 / 36,608: areas are to scale. */
-  --moon-r: calc(var(--sun-r) * 0.4081);
+  /* The square root of 4,088 / 28,064: areas are to scale. */
+  --moon-r: calc(var(--sun-r) * 0.3817);
   --moon-x: 72%;
   --moon-y: calc(var(--h) * 0.262);
   position: relative;
@@ -66,13 +66,13 @@
   fill: var(--sun);
 }
 
-/* The outline has a radius of 40.8 in a box of 106. */
+/* The outline has a radius of 38.2 in a box of 100. */
 .rock {
   fill: var(--basalt);
 }
 
 .hero .rock {
-  --box: calc(var(--moon-r) * 2.597);
+  --box: calc(var(--moon-r) * 2.620);
   left: var(--moon-x);
   top: var(--moon-y);
   width: var(--box);

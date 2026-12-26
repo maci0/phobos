@@ -15,17 +15,18 @@ Static single-binary [Klipper](https://www.klipper3d.org/) API server implementi
 
 ## Why it is small
 
-The banner above is to scale: disc = Moonraker idle memory on AD5M (36,608 KiB), moon = phobos v0.15.0 (6,096 KiB), [measured 2026-12-26](docs/MEMORY.md). PC idle: 55,352 KiB vs 6,088 KiB.
+The banner above is to scale: disc = Moonraker idle memory on AD5M (28,064 KiB, plus 3,928 KiB swapped out), moon = phobos v0.15.1+ (`db176e8`, 4,088 KiB, 0 KiB swap), [measured 2026-12-26](docs/MEMORY.md). PC idle: 55,592 KiB vs 4,904 KiB.
 
-| On the Adventurer 5M | phobos v0.15.0 | Moonraker |
+| On the Adventurer 5M | phobos (`db176e8`) | Moonraker |
 | --- | ---: | ---: |
-| Idle memory | 6,096 KiB | 36,608 KiB |
-| Peak memory under load | 8,436 KiB | 37,340 KiB |
-| CPU time per `/server/info` | 0.37 ms | 6.28 ms |
-| CPU time per print-history page | 5.83 ms | 21.2 ms |
-| Mixed-request p99 latency | 8.69 ms | 24.9 ms |
+| Idle memory | 4,088 KiB | 28,064 KiB (+3,928 KiB swap) |
+| Peak memory under load | 8,868 KiB | 32,828 KiB (+5,408 KiB swap) |
+| CPU time per `/server/info` | 0.37 ms | 6.22 ms |
+| CPU time per print-history page | 3.92 ms | 21.3 ms |
+| Mixed-request p99 latency | 6.85 ms | 24.8 ms |
+| 280-object WS subscribe (CPU / post-snapshot) | 35.2 ms / 111 ms | 72.9 ms / 122 ms |
 
-All workloads (including the one where Moonraker was faster): [PERFORMANCE.md](docs/PERFORMANCE.md).
+All workloads and spreads (phobos leads every workload on printer and PC): [PERFORMANCE.md](docs/PERFORMANCE.md).
 
 Moonraker is ~36,000 lines of Python/asyncio; phobos is Zig 0.17, statically linked with musl and bounded buffers for 32-bit ARM Cortex-A7. Behavioral differences: [API coverage table](docs/api/API_COVERAGE.md).
 

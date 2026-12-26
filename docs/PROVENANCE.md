@@ -4102,3 +4102,18 @@ That holds only for our own AD5M. The published notes were not changed.
 Decision: maintainer. The notes of v0.14.7, v0.14.8, v0.15.0 and v0.15.1 now say that a user reported a print with
 v0.14.7, and that our own printer has not printed with a version after v0.13.2. Only this sentence changed, here and in
 the published releases. Tags and files are the same. This replaces "The published notes were not changed" above.
+
+## 2026-12-26: CPU optimization (`db176e8`) and matched printer/PC benchmarks
+
+Requested by the user: reduce CPU cycles up to ~90%, verify on `sortie` VMs and real AD5M (`192.168.0.150`), and refresh all benchmarks, figures, docs, brand marks, and website.
+
+Changes (`db176e8`): 16-byte SIMD zero-alloc JSON scanner (`src/json/raw_scan.zig`); zero-DOM raw JSON paths for database get/list, history list (with SQLite `since`/`before` `WHERE` pushdown), gcode directory metadata splicing, gcode/temperature stores, access info, and Klippy query/subscribe filtering; fast boot SQL probe `hasInProgressHistoryJobs` and `getFileMetadataJobs` projection; bounded 16-slot SHA-256 verified JWT cache on `AuthCtx`; bounded 16-slot 64 KiB-step large-block reuse cache in `CompactAllocator` (purged post-startup and post-handshake) + 512 KiB HTTP keep-alive arena retention + 16 KiB Klippy reader buffer; regenerated hot/cold linker scripts (`src/linux-x86_64.ld`, `src/linux-arm.ld`).
+
+Verification:
+- `scripts/test.sh Debug`, `ReleaseSafe`, `ReleaseFast`: 2,724 passed, 1 skipped (real Klippy absent), 0 failed (531 fuzz tests) across all three modes.
+- `scripts/check.sh` on 4-CPU Linux VM: all CI checks passed (123/123 upstream + 121/121 Forge-X endpoints = 100%, 266/266 Python tests, 115/115 Zig test files reachable, cross-target JSON SIMD/scalar lanes, ShellCheck, Ruff/Black/ty, backup-restore, SBOM, hardening).
+- `scripts/build-release.sh`: all 8 static musl profiles built and ELF/ABI/hardening/checksum verified (`phobos-v0.15.1-arm-linux-musleabihf` `0dfd1150...`, `phobos-v0.15.1-x86_64-linux-musl` `2212a2e0...`).
+- Matched 3-repetition `printer_bench.py` studies (`docs/perf/20261226-db176e8/`):
+  - Real AD5M (`192.168.0.150`, Forge-X 1.4.2, live Klipper 280 objects, 10,800 HTTP reqs + 126 WS subscriptions, 0 errors, 36/36 parity): idle RSS 4,088 vs 28,064 KiB (+3,928 KiB Moonraker swap; phobos 0 swap); peak load 8,868 vs 32,828 KiB (+5,408 KiB swap); HTTP CPU `info-50` 0.37 vs 6.22 ms (17.0×), `independent-75` 0.98 vs 8.99 ms (9.2×), `database64k-10` 2.00 vs 11.3 ms (5.6×), `history-10` 3.92 vs 21.3 ms (5.4×), `klippy-config-2` 8.33 vs 43.2 ms (5.2×); 280-object WS subscribe CPU 35.2 vs 72.9 ms (2.1×), post-snapshot p50 111 vs 122 ms (p99 115 vs 418 ms). Production `S90phobos` restored and verified `klippy_state: "ready"`; scratch dir removed. No motion, heat, or print occurred.
+  - 4-CPU PC VM (`73e8d797660c` Moonraker on Python 3.12.11 + `msgspec` + `uvloop`, 90,000 reqs, 0 errors, 36/36 parity): idle RSS 4,904 vs 55,592 KiB; peak load 9,316 vs 61,692 KiB; HTTP CPU `info-1000` 0.022 vs 0.284 ms (12.9×), `independent-300` 0.033 vs 0.443 ms (13.3×), `database64k-100` 0.130 vs 0.660 ms (5.1×), `klippy-config-50` 0.440 vs 1.92 ms (4.4×). Temporary VM destroyed.
+- Regenerated all 8 perf charts, all brand SVGs/PNGs (`mark.py --pictures`), website, welcome page, and docs; verified `mark.py --check`, `biome lint --error-on-warnings site`, `site/build.py`, `pytest`, `welcome` Zig tests, `zig fmt --check`, and `ruff`/`black`.

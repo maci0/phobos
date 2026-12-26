@@ -176,8 +176,8 @@ canvas {
   <div class="ground"></div>
   <canvas></canvas>
   <div class="word"></div>
-  <h1>Moonraker’s API in<br>a sixth of the memory</h1>
-  <p>Idle memory on an Adventurer 5M: Moonraker 36,608 KiB, phobos 6,096 KiB.<br>Measured with phobos v0.15.0 on December 26, 2026. The moon and the disc are to scale.</p>
+  <h1>Moonraker’s API in<br>a seventh of the memory</h1>
+  <p>Idle memory on an Adventurer 5M: Moonraker 28,064 KiB, phobos 4,088 KiB.<br>Measured with phobos v0.15.1+ (db176e8) on December 26, 2026. The moon and the disc are to scale.</p>
 </section>
 
 <section id="icon">
@@ -187,8 +187,8 @@ canvas {
 <section id="mark">
   <div class="clear" style="left: 40px; top: 20px; width: 300px; height: 300px"></div>
   <img class="symbol" src="symbol-color.svg" alt="">
-  <p style="left: 158px; top: 134px; width: 100px; color: var(--sun)">6,096<br>KiB</p>
-  <p style="left: 90px; top: 214px; width: 200px">36,608 KiB</p>
+  <p style="left: 158px; top: 134px; width: 100px; color: var(--sun)">4,088<br>KiB</p>
+  <p style="left: 90px; top: 214px; width: 200px">28,064 KiB</p>
   <div class="clear" style="left: 429px; top: 83px; width: 394px; height: 154px"></div>
   <div class="word"></div>
 </section>
@@ -207,7 +207,7 @@ canvas {
 <script type="module">
 import { createMoon } from "../../site/moon.js";
 
-const SHARE = 6096 / 36608;
+const SHARE = 4088 / 28064;
 const TILT = (14 * Math.PI) / 180;
 const picture = document.getElementById(location.hash.slice(1) || "banner");
 

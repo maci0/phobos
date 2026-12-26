@@ -7,8 +7,8 @@
 // This file is also the worker that does the painting, away from the scrolling page.
 
 export const TOTAL = 117664;
-export const DISC = 36608;
-export const MOON = 6096;
+export const DISC = 28064;
+export const MOON = 4088;
 
 const TURN = 2 * Math.PI;
 const MAX_PIXELS = 9e6;
