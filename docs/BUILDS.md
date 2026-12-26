@@ -48,10 +48,8 @@ for all five. The Cortex-A7 file was installed on the printer.
 [Verification](perf/optimization-20261023/verification.json) records the hashes of the
 files and what each check covers.
 
-The [v0.2.3 benchmarks](PERFORMANCE.md) compare those binaries with Moonraker in two
-isolated KVM studies and on a physical printer, on 2026-10-23. Scheduling delays are
-recorded there. A fixed CPU frequency and zero steal time throughout were not established.
-Other printer models are not certified.
+The Cortex-A7 and x86-64 files of v0.15.0 were [compared with Moonraker](PERFORMANCE.md) on a
+printer and in a virtual machine on 2026-12-26. Other printer models are not certified.
 
 For v0.2.1, all five ARM32 files passed the following checks inside the Forge-X 1.4.2 chroot
 on Cortex-A7 with Linux 5.4.61: startup, object queries to real Klippy, comparisons of

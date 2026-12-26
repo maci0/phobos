@@ -10,9 +10,9 @@ The program is `phobos`, always lowercase. Phobos with a capital is the moon.
 
 ## To scale
 
-The disc is Moonraker's idle memory, the moon is that of phobos. The moon always has 12.02% of the
-area of its disc: 4,512 KiB of 37,536 KiB, measured on a FlashForge Adventurer 5M on 2026-10-23 with
-phobos v0.2.3 ([MEMORY.md](MEMORY.md)). Name the version and the date wherever the numbers appear.
+The disc is Moonraker's idle memory, the moon is that of phobos. The moon always has 16.65% of the
+area of its disc: 6,096 KiB of 36,608 KiB, measured on a FlashForge Adventurer 5M on 2026-12-26 with
+phobos v0.15.0 ([MEMORY.md](MEMORY.md)). Name the version and the date wherever the numbers appear.
 
 `tools/site/mark.py` holds the two numbers and stops if a drawn moon is more than 0.02 percentage
 points off. `site/moon.js` takes the radius of a disc with the moon's area, so the share stays true
@@ -20,7 +20,7 @@ at every angle.
 
 ## The mark
 
-![Left: the symbol, a pale disc of 37,536 KiB with a black moon of 4,512 KiB. Right: the wordmark. Dashed lines show the clear space around both.](../assets/brand/mark.png)
+![Left: the symbol, a pale disc of 36,608 KiB with a black moon of 6,096 KiB. Right: the wordmark. Dashed lines show the clear space around both.](../assets/brand/mark.png)
 
 The outline is that of Phobos seen from Mars, turned 14 degrees counterclockwise. One outline serves
 all sizes. Every round letter of the wordmark is a disc with the moon in transit: it enters low in

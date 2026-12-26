@@ -1,0 +1,1124 @@
+[
+ {
+  "backend": "phobos",
+  "repetition": 1,
+  "requested_rate": 1.75,
+  "requests": 21,
+  "cpu_us_per_request": 50476.19047619047,
+  "cpu_percent_one_core": 9.095865773749699,
+  "rss_kib_median": 7044.0,
+  "rss_kib_max": 8436,
+  "swap_kib_max": 0,
+  "threads_max": 17,
+  "available_min_kib": 47856,
+  "elapsed_seconds": 11.653646023,
+  "before": {
+   "monotonic_ns": 5067170577034,
+   "ticks": 353,
+   "MemAvailable": 51400,
+   "SwapFree": 120056,
+   "VmHWM": 7472,
+   "VmRSS": 6824,
+   "RssAnon": 1700,
+   "RssFile": 5124,
+   "VmSwap": 0,
+   "Threads": 17
+  },
+  "after": {
+   "monotonic_ns": 5078824223057,
+   "ticks": 459,
+   "MemAvailable": 50104,
+   "SwapFree": 120568,
+   "VmHWM": 8912,
+   "VmRSS": 7072,
+   "RssAnon": 1884,
+   "RssFile": 5188,
+   "VmSwap": 0,
+   "Threads": 17
+  },
+  "trials": [
+   {
+    "latency_ms": 331.63821199923404,
+    "service_ms": 331.5055630000643,
+    "after_snapshot_ms": 144.43304099950183,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 251.7311055707978,
+    "service_ms": 251.60207299995818,
+    "after_snapshot_ms": 134.3660419997832,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 178.10468914285593,
+    "service_ms": 177.97206200066285,
+    "after_snapshot_ms": 130.19129099939164,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 386.1460657144562,
+    "service_ms": 386.001968000528,
+    "after_snapshot_ms": 156.95670900004188,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 292.0205572845589,
+    "service_ms": 291.8636529993819,
+    "after_snapshot_ms": 132.73116700020182,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 217.9832358560816,
+    "service_ms": 217.84122999997635,
+    "after_snapshot_ms": 128.19829199997912,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 153.8907374279006,
+    "service_ms": 153.74392099965917,
+    "after_snapshot_ms": 134.48470799994539,
+    "objects": 280,
+    "response_json_bytes": 391897
+   },
+   {
+    "latency_ms": 335.610498999813,
+    "service_ms": 335.4762850003681,
+    "after_snapshot_ms": 134.75683300021046,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 261.59155857112637,
+    "service_ms": 261.45544500013784,
+    "after_snapshot_ms": 131.33420800022577,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 188.66994014297234,
+    "service_ms": 188.5337170006096,
+    "after_snapshot_ms": 128.69133399999555,
+    "objects": 280,
+    "response_json_bytes": 391907
+   },
+   {
+    "latency_ms": 372.5271917137434,
+    "service_ms": 372.3636489994533,
+    "after_snapshot_ms": 131.37908399949083,
+    "objects": 280,
+    "response_json_bytes": 391907
+   },
+   {
+    "latency_ms": 299.60520428448945,
+    "service_ms": 299.4617559998005,
+    "after_snapshot_ms": 128.7940839993098,
+    "objects": 280,
+    "response_json_bytes": 391908
+   },
+   {
+    "latency_ms": 229.39165085608693,
+    "service_ms": 229.24450199934654,
+    "after_snapshot_ms": 129.15762499960692,
+    "objects": 280,
+    "response_json_bytes": 391907
+   },
+   {
+    "latency_ms": 165.06608542749746,
+    "service_ms": 164.93148599965934,
+    "after_snapshot_ms": 135.73995799924887,
+    "objects": 280,
+    "response_json_bytes": 391906
+   },
+   {
+    "latency_ms": 344.31493199917895,
+    "service_ms": 344.1783779999241,
+    "after_snapshot_ms": 134.2970420000711,
+    "objects": 280,
+    "response_json_bytes": 391906
+   },
+   {
+    "latency_ms": 268.8968515712986,
+    "service_ms": 268.7740080000367,
+    "after_snapshot_ms": 128.8195840006665,
+    "objects": 280,
+    "response_json_bytes": 391906
+   },
+   {
+    "latency_ms": 200.4545381423668,
+    "service_ms": 200.3065279996008,
+    "after_snapshot_ms": 130.57895800011465,
+    "objects": 280,
+    "response_json_bytes": 391908
+   },
+   {
+    "latency_ms": 382.38270271449437,
+    "service_ms": 382.24602400077856,
+    "after_snapshot_ms": 131.3770000006116,
+    "objects": 280,
+    "response_json_bytes": 391908
+   },
+   {
+    "latency_ms": 309.890058284509,
+    "service_ms": 309.753083999567,
+    "after_snapshot_ms": 128.83624999994936,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 241.28104485589574,
+    "service_ms": 241.13056299938762,
+    "after_snapshot_ms": 130.85570899966115,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 172.1807044277739,
+    "service_ms": 172.0401310003581,
+    "after_snapshot_ms": 132.25112500003888,
+    "objects": 280,
+    "response_json_bytes": 391899
+   }
+  ]
+ },
+ {
+  "backend": "moonraker",
+  "repetition": 1,
+  "requested_rate": 1.75,
+  "requests": 21,
+  "cpu_us_per_request": 68095.23809523809,
+  "cpu_percent_one_core": 12.292541410127734,
+  "rss_kib_median": 36056.0,
+  "rss_kib_max": 37084,
+  "swap_kib_max": 0,
+  "threads_max": 9,
+  "available_min_kib": 29404,
+  "elapsed_seconds": 11.633070431,
+  "before": {
+   "monotonic_ns": 5179313730625,
+   "ticks": 2399,
+   "MemAvailable": 32520,
+   "SwapFree": 116216,
+   "VmHWM": 37308,
+   "VmRSS": 35528,
+   "RssAnon": 23596,
+   "RssFile": 11932,
+   "VmSwap": 0,
+   "Threads": 9
+  },
+  "after": {
+   "monotonic_ns": 5190946801056,
+   "ticks": 2542,
+   "MemAvailable": 31480,
+   "SwapFree": 116216,
+   "VmHWM": 37308,
+   "VmRSS": 36056,
+   "RssAnon": 24028,
+   "RssFile": 12028,
+   "VmSwap": 0,
+   "Threads": 9
+  },
+  "trials": [
+   {
+    "latency_ms": 306.12887699953717,
+    "service_ms": 305.99427499964804,
+    "after_snapshot_ms": 129.1911660000551,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 319.9797165707423,
+    "service_ms": 319.85502899988205,
+    "after_snapshot_ms": 213.52158399986365,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 156.62431914279296,
+    "service_ms": 156.49954499986052,
+    "after_snapshot_ms": 120.89970799934235,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 343.4581477140455,
+    "service_ms": 343.32307600016065,
+    "after_snapshot_ms": 126.42083399987314,
+    "objects": 280,
+    "response_json_bytes": 392593
+   },
+   {
+    "latency_ms": 269.0464752849948,
+    "service_ms": 268.9166460004344,
+    "after_snapshot_ms": 122.15937499968277,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 195.51875385604944,
+    "service_ms": 195.37849799962714,
+    "after_snapshot_ms": 118.00966700047866,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 381.7662624278455,
+    "service_ms": 381.63999500011414,
+    "after_snapshot_ms": 123.40783299987379,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 319.412029999512,
+    "service_ms": 319.28470700040634,
+    "after_snapshot_ms": 131.23979199917812,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 235.97806857105752,
+    "service_ms": 235.85731399998622,
+    "after_snapshot_ms": 118.24870800046483,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 173.74163014301303,
+    "service_ms": 173.59815000054368,
+    "after_snapshot_ms": 125.68887500037818,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 351.89176071435213,
+    "service_ms": 351.7441770000005,
+    "after_snapshot_ms": 122.8925840005104,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 276.35352728520957,
+    "service_ms": 276.2135480006691,
+    "after_snapshot_ms": 118.21041699931811,
+    "objects": 280,
+    "response_json_bytes": 392592
+   },
+   {
+    "latency_ms": 209.6299668564825,
+    "service_ms": 209.49954600018827,
+    "after_snapshot_ms": 121.05104199963534,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 391.8886114279303,
+    "service_ms": 391.7577069996696,
+    "after_snapshot_ms": 122.83287500031292,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 321.55971199972555,
+    "service_ms": 321.41653100006806,
+    "after_snapshot_ms": 122.8669579995767,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 245.33436557067034,
+    "service_ms": 245.21544599974732,
+    "after_snapshot_ms": 116.38866699922801,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 178.54422914297174,
+    "service_ms": 178.40707100003783,
+    "after_snapshot_ms": 119.46008399991115,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 355.5316377141935,
+    "service_ms": 355.3574039997329,
+    "after_snapshot_ms": 115.7465839996803,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 287.1317702847591,
+    "service_ms": 286.9877519997317,
+    "after_snapshot_ms": 117.23720800000592,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 221.05550785636296,
+    "service_ms": 220.93966000011278,
+    "after_snapshot_ms": 121.14429200028098,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 151.2861974279076,
+    "service_ms": 151.163352000367,
+    "after_snapshot_ms": 120.90191599963873,
+    "objects": 280,
+    "response_json_bytes": 392592
+   }
+  ]
+ },
+ {
+  "backend": "moonraker",
+  "repetition": 2,
+  "requested_rate": 1.75,
+  "requests": 21,
+  "cpu_us_per_request": 69523.80952380953,
+  "cpu_percent_one_core": 12.546156724098097,
+  "rss_kib_median": 35268.0,
+  "rss_kib_max": 37280,
+  "swap_kib_max": 484,
+  "threads_max": 8,
+  "available_min_kib": 29200,
+  "elapsed_seconds": 11.637029826,
+  "before": {
+   "monotonic_ns": 5292010950195,
+   "ticks": 2415,
+   "MemAvailable": 32796,
+   "SwapFree": 114168,
+   "VmHWM": 39128,
+   "VmRSS": 35824,
+   "RssAnon": 23104,
+   "RssFile": 12720,
+   "VmSwap": 484,
+   "Threads": 8
+  },
+  "after": {
+   "monotonic_ns": 5303647980021,
+   "ticks": 2561,
+   "MemAvailable": 30552,
+   "SwapFree": 115448,
+   "VmHWM": 39128,
+   "VmRSS": 36380,
+   "RssAnon": 24712,
+   "RssFile": 11668,
+   "VmSwap": 256,
+   "Threads": 8
+  },
+  "trials": [
+   {
+    "latency_ms": 338.8295909999215,
+    "service_ms": 338.4996250006225,
+    "after_snapshot_ms": 160.79158299999108,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 345.21995257091476,
+    "service_ms": 345.0924069993562,
+    "after_snapshot_ms": 237.0652509998763,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 162.38106014316145,
+    "service_ms": 162.26518300027237,
+    "after_snapshot_ms": 123.65087500074878,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 339.83207871460763,
+    "service_ms": 339.6901189998971,
+    "after_snapshot_ms": 119.50654199972632,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 272.71349928469135,
+    "service_ms": 272.5679969998964,
+    "after_snapshot_ms": 122.690166999746,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 196.56049585682922,
+    "service_ms": 196.4233240005342,
+    "after_snapshot_ms": 116.18679099956353,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 380.7558414282539,
+    "service_ms": 380.63224899997294,
+    "after_snapshot_ms": 119.37791699983791,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 323.6712699999771,
+    "service_ms": 323.54416999987734,
+    "after_snapshot_ms": 132.3697079997146,
+    "objects": 280,
+    "response_json_bytes": 392593
+   },
+   {
+    "latency_ms": 242.59885257106362,
+    "service_ms": 242.44195400024182,
+    "after_snapshot_ms": 121.65933300002507,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 174.6365791432254,
+    "service_ms": 174.50729500069428,
+    "after_snapshot_ms": 124.19949999912205,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 355.64475171395316,
+    "service_ms": 355.489289999241,
+    "after_snapshot_ms": 125.09433299965167,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 287.6719822852465,
+    "service_ms": 287.5546730001588,
+    "after_snapshot_ms": 127.4983749999592,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 206.73265385630657,
+    "service_ms": 206.60220499939896,
+    "after_snapshot_ms": 117.21529199985525,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 390.24968742796773,
+    "service_ms": 390.1274720001311,
+    "after_snapshot_ms": 119.71470800017414,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 320.5095209996216,
+    "service_ms": 320.36999499996455,
+    "after_snapshot_ms": 119.51008300002286,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 247.2851755710508,
+    "service_ms": 247.13125499965827,
+    "after_snapshot_ms": 116.70641699947737,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 185.4589471431609,
+    "service_ms": 185.3130039999087,
+    "after_snapshot_ms": 125.17362499966111,
+    "objects": 280,
+    "response_json_bytes": 392596
+   },
+   {
+    "latency_ms": 356.9229627146342,
+    "service_ms": 356.77837100047327,
+    "after_snapshot_ms": 114.55558299985569,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 293.345085285182,
+    "service_ms": 293.22467600013624,
+    "after_snapshot_ms": 120.86216700026853,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 221.71056685692747,
+    "service_ms": 221.55646300052467,
+    "after_snapshot_ms": 119.48645799930091,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 155.48271342777298,
+    "service_ms": 155.34299799946893,
+    "after_snapshot_ms": 122.77854199965077,
+    "objects": 280,
+    "response_json_bytes": 392594
+   }
+  ]
+ },
+ {
+  "backend": "phobos",
+  "repetition": 2,
+  "requested_rate": 1.75,
+  "requests": 21,
+  "cpu_us_per_request": 50000.0,
+  "cpu_percent_one_core": 9.008024387502322,
+  "rss_kib_median": 7156.0,
+  "rss_kib_max": 8184,
+  "swap_kib_max": 0,
+  "threads_max": 17,
+  "available_min_kib": 48520,
+  "elapsed_seconds": 11.656273949,
+  "before": {
+   "monotonic_ns": 5399334951291,
+   "ticks": 350,
+   "MemAvailable": 52468,
+   "SwapFree": 115960,
+   "VmHWM": 7540,
+   "VmRSS": 6912,
+   "RssAnon": 1736,
+   "RssFile": 5176,
+   "VmSwap": 0,
+   "Threads": 17
+  },
+  "after": {
+   "monotonic_ns": 5410991225240,
+   "ticks": 455,
+   "MemAvailable": 50160,
+   "SwapFree": 118264,
+   "VmHWM": 8936,
+   "VmRSS": 7184,
+   "RssAnon": 1952,
+   "RssFile": 5232,
+   "VmSwap": 0,
+   "Threads": 17
+  },
+  "trials": [
+   {
+    "latency_ms": 317.5357170002826,
+    "service_ms": 317.4071379999077,
+    "after_snapshot_ms": 130.49820800006273,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 249.96999957147636,
+    "service_ms": 249.8411930000657,
+    "after_snapshot_ms": 133.18966699989687,
+    "objects": 280,
+    "response_json_bytes": 391893
+   },
+   {
+    "latency_ms": 174.80563114349934,
+    "service_ms": 174.69147000065277,
+    "after_snapshot_ms": 127.43725000018458,
+    "objects": 280,
+    "response_json_bytes": 391896
+   },
+   {
+    "latency_ms": 364.2955127152163,
+    "service_ms": 364.16382900006283,
+    "after_snapshot_ms": 136.40883400057646,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 289.5801862850931,
+    "service_ms": 289.4563529998777,
+    "after_snapshot_ms": 131.41150000046764,
+    "objects": 280,
+    "response_json_bytes": 391896
+   },
+   {
+    "latency_ms": 216.32293385664525,
+    "service_ms": 216.19565799937845,
+    "after_snapshot_ms": 128.25483300002816,
+    "objects": 280,
+    "response_json_bytes": 391897
+   },
+   {
+    "latency_ms": 396.4173514286813,
+    "service_ms": 396.2907980003365,
+    "after_snapshot_ms": 128.54841699936514,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 325.57620799980214,
+    "service_ms": 325.4252930000803,
+    "after_snapshot_ms": 127.50241699995968,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 255.59368457197706,
+    "service_ms": 255.46953000048234,
+    "after_snapshot_ms": 127.65558299997792,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 196.66307914303616,
+    "service_ms": 196.54622599955474,
+    "after_snapshot_ms": 138.42495900007634,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 377.3859587145125,
+    "service_ms": 377.25357099952816,
+    "after_snapshot_ms": 137.520250000307,
+    "objects": 280,
+    "response_json_bytes": 391897
+   },
+   {
+    "latency_ms": 298.88537828537665,
+    "service_ms": 298.75503899984324,
+    "after_snapshot_ms": 128.91412499993748,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 228.6239038567146,
+    "service_ms": 228.5017770000195,
+    "after_snapshot_ms": 128.4139999997933,
+    "objects": 280,
+    "response_json_bytes": 391897
+   },
+   {
+    "latency_ms": 252.48301342890045,
+    "service_ms": 252.35309800063987,
+    "after_snapshot_ms": 222.32954199989763,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 339.50556600029813,
+    "service_ms": 339.3693190000704,
+    "after_snapshot_ms": 128.33608299933985,
+    "objects": 280,
+    "response_json_bytes": 391900
+   },
+   {
+    "latency_ms": 278.28890257205785,
+    "service_ms": 278.1668220004576,
+    "after_snapshot_ms": 136.39595800032112,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 202.336310143437,
+    "service_ms": 202.2117699998489,
+    "after_snapshot_ms": 130.9027919996879,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 388.9957847150072,
+    "service_ms": 388.87107400023524,
+    "after_snapshot_ms": 136.80762500007404,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 311.4776652855653,
+    "service_ms": 311.3520340002651,
+    "after_snapshot_ms": 129.19020800018188,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 242.34948385674215,
+    "service_ms": 242.22796999947604,
+    "after_snapshot_ms": 129.28454200027772,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 174.6209184284453,
+    "service_ms": 174.49627199948736,
+    "after_snapshot_ms": 131.60829200023727,
+    "objects": 280,
+    "response_json_bytes": 391899
+   }
+  ]
+ },
+ {
+  "backend": "phobos",
+  "repetition": 3,
+  "requested_rate": 1.75,
+  "requests": 21,
+  "cpu_us_per_request": 50000.0,
+  "cpu_percent_one_core": 9.006618643920458,
+  "rss_kib_median": 6968.0,
+  "rss_kib_max": 7992,
+  "swap_kib_max": 0,
+  "threads_max": 17,
+  "available_min_kib": 48136,
+  "elapsed_seconds": 11.658093248,
+  "before": {
+   "monotonic_ns": 5505970831450,
+   "ticks": 349,
+   "MemAvailable": 50580,
+   "SwapFree": 118264,
+   "VmHWM": 7336,
+   "VmRSS": 6772,
+   "RssAnon": 1716,
+   "RssFile": 5056,
+   "VmSwap": 0,
+   "Threads": 17
+  },
+  "after": {
+   "monotonic_ns": 5517628924698,
+   "ticks": 454,
+   "MemAvailable": 50544,
+   "SwapFree": 118264,
+   "VmHWM": 8828,
+   "VmRSS": 7000,
+   "RssAnon": 1888,
+   "RssFile": 5112,
+   "VmSwap": 0,
+   "Threads": 17
+  },
+  "trials": [
+   {
+    "latency_ms": 314.44058699980815,
+    "service_ms": 314.32302499979414,
+    "after_snapshot_ms": 126.87220799944043,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 252.36149557167664,
+    "service_ms": 252.2253820006881,
+    "after_snapshot_ms": 133.81933299933735,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 177.9753261425867,
+    "service_ms": 177.86153399993054,
+    "after_snapshot_ms": 129.33125000017753,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 358.66289571458765,
+    "service_ms": 358.5322990002169,
+    "after_snapshot_ms": 129.8920420003924,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 289.7687312852213,
+    "service_ms": 289.6276620003846,
+    "after_snapshot_ms": 131.3099590006459,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 217.42138385707221,
+    "service_ms": 217.29863200016553,
+    "after_snapshot_ms": 128.98320899967075,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 153.22706342794845,
+    "service_ms": 153.09516900015296,
+    "after_snapshot_ms": 132.76362499982497,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 333.69155899981706,
+    "service_ms": 333.58231199963484,
+    "after_snapshot_ms": 131.66837500011752,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 267.3950065709505,
+    "service_ms": 267.2787809997317,
+    "after_snapshot_ms": 135.19491700026265,
+    "objects": 280,
+    "response_json_bytes": 391896
+   },
+   {
+    "latency_ms": 189.9612831430204,
+    "service_ms": 189.83470200055308,
+    "after_snapshot_ms": 128.13333299982332,
+    "objects": 280,
+    "response_json_bytes": 391900
+   },
+   {
+    "latency_ms": 373.6661787143021,
+    "service_ms": 373.51240899988625,
+    "after_snapshot_ms": 130.27037500069127,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 304.1397352853892,
+    "service_ms": 304.0016900004048,
+    "after_snapshot_ms": 130.40600000022096,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 231.07619385700673,
+    "service_ms": 230.95479000039632,
+    "after_snapshot_ms": 127.92241599981935,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 161.22208842807595,
+    "service_ms": 161.09661500013317,
+    "after_snapshot_ms": 128.22570900061692,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 345.0406149995615,
+    "service_ms": 344.907529000011,
+    "after_snapshot_ms": 130.52841700027784,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 272.83865457138745,
+    "service_ms": 272.7033310002298,
+    "after_snapshot_ms": 128.96279199958371,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 205.82295014264673,
+    "service_ms": 205.692886000179,
+    "after_snapshot_ms": 131.90629199925752,
+    "objects": 280,
+    "response_json_bytes": 391896
+   },
+   {
+    "latency_ms": 390.113312714675,
+    "service_ms": 389.9864240001989,
+    "after_snapshot_ms": 134.89354200009984,
+    "objects": 280,
+    "response_json_bytes": 391899
+   },
+   {
+    "latency_ms": 318.33281028502824,
+    "service_ms": 318.1995539998752,
+    "after_snapshot_ms": 132.60425000044052,
+    "objects": 280,
+    "response_json_bytes": 391895
+   },
+   {
+    "latency_ms": 249.51862285706738,
+    "service_ms": 249.39003800045612,
+    "after_snapshot_ms": 133.5237919993233,
+    "objects": 280,
+    "response_json_bytes": 391898
+   },
+   {
+    "latency_ms": 176.29917542853946,
+    "service_ms": 176.1734700003217,
+    "after_snapshot_ms": 130.0809999993362,
+    "objects": 280,
+    "response_json_bytes": 391900
+   }
+  ]
+ },
+ {
+  "backend": "moonraker",
+  "repetition": 3,
+  "requested_rate": 1.75,
+  "requests": 21,
+  "cpu_us_per_request": 68571.42857142857,
+  "cpu_percent_one_core": 12.370827043434288,
+  "rss_kib_median": 36028.0,
+  "rss_kib_max": 36896,
+  "swap_kib_max": 100,
+  "threads_max": 9,
+  "available_min_kib": 27880,
+  "elapsed_seconds": 11.640288842,
+  "before": {
+   "monotonic_ns": 5617991000003,
+   "ticks": 2408,
+   "MemAvailable": 30324,
+   "SwapFree": 117240,
+   "VmHWM": 37704,
+   "VmRSS": 35544,
+   "RssAnon": 23572,
+   "RssFile": 11972,
+   "VmSwap": 0,
+   "Threads": 9
+  },
+  "after": {
+   "monotonic_ns": 5629631288845,
+   "ticks": 2552,
+   "MemAvailable": 29320,
+   "SwapFree": 117240,
+   "VmHWM": 37704,
+   "VmRSS": 36392,
+   "RssAnon": 24864,
+   "RssFile": 11528,
+   "VmSwap": 100,
+   "Threads": 9
+  },
+  "trials": [
+   {
+    "latency_ms": 309.22781499975827,
+    "service_ms": 309.09868300022936,
+    "after_snapshot_ms": 131.13870799952565,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 230.33463557112555,
+    "service_ms": 230.2204529996743,
+    "after_snapshot_ms": 122.45908300064912,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 164.7233901430809,
+    "service_ms": 164.61390500080597,
+    "after_snapshot_ms": 126.69624999944062,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 432.5223387140795,
+    "service_ms": 432.3810930000036,
+    "after_snapshot_ms": 213.47712500028138,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 272.9821542852733,
+    "service_ms": 272.87073000024975,
+    "after_snapshot_ms": 124.62733399934223,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 203.52819285653823,
+    "service_ms": 203.4040480002659,
+    "after_snapshot_ms": 124.50849999913771,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 386.406505427658,
+    "service_ms": 386.28751399937755,
+    "after_snapshot_ms": 126.923374999933,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 317.0624609992956,
+    "service_ms": 316.93237199942814,
+    "after_snapshot_ms": 127.7294579995214,
+    "objects": 280,
+    "response_json_bytes": 392594
+   },
+   {
+    "latency_ms": 239.473318571072,
+    "service_ms": 239.3686309997065,
+    "after_snapshot_ms": 119.68720799995936,
+    "objects": 280,
+    "response_json_bytes": 392596
+   },
+   {
+    "latency_ms": 170.89793614286464,
+    "service_ms": 170.75585700058582,
+    "after_snapshot_ms": 121.40262499997334,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 354.08145871406305,
+    "service_ms": 353.93369600024016,
+    "after_snapshot_ms": 123.8631260002876,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 282.7974332849408,
+    "service_ms": 282.6860690001922,
+    "after_snapshot_ms": 122.62600000030943,
+    "objects": 280,
+    "response_json_bytes": 392589
+   },
+   {
+    "latency_ms": 214.87042285662028,
+    "service_ms": 214.7378320005373,
+    "after_snapshot_ms": 123.79370899998321,
+    "objects": 280,
+    "response_json_bytes": 392593
+   },
+   {
+    "latency_ms": 396.7234194278717,
+    "service_ms": 396.6171840002062,
+    "after_snapshot_ms": 124.94908400003624,
+    "objects": 280,
+    "response_json_bytes": 392593
+   },
+   {
+    "latency_ms": 322.5194199994803,
+    "service_ms": 322.3864969995702,
+    "after_snapshot_ms": 121.59120799969969,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 249.8699085708722,
+    "service_ms": 249.76625599992985,
+    "after_snapshot_ms": 118.72454200056382,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 181.6873201423732,
+    "service_ms": 181.55660399952467,
+    "after_snapshot_ms": 121.03420799940068,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 371.0223017142198,
+    "service_ms": 370.8566459999929,
+    "after_snapshot_ms": 128.95970800036594,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 290.48510628490476,
+    "service_ms": 290.3602599999431,
+    "after_snapshot_ms": 118.33925000064482,
+    "objects": 280,
+    "response_json_bytes": 392591
+   },
+   {
+    "latency_ms": 224.63933485687448,
+    "service_ms": 224.51975500007393,
+    "after_snapshot_ms": 122.36766700061708,
+    "objects": 280,
+    "response_json_bytes": 392595
+   },
+   {
+    "latency_ms": 158.39723342833167,
+    "service_ms": 158.26754499994422,
+    "after_snapshot_ms": 125.72487499983254,
+    "objects": 280,
+    "response_json_bytes": 392595
+   }
+  ]
+ }
+]

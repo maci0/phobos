@@ -423,7 +423,7 @@ class Bench:
         if backend == "moonraker":
             env["MALLOC_ARENA_MAX"] = "2"  # as Forge-X starts it
         with (self.out / f"{backend}.log").open("ab") as log:
-            server = subprocess.Popen(  # noqa: S603
+            server = subprocess.Popen(
                 [*self.commands[backend], "-d", str(home)],
                 stdin=subprocess.DEVNULL,
                 stdout=log,

@@ -32,9 +32,9 @@ from typing import override
 ROOT = Path(__file__).resolve().parents[2]
 SHAPE = ROOT / "site/moon/radius.bin"
 
-# Idle memory on an Adventurer 5M, KiB: phobos v0.2.3 and Moonraker (docs/MEMORY.md).
+# Idle memory on an Adventurer 5M, KiB: phobos v0.15.0 and Moonraker (docs/MEMORY.md).
 # The moon has this share of the area of its disc, wherever the two are drawn.
-SHARE = 4512 / 37536
+SHARE = 6096 / 36608
 SHARE_TOLERANCE = 0.0002
 
 # Layout of radius.bin, as in moon.py and moon.js.

@@ -5,12 +5,12 @@ phobos spends its CPU time under load.
 
 [`docs/PERFORMANCE.md`](../../docs/PERFORMANCE.md) and
 [`docs/MEMORY.md`](../../docs/MEMORY.md) have the archived measurements and their limits.
-The tables and charts of the report compare v0.2.3 with Moonraker on 2026-10-23. They do
-not measure later releases. Older captures keep their original versions and are not part
+The tables and charts of the report compare v0.15.0 with Moonraker on 2026-12-26. Older captures keep their original versions and are not part
 of the current figures. Higher throughput is better. Lower latency, RSS and CPU time per
 completed request are better.
 
-The [capture directory](../../docs/perf/optimization-20261023/) has trials in a VM, with a
+The [current capture](../../docs/perf/20261226-v0.15.0/) comes from `printer_bench.py`, on a
+printer and in a VM. The [capture of October](../../docs/perf/optimization-20261023/) has trials in a VM, with a
 filled and with an empty print history, and trials on a real Forge-X printer. It records
 the exact hashes of the binaries, sources and seed data. The
 [capture method](../../docs/perf/optimization-20261023/METHOD.md) describes the exclusive

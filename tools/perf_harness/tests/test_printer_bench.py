@@ -25,7 +25,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: object) -> None:
         pass
 
 
@@ -85,7 +85,7 @@ def test_loads_and_percentiles() -> None:
 
 
 def test_random_loads_never_crash() -> None:
-    choice = random.Random(1)  # noqa: S311
+    choice = random.Random(1)
     for _ in range(500):
         text = "".join(choice.choices("info=history:,.0159-", k=choice.randrange(24)))
         try:

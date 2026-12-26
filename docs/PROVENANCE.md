@@ -4004,3 +4004,24 @@ Decision: maintainer, who asked for current figures in the README and on the web
 drove the printer in the measurements of 2026-10-23 was never added to the repository.
 `tools/perf_harness/printer_bench.py` replaces it, with the same method and only the Python standard
 library. `klippy_stub.py` can now have a configuration with many macros. The tests of both pass.
+
+## 2026-12-26: v0.15.0 measured against Moonraker
+
+Decision: maintainer, who asked for current benchmarks and numbers in the README and on the website. The
+Cortex-A7 file that CI built for v0.15.0 (SHA-256 `640f88cf…1958`) and the Moonraker of Forge-X ran in turn on
+the AD5M, and the x86-64 file and Moonraker `73e8d797660c` in a cloud VM. The
+[method and all trials](perf/20261226-v0.15.0/METHOD.md) are recorded.
+
+- Idle on the printer phobos used 6,096 KiB and Moonraker 36,608, a sixth. v0.2.3 used 4,512 KiB in October, an
+  eighth of Moonraker's 37,536.
+- phobos needed less CPU time in every HTTP workload. After Klipper's snapshot of all objects, Moonraker answered a
+  subscription sooner, in 123 ms against 131.
+- All 100,800 requests succeeded, and the 72 comparisons of the history matched.
+
+README, website, brand pictures, [MEMORY.md](MEMORY.md), [PERFORMANCE.md](PERFORMANCE.md) and the page that phobos
+shows at `/` have the new numbers. The moon in the logo is to scale, so it grew from 12.02% to 16.65% of its disc.
+The page at `/` changes with the next release. The normal server of the printer was stopped during the run and
+answered afterwards: Klipper ready, no failed component, standby, targets zero. The test files were removed.
+
+The tag run of v0.15.0 had stopped at `apt-get` in one test job until it was cancelled and run again.
+`scripts/ci-apt.sh` now limits the download and tries it three times.

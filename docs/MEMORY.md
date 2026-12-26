@@ -1,91 +1,59 @@
 # Memory footprint
 
-This page compares the memory use of **phobos v0.2.3 and Moonraker, measured on 2026-10-23**. The
-ReleaseFast programs come from the release matrix. All pictures and tables show these two versions, except
-one [check of v0.13.2 on a PC](#idle-on-a-pc-v0132). The [release overview](../README.md#status) and the
-[change ledger](PROVENANCE.md) say what has changed since v0.2.3. The [performance report](PERFORMANCE.md) and
-the [method](perf/optimization-20261023/METHOD.md) describe the sources, the hashes of the programs, the
-test data, the request rates and the measured limits of the scheduling.
+This page compares the memory use of **phobos v0.15.0 and Moonraker, measured on 2026-12-26**. The
+[method](perf/20261226-v0.15.0/METHOD.md) has the programs, their hashes, the test data and the limits, and
+the [performance report](PERFORMANCE.md) the CPU time and latency of the same runs.
 
 The figures are RSS, the memory pages of a process that are in RAM. **Lower is better.** KiB means 1,024
 bytes. RSS includes the program code and pages that the allocator keeps. It is not the sum of all
 allocations and not the private memory of the process.
 
 An idle value is the median of three trials, each with a fresh process, and the range of the three is in
-brackets. A load value is the highest sample over all workloads and repetitions. The pictures show, for
-each workload, the median of the highest values of the trials, with whiskers from the lowest to the
-highest. Samples can miss a short peak. VmSize and VmHWM are different measures.
+brackets. A load value is the highest sample over all workloads and repetitions. Samples were taken every
+250 ms when idle and every 100 ms under load, so they can miss a short peak.
 
-## Cortex-A7 printer
+## Printer
 
-Both servers ran in the Forge-X 1.4.2 chroot on Linux 5.4.61, with 110,404 KiB of RAM. The installed
-Moonraker used Python 3.11.10. The normal server was paused during the load. The test servers used the same minimal
-configuration, a history of 266 jobs and an artificial 64 KiB item. They had fewer components than the
-normal server. All server threads ran on CPU 1.
+FlashForge Adventurer 5M with 117,664 KiB of memory, Forge-X 1.4.2 and the Moonraker that Forge-X installs,
+on Python 3.11.10. Both servers had the same minimal configuration, a history of 169 jobs and a database
+item of 64 KiB. The normal server was stopped.
 
 | Process | Median idle KiB ↓ (trial range) | Maximum sampled load KiB ↓ |
 | --- | ---: | ---: |
-| phobos v0.2.3 | 4,512 (4,388.0 to 4,652) | 5,968 |
-| Moonraker | 37,536 (37,276 to 37,820) | 37,532 |
+| phobos v0.15.0 | 6,096 (6,028 to 6,176) | 8,436 |
+| Moonraker | 36,608 (35,744 to 37,892) | 37,340 |
 
-![Memory on the printer: phobos v0.2.3 between 4.41 and 4.57 MiB, Moonraker between 34.6 and 36.7 MiB, idle and under four loads](perf/optimization-20261023/printer/memory.png)
+![Memory on the printer: phobos v0.15.0 between 5.95 and 7.13 MiB, Moonraker between 34.7 and 35.9 MiB, idle and under five loads](perf/20261226-v0.15.0/printer/memory.png)
 
-The table includes the samples from HTTP requests and full subscriptions. The picture covers HTTP
-requests and idle. Samples were taken about every 100 ms under load and about every 250 ms when idle and
-over the lifetime of a process.
+phobos had its highest value during the subscriptions to all objects, which the chart does not include. Over
+the HTTP requests it was 7,316 KiB. Of the idle memory of phobos about 1,300 KiB are data and 4,800 KiB pages
+of the program file.
 
-VmHWM can still show an earlier peak, from a preparatory request for an unlimited history, so it is not
-the peak of a workload. MemAvailable of the board stayed above 19,668 KiB, with a guard at 16 MiB.
-VmSwap of the test servers stayed at 0 KiB. SwapFree of the board was between 0 and 204 KiB, so the zero
-does not prove that the whole board did without swapping. The swap settings were not changed.
-[Board observations](perf/optimization-20261023/printer/board-memory.json) has these values.
+Up to 484 KiB of Moonraker were in the swap during the loads, and RSS does not count them. phobos had none
+there. The available memory of the printer stayed above 27,800 KiB with Moonraker and 47,800 KiB with phobos.
 
-## KVM on the benchmark PC, populated history
+With the full Forge-X configuration, v0.14.8 (the same program but for its version number) held 6,108 KiB
+shortly after a start. After tests with uploads and three web interfaces it held 9,476 KiB, and at most
+10,496 KiB.
 
-The virtual machine had four vCPUs and 4 GiB of locked RAM. The server, the load generator and the
-replacement for Klippy had separate CPUs in an L3 group of their own, and the machine did not swap. Both
-servers used the same test data. The settings for the runtime, SQLite and scheduling are in the
-[performance report](PERFORMANCE.md).
+## PC
 
-| Process | Median idle KiB ↓ (trial range) | Maximum sampled load KiB ↓ |
-| --- | ---: | ---: |
-| phobos v0.2.3 | 5,200 (5,196 to 5,200) | 6,164 |
-| Moonraker | 58,868 (58,020 to 58,912) | 60,324 |
-
-![Memory on the PC with populated history: phobos v0.2.3 between 5.08 and 6.00 MiB, Moonraker between 57.5 and 58.5 MiB, idle and under five loads](perf/optimization-20261023/vm-rich/memory.png)
-
-## KVM on the benchmark PC, empty history
-
-The setup was the same, with new databases that contain only the 64 KiB item.
+A cloud VM with four CPUs, Moonraker `73e8d797660c` on Python 3.12.11, an empty history and a stand-in for
+Klipper.
 
 | Process | Median idle KiB ↓ (trial range) | Maximum sampled load KiB ↓ |
 | --- | ---: | ---: |
-| phobos v0.2.3 | 4,700 (4,696 to 4,700) | 4,712 |
-| Moonraker | 58,220 (58,076 to 58,608) | 58,800 |
+| phobos v0.15.0 | 6,088 (6,080 to 6,088) | 7,632 |
+| Moonraker | 55,352 (55,220 to 55,400) | 57,380 |
 
-![Memory on the PC with empty history: phobos v0.2.3 4.59 MiB idle and 4.60 under load, Moonraker 56.9 and 57.3](perf/optimization-20261023/vm-empty/memory.png)
+![Memory on the PC: phobos v0.15.0 between 5.95 and 7.45 MiB, Moonraker between 54.1 and 56.0 MiB, idle and under four loads](perf/20261226-v0.15.0/pc/memory.png)
 
-The RAM that QEMU locks on the host is not part of these figures. RSS can differ by several MiB between
-two fresh phobos processes, because of the allocator, the workers and the address layout. Three trials
-cannot separate these effects. The measurements on a [second PC](perf/optimization-20261023/local-vm/)
-confirm the results but are not mixed with those of the first.
+## Earlier releases
 
-## Idle on a PC, v0.13.2
-
-Later releases do more and use more memory. On 2026-12-25 the published x86-64 files of v0.13.2 and v0.2.3
-and Moonraker `73e8d79` with Python 3.12.12 ran one after the other on a Ryzen 9 9950X, with the same
-configuration, an empty history and a stand-in for Klipper.
-
-| Process | Median idle KiB ↓ (trial range) |
-| --- | ---: |
-| phobos v0.13.2 | 6,284 (6,280 to 6,292) |
-| phobos v0.2.3 | 4,832 (4,832 to 4,836) |
-| Moonraker | 56,744 (54,700 to 56,892) |
-
-This is a check of the idle memory only, without load, pinned cores or a virtual machine, so do not
-compare it with the tables above. Of the 1,452 KiB between the two releases, 1,220 are pages of the
-program file. The idle memory of v0.13.2 on the printer has not been measured.
-[The trials](perf/idle-20261225.json) have the method and the hashes.
+phobos does more than it did in October, and uses more memory for it. On the same printer v0.2.3 used
+4,512 KiB when idle on 2026-10-23, and Moonraker 37,536. On a PC on 2026-12-25, v0.13.2 used 6,284 KiB and
+v0.2.3 4,832. Of that difference of 1,452 KiB, 1,220 were pages of the program file. The archived trials of
+[October](perf/optimization-20261023/METHOD.md) and of [2026-12-25](perf/idle-20261225.json) have the details.
 
 ## Allocation and ownership
 
@@ -121,8 +89,7 @@ PC, the median of the highest RSS fell from 10,016 to 5,952 KiB. CPU time rose f
 request, and p99 from 1.862 to 1.917 ms. After the load, `smaps_rollup` showed 4,096 and 6,144 KiB of
 anonymous huge pages in two trials with the old stacks and none in the trials with the new ones beside
 them. The third pair had none, and its RSS was similar. The setting of the host for transparent huge
-pages was not changed. These trials used pinned cores but no isolated virtual machine. The comparisons
-above include this change. On ARM32 the stacks were 1 MiB already.
+pages was not changed. These trials used pinned cores but no isolated virtual machine. On ARM32 the stacks were 1 MiB already.
 
 ### Status and console
 

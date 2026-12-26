@@ -38,11 +38,10 @@ jobs:
       - uses: ./.github/actions/setup
       - name: Install shell-check dependencies
         run: |
-          sudo apt-get update
           # Exact versions, so that a new ripgrep, shellcheck or jq cannot
           # change the results between two runs. scripts/check.sh requires the
           # same versions.
-          sudo apt-get install --no-install-recommends -y \
+          scripts/ci-apt.sh \
             ripgrep=14.1.0-1 shellcheck=0.9.0-1 jq=1.7.1-3ubuntu0.24.04.4
           sudo scripts/install-vegeta.sh
       # All checks are in scripts/check.sh, so a developer runs the same ones.
@@ -99,10 +98,9 @@ jobs:
       - uses: ./.github/actions/setup
       - name: Install TLS test peers
         run: |
-          sudo apt-get update
           # Exact versions, as in the checks job above. scripts/test.sh
           # requires the same ones.
-          sudo apt-get install --no-install-recommends -y \
+          scripts/ci-apt.sh \
             openssl=3.0.13-0ubuntu3.18 socat=1.8.0.0-4ubuntu0.1 ffmpeg=7:6.1.1-3ubuntu5
       - run: |
           set -o pipefail

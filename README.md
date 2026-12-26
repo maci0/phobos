@@ -24,10 +24,20 @@ The [website](https://maci0.github.io/phobos/) has a
 
 ## Why it is small
 
-The picture above is to scale. The disc is Moonraker's idle memory on an Adventurer 5M, 37,536 KiB,
-and the moon is phobos v0.2.3 with 4,512 KiB, [measured on 2026-10-23](docs/MEMORY.md). Later
-releases do more and use more: on a PC, idle, v0.13.2 used 6,284 KiB and Moonraker 56,744. The
-idle memory of v0.13.2 on the printer has not been measured.
+The picture above is to scale. The disc is Moonraker's idle memory on an Adventurer 5M, 36,608 KiB,
+and the moon is phobos v0.15.0 with 6,096 KiB, [measured on 2026-12-26](docs/MEMORY.md). On a PC,
+idle, it was 55,352 KiB against 6,088.
+
+| On the Adventurer 5M | phobos v0.15.0 | Moonraker |
+| --- | ---: | ---: |
+| Memory when idle | 6,096 KiB | 36,608 KiB |
+| Highest memory under load | 8,436 KiB | 37,340 KiB |
+| CPU time for one `/server/info` | 0.37 ms | 6.28 ms |
+| CPU time for one page of the print history | 5.83 ms | 21.2 ms |
+| Slowest of 100 mixed requests (p99) | 8.69 ms | 24.9 ms |
+
+[PERFORMANCE.md](docs/PERFORMANCE.md) has all workloads, and the one result in which Moonraker was
+faster.
 
 Moonraker is about 36,000 lines of Python on asyncio. phobos is written in Zig 0.17, links musl
 statically and limits the size of its buffers, because its main target is a 32-bit ARM Cortex-A7.
@@ -63,9 +73,6 @@ and follows Forge-X's update behavior. Without it, the profile is `moonraker`. T
 [timelapse](docs/TIMELAPSE.md) and the support for Forge-X's Feather screen load from their own
 configuration sections. [FORGE_X.md](docs/api/FORGE_X.md) lists what is implemented and which checks
 on the printer are still open.
-
-Benchmarks of v0.2.3 against Moonraker, measured on 2026-10-23, are in
-[MEMORY.md](docs/MEMORY.md) and [PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ### Upgrading
 
