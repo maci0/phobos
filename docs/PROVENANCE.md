@@ -3969,3 +3969,24 @@ folders of its own, `trusted_clients: 0.0.0.0/0`, `cors_domains: *` and no Klipp
 `mod_data` from `http://kunos.local`, `http://kunos` and `http://192.168.0.150` answered 201, a
 deletion from `http://kunos.local` 200, and an upload from `http://evil.example` 403. The trial was
 removed afterwards, and the installed v0.13.2 kept running. Printing was not tested.
+
+## 2026-12-26: v0.14.8 installed on the printer
+
+Decision: maintainer, who asked for a test. The published package replaced v0.13.2 on the AD5M, after
+its checksum and attestation were verified. The SHA-256 of the installed program (`1ea61e16…4b14`)
+equals that of the package. Klipper was ready, no component failed, and history, totals, webcams, UI
+settings and the file list were unchanged. `/server/config` has more default values than before. The
+previous program and database are in `/data/phobos/.backup-before-v0.14.8`.
+
+A Chromium browser opened the web interfaces as `http://kunos.local` and saved
+`mod_data/user.cfg` in the editor:
+
+- With v0.13.2, Fluidd v1.39.0 said "Unable to upload mod_data/user.cfg" and the upload answered 403.
+  Fluidd v1.38.2, the copy on the printer, got the same 403 and showed no message.
+- With v0.14.8, both Fluidd versions and Mainsail v2.19.0 saved, and the file had the new text. By IP
+  address Fluidd v1.38.2 saved too.
+- A 3 MB G-code file could be uploaded, read back and deleted by host name. Requests to upload, scan
+  and delete with `Origin: http://evil.example` answered 403.
+
+`user.cfg` was restored afterwards. Resident memory was 9,476 kB, at most 10,496 kB. Heating, motion
+and printing were not tested.
