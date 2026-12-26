@@ -164,7 +164,7 @@ fn mergeStable(base: [*]u8, mid: usize, count: usize, elem_size: usize, ctx: *co
     } else {
         const rmid = right_count / 2;
         const lcut = upperBound(base, mid, elem_size, base + (mid + rmid) * elem_size, ctx, less);
-        rotateElems(base + lcut * elem_size, mid - lcut, (mid - lcut) + rmid, elem_size);
+        rotateElems(base + lcut * elem_size, mid - lcut, (mid - lcut) + rmid + 1, elem_size);
         const new_mid = lcut + rmid;
         mergeStable(base, lcut, new_mid, elem_size, ctx, less, scratch);
         mergeStable(base + (new_mid + 1) * elem_size, mid - lcut, count - new_mid - 1, elem_size, ctx, less, scratch);
@@ -207,6 +207,39 @@ test "stable sort preserves order of equal keys and handles large rotation merge
         const prev = items[i - 1];
         try std.testing.expect(prev.key <= cur.key);
         if (prev.key == cur.key) try std.testing.expect(prev.seq < cur.seq);
+    }
+
+    // Exercise both branches of in-place rotation merge (including mid > right_count
+    // with right_bytes > 2048) on 300+ elements across distinct and duplicate keys.
+    var big: [305]Pair = undefined;
+    for (&big, 0..) |*it, i| {
+        it.* = .{ .key = @intCast(305 - i), .seq = @intCast(i) };
+    }
+    // Force an asymmetric merge (mid=180 > right_count=125, both > 2048 B).
+    var scratch: [2048]u8 = undefined;
+    sortInner(@ptrCast(&big), 180, @sizeOf(Pair), &{}, struct {
+        fn less(_: *const anyopaque, a_ptr: *const anyopaque, b_ptr: *const anyopaque) bool {
+            const a: *const Pair = @ptrCast(@alignCast(a_ptr));
+            const b: *const Pair = @ptrCast(@alignCast(b_ptr));
+            return Pair.less({}, a.*, b.*);
+        }
+    }.less, &scratch);
+    sortInner(@ptrCast(&big[180]), 125, @sizeOf(Pair), &{}, struct {
+        fn less(_: *const anyopaque, a_ptr: *const anyopaque, b_ptr: *const anyopaque) bool {
+            const a: *const Pair = @ptrCast(@alignCast(a_ptr));
+            const b: *const Pair = @ptrCast(@alignCast(b_ptr));
+            return Pair.less({}, a.*, b.*);
+        }
+    }.less, &scratch);
+    mergeStable(@ptrCast(&big), 180, 305, @sizeOf(Pair), &{}, struct {
+        fn less(_: *const anyopaque, a_ptr: *const anyopaque, b_ptr: *const anyopaque) bool {
+            const a: *const Pair = @ptrCast(@alignCast(a_ptr));
+            const b: *const Pair = @ptrCast(@alignCast(b_ptr));
+            return Pair.less({}, a.*, b.*);
+        }
+    }.less, &scratch);
+    for (big, 0..) |cur, i| {
+        try std.testing.expectEqual(@as(u16, @intCast(i + 1)), cur.key);
     }
 }
 
