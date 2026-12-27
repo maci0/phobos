@@ -46,7 +46,6 @@ Implemented:
 - Git, web, and ZIP updates
 
 Deliberate limits:
-- Host reboot/shutdown return `ok` as no-ops.
 - Never runs `apt` or `pip` (no package-update runner included).
 - `notify_sudo_alert` and `notify_cpu_throttled` are never emitted.
 - Full Jinja2, LDAP, and Apprise are out of scope.

@@ -10,7 +10,7 @@ Zig 0.17 Moonraker reimplementation built as a static musl binary for 32-bit ARM
 
 ## Deliberate limits
 
-- `machine.reboot`/`machine.shutdown` are no-ops; daemon never runs `apt`/`pip`.
+- Daemon never runs `apt`/`pip`; `machine.reboot`/`machine.shutdown` run provider CLI commands (`sudo systemctl`/`sudo reboot|poweroff|halt`) rather than D-Bus `logind` and refuse inside containers.
 - `server.restart` refused during prints; `server.logs.rollover` always reports failure; SSDP description always 404.
 - `notify_sudo_alert` and `notify_cpu_throttled` never emitted (no systemd-install check or Raspberry Pi firmware flag reads).
 - Python version fields are placeholders (does not claim CPython).
