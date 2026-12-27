@@ -60,10 +60,10 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 
 ## Process spawning
 
-- Use `util/process.zig` `run` for shipped subprocesses (bounds output; deadline covers pipe-close, unlike raw `std.process.run`). No direct `std.process.run`/`spawn` in shipped code except `machine.zig` `runPasswordCheck` (piped stdin/stdout, own process group, stdout drain raced via `Io.Select`; keep, do not copy elsewhere). Other direct uses are `util/process.zig` internals (`spawn`) and test-only fixtures (`NativeFixture.run` in `analysis.zig`, openssl/socat in `ws_client.zig`/`mqtt_client.zig`). Timelapse render uses injected `RunFn` (`runProcess` -> `process.run`), raced via `runCancelable`; tests may use `process.run`.
+- Use `util/process.zig` `run` for shipped subprocesses (bounds output; deadline covers pipe-close, unlike raw `std.process.run`). No direct `std.process.run`/`spawn` in shipped code except `machine.zig` `runWithStdin` (`runPasswordCheck` and `sudo -S` host power commands; piped stdin/stdout, own process group, stdout drain raced via `Io.Select`; keep, do not copy elsewhere). Other direct uses are `util/process.zig` internals (`spawn`) and test-only fixtures (`NativeFixture.run` in `analysis.zig`, openssl/socat in `ws_client.zig`/`mqtt_client.zig`). Timelapse render uses injected `RunFn` (`runProcess` -> `process.run`), raced via `runCancelable`; tests may use `process.run`.
 - `server.restart` replaces the process image via `std.process.replace` (`exitAfterStop` in `src/main.zig`), refused during a print or update. Open all descriptors close-on-exec (`tools/release/restart_smoke.py` verifies).
-- Tests must install mockable `machine.zig` `RunCmdFn` (see `src/testutil/server.zig`) so no real `systemctl` runs.
-- `/machine/reboot` and `/machine/shutdown` are deliberate no-ops returning `ok` (`machine.zig`); never wire reboot/poweroff behind a flag. `apt-get`/`pip` run only via an installed `update_ctx.shell` runner (null by default -> `NoPackageProvider`); never invoke directly.
+- Tests must install mockable `machine.zig` `RunCmdFn` (see `src/testutil/server.zig`) so no real `systemctl`/`reboot`/`poweroff` runs; `builtin.is_test` also blocks real host power spawns in `machine.zig` (`performHostPowerAction`, `runCmd`, `runWithStdin`).
+- `/machine/reboot` and `/machine/shutdown` run via the configured provider (`machine.zig`, refusing inside containers; `[machine] shutdown_action: poweroff|halt`). `apt-get`/`pip` run only via an installed `update_ctx.shell` runner (null by default -> `NoPackageProvider`); never invoke directly.
 
 ## Tests
 

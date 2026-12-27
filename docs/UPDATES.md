@@ -80,4 +80,4 @@ Because multi-rename replacement is non-atomic, startup and every status/refresh
 
 ## Limits and tests
 
-No package runner (`apt`/`pip` require an injected runner; never invoked by default); host reboot/shutdown are no-ops. Auto-refresh windows use host timezone + future DST via C `localtime_r` ([STDLIB.md](STDLIB.md)). Automated tests use loopback HTTP, temp dirs, temp Git repos, and injected callbacks.
+No package runner (`apt`/`pip` require an injected runner; never invoked by default). Auto-refresh windows use host timezone + future DST via C `localtime_r` ([STDLIB.md](STDLIB.md)). Automated tests use loopback HTTP, temp dirs, temp Git repos, and injected callbacks (`builtin.is_test` blocks real host reboot/shutdown).

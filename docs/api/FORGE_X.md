@@ -76,7 +76,7 @@ Links point to Forge-X `f2c3f27`. Verification uses Zig tests, loopback, temp fi
 
 `[timelapse]`, `[feather_updates]`, and `moonraker.asvc` load in either profile per config. Keep `[file_manager] file_system_observer: none` on kernels without inotify. Run inside Forge-X chroot for Forge-X update verify/restart scripts ([UPDATES.md](../UPDATES.md#forge-x-service-verification)).
 
-Invariant across profiles: path/archive/auth/active-print/update guards; no-op host reboot/shutdown; `phobos` name, API `1.5.0`, placeholder Python version; empty CAN list when unavailable.
+Invariant across profiles: path/archive/auth/active-print/update guards; `phobos` name, API `1.5.0`, placeholder Python version; empty CAN list when unavailable.
 
 ## Checking again
 

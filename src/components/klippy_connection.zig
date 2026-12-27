@@ -989,7 +989,7 @@ pub const KlippyCtx = struct {
     /// (5) if ready, register remote methods + `notify_klippy_ready`. `shutdown`/
     /// `error` keep socket; Klippy error results don't abort, socket errors do.
     fn handshake(self: *KlippyCtx, io: std.Io) !void {
-        try self.pollInfo(io);
+        const startup_state = try self.pollInfo(io);
         {
             self.sub_mutex.lockUncancelable(io);
             defer self.sub_mutex.unlock(io);
@@ -1041,7 +1041,7 @@ pub const KlippyCtx = struct {
                 try registered.put(alloc, name, {});
             }
         }
-        self.bus.core.run(io, handshakeCompleteLocked, .{ self, io });
+        self.bus.core.run(io, handshakeCompleteLocked, .{ self, io, startup_state });
         util_alloc.purge();
     }
 
@@ -1054,8 +1054,12 @@ pub const KlippyCtx = struct {
         self.gpa.free(try self.handshakeRequest(io, "register_remote_method", params));
     }
 
-    fn handshakeCompleteLocked(self: *KlippyCtx, io: std.Io) void {
+    fn handshakeCompleteLocked(self: *KlippyCtx, io: std.Io, startup_state: State) void {
         _ = self.setState(self.state);
+        if (self.state == .shutdown and startup_state != .shutdown) {
+            self.shutdownLocked(io);
+            return;
+        }
         if (self.on_state) |callback| if (self.event_ctx) |ctx| callback(ctx, io, self.state);
         if (self.state == .ready) self.bus.emitLocked(io, notify.names.klippy_ready, .null) catch |err|
             std.log.warn("klippy_ready notification failed: {s}", .{@errorName(err)});
@@ -1063,7 +1067,7 @@ pub const KlippyCtx = struct {
 
     /// Send `info` until Klippy leaves `startup`, however long that takes. The
     /// first response with a state identifies phobos; later polls omit `client_info`.
-    fn pollInfo(self: *KlippyCtx, io: std.Io) !void {
+    fn pollInfo(self: *KlippyCtx, io: std.Io) !State {
         const base_ms: i64 = @max(0, self.startup_poll_delay.toMilliseconds());
         const max_ms: i64 = if (base_ms == 0) 0 else @max(base_ms, 2000);
         var delay_ms: i64 = base_ms;
@@ -1079,7 +1083,7 @@ pub const KlippyCtx = struct {
                     params = "{}";
                     self.reportKlipperPaths(result);
                     self.bus.core.run(io, applyInfo, .{ self, state, result });
-                    if (state != .startup) return;
+                    if (state != .startup) return state;
                     if (last_state != state) {
                         last_state = state;
                         delay_ms = base_ms;
@@ -1248,6 +1252,13 @@ pub const KlippyCtx = struct {
         if (result != .object) return;
         const status = result.object.get("status") orelse return;
         if (status != .object) return;
+        if (status.object.get("webhooks")) |wh| {
+            self.noteStateMessage(wh);
+            const st: std.json.Value = if (wh == .object) wh.object.get("state") orelse .null else .null;
+            if (st == .string) if (klippy_state_map.get(st.string)) |new_state| {
+                _ = self.setState(new_state);
+            };
+        }
         if (status.object.get("print_stats")) |ps| {
             if (self.job_state) |js| js.initialize(ps);
         }
@@ -3363,7 +3374,7 @@ test "pollInfo waits out a long startup and a reply without a state" {
         }
     }.run, .{ io, peer });
     defer task.cancel(io) catch {};
-    try ctx.pollInfo(io);
+    try std.testing.expectEqual(State.ready, try ctx.pollInfo(io));
     try std.testing.expectEqual(State.ready, ctx.state);
     try task.await(io);
 }
@@ -4338,4 +4349,47 @@ test "fuzz buildFilteredPublishJson and filterRawSubscribeResult never crash and
             }
         }
     }.run, .{});
+}
+
+test "handshake shutdown transition emits notify_klippy_shutdown instead of ready" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const nb = try NullBus.init(alloc);
+    defer nb.deinit(alloc);
+    var shutdown_counter = NotifyCounter{ .needle = "notify_klippy_shutdown" };
+    var ready_counter = NotifyCounter{ .needle = "notify_klippy_ready" };
+    const c1 = try nb.conns_obj.add(io, false);
+    defer nb.conns_obj.remove(io, c1);
+    nb.conns_obj.attachWriter(io, c1, &shutdown_counter, NotifyCounter.write);
+    const c2 = try nb.conns_obj.add(io, false);
+    defer nb.conns_obj.remove(io, c2);
+    nb.conns_obj.attachWriter(io, c2, &ready_counter, NotifyCounter.write);
+
+    var ctx = try KlippyCtx.init(alloc, &nb.bus);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const sub_shutdown = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"eventtime\":1,\"status\":{\"webhooks\":{\"state\":\"shutdown\",\"state_message\":\"Load cell tripped\"}}}",
+        .{},
+    );
+
+    nb.core.lock(io);
+    defer nb.core.unlock(io);
+    _ = ctx.setState(.ready);
+    ctx.seedSubscribedStatusLocked(io, sub_shutdown);
+    try std.testing.expectEqual(State.shutdown, ctx.state);
+    try std.testing.expectEqualStrings("Load cell tripped", ctx.state_message[0..ctx.state_message_len]);
+
+    // Transition ready -> shutdown during handshake emits notify_klippy_shutdown once.
+    ctx.handshakeCompleteLocked(io, .ready);
+    try std.testing.expectEqual(@as(u32, 1), shutdown_counter.count.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), ready_counter.count.load(.monotonic));
+
+    // Starting already in shutdown does not emit a duplicate shutdown notification.
+    ctx.handshakeCompleteLocked(io, .shutdown);
+    try std.testing.expectEqual(@as(u32, 1), shutdown_counter.count.load(.monotonic));
 }

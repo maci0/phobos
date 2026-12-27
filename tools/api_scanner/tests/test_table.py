@@ -67,10 +67,8 @@ PHOBOS = {
 
 def test_generate_marks_status_and_deltas():
     md = generate(BASELINE, PHOBOS)
-    # DELTAS lists reboot as a no-op.
+    # DELTAS lists reboot as partial (CLI rather than D-Bus logind).
     assert "machine.reboot" in md
-    assert S_NOOP in md
-    # DELTAS lists a difference for analysis.
     assert S_PARTIAL in md
     # A missing method has the status ❌ Missing.
     assert "`server.missing`" in md
@@ -79,6 +77,8 @@ def test_generate_marks_status_and_deltas():
     assert "Dynamic endpoint registration" in md
     # An endpoint without an entry in DELTAS is Full.
     assert S_FULL in md
+    # The no-op legend entry is always emitted.
+    assert S_NOOP in md
 
 
 def test_extension_classification():

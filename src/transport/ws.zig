@@ -769,7 +769,7 @@ fn isImmediate(srv: *const WsServer, root: std.json.Value) bool {
     if (method != .string) return true;
     if (std.mem.eql(u8, method.string, websocket_id_method) or std.mem.eql(u8, method.string, "server.info")) return true;
     for ([_][]const u8{ identify_method, subscribe_method, login_method }) |bound| if (std.mem.eql(u8, method.string, bound)) return false;
-    return !srv.dispatcher.methods.contains(method.string);
+    return srv.dispatcher.find(method.string) == null;
 }
 
 /// Send a dispatch result; an empty one needs no reply. A request without its
@@ -2053,6 +2053,36 @@ test "the limit on request tasks of all connections leaves each connection one" 
     try t.expectReceived(2, "gcode/script G1");
     try std.testing.expectEqual(Connections.max_extra_tasks, conns.extra_tasks.load(.monotonic));
     for (0..Connections.max_extra_tasks) |_| conns.releaseTask();
+}
+
+test "isImmediate treats dispatcher fallback methods as non-immediate" {
+    const Dummy = struct {
+        fn handle(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            return .{ .string = "ok" };
+        }
+        fn find(ctx: *anyopaque, method: []const u8) ?jsonrpc.Entry {
+            if (!std.mem.eql(u8, method, "printer.gcode.firmware_restart")) return null;
+            return .{ .ctx = ctx, .handler = handle, .off_core = true };
+        }
+    };
+    var dummy: u8 = 0;
+    var disp = jsonrpc.Dispatcher.init(std.testing.allocator);
+    defer disp.deinit();
+    disp.fallback = .{ .ctx = &dummy, .find = Dummy.find };
+    var core = @import("../server/core.zig").Core.init();
+    var conns = Connections.init(std.testing.allocator, &core);
+    defer conns.list.deinit(std.testing.allocator);
+    const srv: WsServer = .{ .io = std.testing.io, .dispatcher = &disp, .conns = &conns };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fallback_req = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"jsonrpc\":\"2.0\",\"method\":\"printer.gcode.firmware_restart\",\"id\":1}", .{});
+    const unknown_req = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"jsonrpc\":\"2.0\",\"method\":\"no.such.method\",\"id\":2}", .{});
+    const info_req = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"jsonrpc\":\"2.0\",\"method\":\"server.info\",\"id\":3}", .{});
+    try std.testing.expect(!isImmediate(&srv, fallback_req));
+    try std.testing.expect(isImmediate(&srv, unknown_req));
+    try std.testing.expect(isImmediate(&srv, info_req));
 }
 
 test "fuzz websocket requests: every request with an id gets one reply" {

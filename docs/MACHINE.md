@@ -1,6 +1,8 @@
 # Machine providers and peripherals
 
-Controls services via the configured provider, restricted to allow-listed names (`<data_path>/moonraker.asvc`, else built-in list; systemd/supervisord also allow `moonraker*`/`klipper*` if known to the provider). `machine.reboot` and `machine.shutdown` are no-ops.
+Controls services and host power via the configured provider. Services are restricted to allow-listed names (`<data_path>/moonraker.asvc`, else built-in list; systemd/supervisord also allow `moonraker*`/`klipper*` if known to the provider).
+
+`machine.reboot` and `machine.shutdown` (plus Klipper remote methods `reboot_machine`/`shutdown_machine`) refuse inside containers and run the provider CLI command (`sudo systemctl reboot|poweroff|halt` for systemd, `sudo reboot|poweroff|halt` for Forge-X `simple` so `sudo-shim` intercepts them, or `systemctl` when present for `supervisord`/`none`), using `sudo -S` when a sudo password is stored and falling back to direct execution as root when `sudo` is absent. `[machine] shutdown_action` selects `poweroff` (default) or `halt`. Test binaries (`builtin.is_test`) block real host power commands unless a mock `RunCmdFn` is installed.
 
 ## Services
 

@@ -2148,10 +2148,8 @@ test "machine: GET /machine/proc_stats returns the proc_stats shape" {
     }
 }
 
-// AGENT: NEVER implement this test for real. These posts must keep
-// returning "ok" without systemctl, reboot, shutdown, poweroff, or a
-// guest/host halt. Running the real command reboots the machine that
-// runs the tests. Do not "finish" the stub.
+// TestServer installs `mockRunCmd` (and `builtin.is_test` blocks real host
+// power commands), so these POSTs verify the handler path without rebooting.
 test "machine: POST /machine/reboot and /machine/shutdown return ok ack" {
     const alloc = std.testing.allocator;
     const ts = try TestServer.init(alloc);

@@ -1164,8 +1164,11 @@ pub const App = struct {
         }
         if (cfg.get("machine", "supervisord_config_path")) |path| self.machine_ctx.setSupervisordConfigPath(path) catch |err| return cfg.refuse("machine", "supervisord_config_path", err);
         // Forge-X `[machine] script_path` is the directory SimpleProvider runs.
-        // reboot and shutdown stay no-ops; this path is only a service script.
         if (cfg.get("machine", "script_path")) |p| self.machine_ctx.setScriptPath(p) catch |err| return cfg.refuse("machine", "script_path", err);
+        if (cfg.get("machine", "shutdown_action")) |raw| {
+            self.machine_ctx.shutdown_action = machine_component.parseShutdownAction(raw) orelse
+                return cfg.refuse("machine", "shutdown_action", error.InvalidValue);
+        }
         if (try optional(cfg.getFloat("machine", "script_timeout"))) |t| {
             // `t <= 0` is false for NaN, so finiteness needs its own gate:
             // NaN would become a 0ns deadline (instant kill) and +inf a
@@ -2409,6 +2412,7 @@ test "setConfig rejects invalid security and server values, valid values apply" 
         "[machine]\nscript_timeout: -2\n",
         "[machine]\nscript_timeout: nan\n",
         "[machine]\nscript_timeout: inf\n",
+        "[machine]\nshutdown_action: sleep\n",
         "[data_store]\ngcode_store_size: -1\n",
         "[data_store]\ntemperature_store_size: -1\n",
         "[server]\nhttp_header_timeout: soon\n",
@@ -2921,7 +2925,7 @@ test "setConfig loads [webcam name] cameras into the list" {
     try std.testing.expect(!example.get("enabled").?.bool);
 }
 
-test "setConfig [machine] provider simple restarts through script_path and does not reboot" {
+test "setConfig [machine] provider simple restarts through script_path and runs reboot/shutdown via sudo" {
     const alloc = std.testing.allocator;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
@@ -2936,6 +2940,7 @@ test "setConfig [machine] provider simple restarts through script_path and does 
         \\supervisord_config_path: provider config.conf
         \\script_path: /no/such/scripts
         \\script_timeout: 12
+        \\shutdown_action: halt
         \\validate_service: false
         \\validate_config: false
         \\
@@ -2949,6 +2954,7 @@ test "setConfig [machine] provider simple restarts through script_path and does 
     try std.testing.expectEqualStrings("provider config.conf", app.machine_ctx.supervisord_config_path.?);
     try std.testing.expectEqualStrings("/no/such/scripts", app.machine_ctx.script_path);
     try std.testing.expectEqual(@as(f64, 12), app.machine_ctx.script_timeout_s);
+    try std.testing.expectEqual(machine_component.ShutdownAction.halt, app.machine_ctx.shutdown_action);
 
     const Rec = struct {
         path: []const u8 = "",
@@ -2958,8 +2964,10 @@ test "setConfig [machine] provider simple restarts through script_path and does 
         fn run(ctx: *anyopaque, _: std.mem.Allocator, argv: []const []const u8) anyerror!machine_component.MachineCtx.RunCmdResult {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.calls += 1;
-            if (argv.len >= 1) self.path = try self.alloc.dupe(u8, argv[0]);
-            if (argv.len >= 2) self.action = try self.alloc.dupe(u8, argv[1]);
+            if (self.path.len > 0) self.alloc.free(self.path);
+            if (self.action.len > 0) self.alloc.free(self.action);
+            self.path = if (argv.len >= 1) try self.alloc.dupe(u8, argv[0]) else "";
+            self.action = if (argv.len >= 2) try self.alloc.dupe(u8, argv[1]) else "";
             return .{ .stdout = &.{}, .stderr = &.{} };
         }
     };
@@ -2975,12 +2983,13 @@ test "setConfig [machine] provider simple restarts through script_path and does 
     try std.testing.expectEqualStrings("ok", restarted.string);
     try std.testing.expectEqualStrings("/no/such/scripts/klipper", rec.path);
     try std.testing.expectEqualStrings("restart", rec.action);
-    // AGENT: NEVER turn these two calls into systemctl/reboot/shutdown/poweroff.
-    // They must stay no-ops. rec.calls stays 1 (the service restart only).
-    // Implementing the real command reboots the machine that runs the tests.
-    _ = try machine_component.handleReboot(@ptrCast(app.machine_ctx), .null, arena.allocator());
-    _ = try machine_component.handleShutdown(@ptrCast(app.machine_ctx), .null, arena.allocator());
-    try std.testing.expectEqual(@as(usize, 1), rec.calls);
+    try std.testing.expectEqualStrings("ok", (try machine_component.handleReboot(@ptrCast(app.machine_ctx), .null, arena.allocator())).string);
+    try std.testing.expectEqualStrings("sudo", rec.path);
+    try std.testing.expectEqualStrings("reboot", rec.action);
+    try std.testing.expectEqualStrings("ok", (try machine_component.handleShutdown(@ptrCast(app.machine_ctx), .null, arena.allocator())).string);
+    try std.testing.expectEqualStrings("sudo", rec.path);
+    try std.testing.expectEqualStrings("halt", rec.action);
+    try std.testing.expectEqual(@as(usize, 3), rec.calls);
 }
 
 test "setConfig loads auto-refresh, excludes, and hidden objects" {

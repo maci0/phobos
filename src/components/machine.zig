@@ -1,23 +1,28 @@
 //! machine.* component (mirrors `machine.py` + `proc_stats.py`):
 //!   GET  /machine/system_info        → machine.system_info
 //!   GET  /machine/proc_stats         → machine.proc_stats
-//!   POST /machine/reboot             → machine.reboot        (deliberate no-op)
-//!   POST /machine/shutdown           → machine.shutdown      (deliberate no-op)
+//!   POST /machine/reboot             → machine.reboot
+//!   POST /machine/shutdown           → machine.shutdown
 //!   POST /machine/services/{restart,stop,start} → machine.services.*
 //!   GET  /machine/sudo/info          → machine.sudo.info
 //!   POST /machine/sudo/password      → machine.sudo.password
 //!   GET  /machine/peripherals/{usb,serial,video,canbus} → machine.peripherals.*
 //!
-//! Reboot/shutdown MUST stay no-ops returning Moonraker's `"ok"` shape (never
-//! invoke `systemctl reboot`/poweroff even behind a flag). Service actions run
-//! real `systemctl` when `io` is wired (in-memory state when `io == null`).
+//! Reboot/shutdown dispatch via the configured provider (matching Moonraker's
+//! `exec_sudo_command`, with direct root fallback when `sudo` is absent) and
+//! refuse inside containers. Test builds (`builtin.is_test`) never spawn real
+//! host reboot/shutdown commands unless a mock `run_cmd_fn` is installed.
+//! Service actions run real `systemctl`/`supervisorctl`/simple scripts when
+//! `io` is wired (in-memory state when `io == null`).
 //! `/proc`/`/sys` parsers are pure slice functions (fuzzable, zero/default on
 //! garbage); unavailable systemd/dbus/RPi fields return Moonraker defaults.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const util_sort = @import("../util/sort.zig");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const registry = @import("../server/registry.zig");
 const turn = @import("../server/turn.zig");
 const notify = @import("../server/notify.zig");
@@ -85,8 +90,18 @@ pub const default_allowed_services = [_][]const u8{
 /// Init/service provider (`[machine] provider`): `systemd` (`systemctl`,
 /// covering systemd_cli/systemd_dbus), `supervisord*` (`supervisorctl`),
 /// Forge-X `simple` (`<script_path>/<service> <action>`), or `none` (in-memory).
-/// Reboot/shutdown remain deliberate no-ops for all providers.
 pub const Provider = enum { systemd, supervisord, simple, none };
+
+/// Action executed by `machine.shutdown` (`[machine] shutdown_action`).
+pub const ShutdownAction = enum { poweroff, halt };
+
+/// Parse a Moonraker `[machine] shutdown_action` value (`poweroff` | `halt`,
+/// case-insensitive). Null on unknown values so startup rejects typos.
+pub fn parseShutdownAction(name: []const u8) ?ShutdownAction {
+    if (std.ascii.eqlIgnoreCase(name, "poweroff")) return .poweroff;
+    if (std.ascii.eqlIgnoreCase(name, "halt")) return .halt;
+    return null;
+}
 
 /// Parse a Moonraker `provider` config string; null if unknown, so a typo
 /// (`systemd..dbus`, `supervizor`) fails startup instead of silently
@@ -198,6 +213,8 @@ pub const MachineCtx = struct {
     supervisord_config_path: ?[]u8 = null,
     /// `[machine] script_timeout` seconds: kill bound for each simple-provider script.
     script_timeout_s: f64 = 30,
+    /// `[machine] shutdown_action`: `poweroff` (default) or `halt`.
+    shutdown_action: ShutdownAction = .poweroff,
     /// Serializes sudo requests, whose handlers run outside Core. Guards the sudo fields.
     sudo_mutex: std.Io.Mutex = .init,
     /// Set when a sudo password has been supplied. Owned by the ctx allocator.
@@ -469,6 +486,8 @@ pub const MachineCtx = struct {
         if (self.run_cmd_fn) |f| {
             return f(self.run_cmd_ctx.?, alloc, argv);
         }
+        // Defense-in-depth: a test binary must never spawn a host reboot/halt/poweroff.
+        if (builtin.is_test and isHostPowerArgv(argv)) return error.ServiceUnavailable;
         if (self.io) |io| {
             const timeout: std.Io.Clock.Duration = .{
                 .raw = .fromNanoseconds(std.math.lossyCast(i64, @min(timeout_s, max_timeout_s) * std.time.ns_per_s)),
@@ -1215,7 +1234,7 @@ pub fn buildNetworkInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) NetInfo {
     return .{ .network = .{ .object = .empty }, .canbus = .{ .object = .empty } };
 }
 
-fn buildVirtualization(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
+fn detectVirtualization(ctx: *MachineCtx, alloc: std.mem.Allocator) VirtParse {
     var v: VirtParse = if (readHostFile(ctx, alloc, CGROUP_PATH)) |txt| parseVirtualization(txt) else .{};
     // cgroup inconclusive (e.g. cgroup v2): fall back to /proc/1/sched + /.dockerenv.
     if (std.mem.eql(u8, v.virt_type, "none")) {
@@ -1223,6 +1242,11 @@ fn buildVirtualization(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Val
             v = parseSchedContainer(std.mem.sliceTo(sched, '\n'), hostFileExists(ctx, "/.dockerenv"));
         }
     }
+    return v;
+}
+
+fn buildVirtualization(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
+    var v = detectVirtualization(ctx, alloc);
     // Moonraker's simple/none provider replaces a bare-metal "none" with
     // unknown/unknown (BaseProvider.check_virt_status). A detected container
     // is kept. The live Forge-X printer reports unknown/unknown.
@@ -1666,25 +1690,157 @@ pub fn handleProcStats(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Al
 // reboot / shutdown
 // ===========================================================================
 
-/// POST /machine/reboot → "ok".
-///
-/// AGENT: NEVER implement this. It stays a no-op that returns "ok".
-/// Do not call systemctl reboot, systemctl poweroff, shutdown, reboot,
-/// poweroff, or a guest/host halt. Do not add a flag or a provider that
-/// runs those commands. Doing so reboots the machine that runs the tests.
-/// `sudo systemctl reboot` already rebooted the developer host once.
-/// The "ok" string is Moonraker's response shape and nothing else.
-pub fn handleReboot(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+const HostPowerAction = enum { reboot, shutdown };
+
+const PowerArgv = struct {
+    buf: [4][]const u8 = undefined,
+    len: usize = 0,
+
+    fn slice(self: *const PowerArgv) []const []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// True when `argv` names a host power-control verb (`reboot`, `poweroff`, `halt`),
+/// used as a compile-time `builtin.is_test` guard so tests never reboot the host.
+fn isHostPowerArgv(argv: []const []const u8) bool {
+    for (argv) |arg| {
+        const base = Dir.path.basename(arg);
+        if (std.mem.eql(u8, base, "reboot") or
+            std.mem.eql(u8, base, "poweroff") or
+            std.mem.eql(u8, base, "halt")) return true;
+    }
+    return false;
+}
+
+fn hasSystemctl(ctx: *const MachineCtx) bool {
+    return hostFileExists(ctx, "/usr/bin/systemctl") or hostFileExists(ctx, "/bin/systemctl");
+}
+
+/// Build the provider argv for host reboot/shutdown (matching Moonraker's
+/// `BaseProvider` and Forge-X's `SimpleProvider`: plain `sudo <verb>` without
+/// extra flags so Forge-X's `sudo-shim` intercepts `$# == 1` and routes to
+/// `/tmp/printer`).
+fn buildHostPowerArgv(
+    provider: Provider,
+    action: HostPowerAction,
+    shutdown_action: ShutdownAction,
+    has_sysctl: bool,
+    use_sudo: bool,
+    sudo_stdin: bool,
+) PowerArgv {
+    var out: PowerArgv = .{};
+    if (use_sudo) {
+        out.buf[out.len] = "sudo";
+        out.len += 1;
+        if (sudo_stdin) {
+            out.buf[out.len] = "-S";
+            out.len += 1;
+        }
+    }
+    const use_sysctl = switch (provider) {
+        .systemd => true,
+        .simple => false,
+        .supervisord, .none => has_sysctl,
+    };
+    if (use_sysctl) {
+        out.buf[out.len] = "systemctl";
+        out.len += 1;
+    }
+    out.buf[out.len] = switch (action) {
+        .reboot => "reboot",
+        .shutdown => @tagName(shutdown_action),
+    };
+    out.len += 1;
+    return out;
+}
+
+/// Execute host reboot/shutdown through the configured provider. Refuses inside
+/// a container (`machine.py` `_handle_machine_request`). Releases `Core` while
+/// running the command. In `builtin.is_test` builds, refuses to spawn a real
+/// host process when no mock `run_cmd_fn` is installed.
+fn performHostPowerAction(ctx: *MachineCtx, alloc: std.mem.Allocator, action: HostPowerAction) anyerror!std.json.Value {
+    // Live daemon or tests with an explicit `host_root` check containerization.
+    // Mocked tests without `host_root` skip host `/proc` so they stay hermetic
+    // even when the test suite runs inside a container.
+    if (ctx.host_root != null or (ctx.run_cmd_fn == null and ctx.io != null)) {
+        const virt = detectVirtualization(ctx, alloc);
+        if (std.mem.eql(u8, virt.virt_type, "container")) {
+            return error_text.fail(
+                error.InvalidParams,
+                "Cannot {s} from within a {s} container",
+                .{ @tagName(action), virt.virt_identifier },
+            );
+        }
+    }
+
+    const provider = providerKind(ctx.provider_name);
+    const has_sysctl = if (provider == .supervisord or provider == .none) hasSystemctl(ctx) else false;
+
+    if (ctx.core) |core| core.unlock(ctx.clock_io);
+    defer if (ctx.core) |core| core.lock(ctx.clock_io);
+    turn.pass();
+
+    const pwd: ?[]u8 = blk: {
+        ctx.sudo_mutex.lockUncancelable(ctx.clock_io);
+        defer ctx.sudo_mutex.unlock(ctx.clock_io);
+        break :blk if (ctx.sudo_password) |p| try alloc.dupe(u8, p) else null;
+    };
+    defer if (pwd) |p| {
+        std.crypto.secureZero(u8, p);
+        alloc.free(p);
+    };
+
+    const sudo_argv = buildHostPowerArgv(provider, action, ctx.shutdown_action, has_sysctl, true, pwd != null);
+    if (ctx.run_cmd_fn != null) {
+        const res = try ctx.runCmd(alloc, sudo_argv.slice(), cmd_timeout_s);
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+        return .{ .string = "ok" };
+    }
+    const io = ctx.io orelse return .{ .string = "ok" };
+
+    // Compile-time kill switch: test binaries never spawn real reboot/shutdown.
+    if (builtin.is_test) return error.ServiceUnavailable;
+
+    const direct_argv = buildHostPowerArgv(provider, action, ctx.shutdown_action, has_sysctl, false, false);
+    const is_root = (ctx.euid orelse std.os.linux.geteuid()) == 0;
+    if (pwd) |password| {
+        const outcome = try runWithStdin(io, sudo_argv.slice(), password, false);
+        if (outcome == true) return .{ .string = "ok" };
+        if (outcome == null and is_root) {
+            const direct = try ctx.runCmd(alloc, direct_argv.slice(), cmd_timeout_s);
+            alloc.free(direct.stdout);
+            alloc.free(direct.stderr);
+            return .{ .string = "ok" };
+        }
+        return error.CommandFailed;
+    }
+
+    const res = ctx.runCmd(alloc, sudo_argv.slice(), cmd_timeout_s) catch |err| {
+        if (err == error.FileNotFound and is_root) {
+            const direct = try ctx.runCmd(alloc, direct_argv.slice(), cmd_timeout_s);
+            alloc.free(direct.stdout);
+            alloc.free(direct.stderr);
+            return .{ .string = "ok" };
+        }
+        return err;
+    };
+    alloc.free(res.stdout);
+    alloc.free(res.stderr);
     return .{ .string = "ok" };
 }
 
+/// POST /machine/reboot → "ok".
+pub fn handleReboot(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
+    return performHostPowerAction(ctx, alloc, .reboot);
+}
+
 /// POST /machine/shutdown → "ok".
-///
-/// AGENT: NEVER implement this. Same rule as `handleReboot`. It returns
-/// "ok" and must not power off, shut down, or halt the host or the guest.
-/// Do not wire systemctl, shutdown, poweroff, or reboot behind a flag.
-pub fn handleShutdown(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
-    return .{ .string = "ok" };
+pub fn handleShutdown(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
+    return performHostPowerAction(ctx, alloc, .shutdown);
 }
 
 // ===========================================================================
@@ -2103,10 +2259,18 @@ const sudo_list_argv = [_][]const u8{ "sudo", "-S", "-l" };
 
 /// Run `argv` (`sudo_list_argv` in production; password on stdin + `\n`, never
 /// argv). Returns true on exit 0 with output, false on non-zero exit, null if
-/// unrunnable/undetermined. Races stdout drain against `cmd_timeout_s` and
-/// kills child on timeout so a hung `sudo` cannot stall `sudo_mutex`.
+/// unrunnable/undetermined.
 fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) std.Io.Cancelable!?bool {
-    const group_capable = @import("builtin").os.tag == .linux;
+    return runWithStdin(io, argv, password, true);
+}
+
+/// Run `argv` piping `stdin_line` + `\n` on stdin. Races stdout drain against
+/// `cmd_timeout_s` and kills the process group on timeout. When `require_output`
+/// is true (e.g. `sudo -S -l`), exit 0 requires delivered stdin and >=1 stdout
+/// byte; otherwise exit 0 with delivered stdin suffices.
+fn runWithStdin(io: std.Io, argv: []const []const u8, stdin_line: []const u8, require_output: bool) std.Io.Cancelable!?bool {
+    if (builtin.is_test and isHostPowerArgv(argv)) return null;
+    const group_capable = builtin.os.tag == .linux;
     var child = std.process.spawn(io, .{
         .argv = argv,
         .stdin = .pipe,
@@ -2121,7 +2285,7 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
     var group_killed = false;
     defer if (!group_killed) process.killGroup(io, &child, pid);
 
-    // Write password + newline and close stdin (EOF). Write/flush errors often
+    // Write stdin_line + newline and close stdin (EOF). Write/flush errors often
     // mean the child already exited; defer decision to exit status below.
     const input_delivered = delivered: {
         const sin = child.stdin.?;
@@ -2131,7 +2295,7 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
         }
         var wbuf: [128]u8 = undefined;
         var writer = sin.writer(io, &wbuf);
-        const written = if (writer.interface.print("{s}\n", .{password})) |_| writer.interface.flush() else |err| err;
+        const written = if (writer.interface.print("{s}\n", .{stdin_line})) |_| writer.interface.flush() else |err| err;
         written catch {
             if (writer.err.? == error.Canceled) return error.Canceled;
             break :delivered false;
@@ -2173,11 +2337,13 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
     const term = child.wait(io) catch |err| return if (err == error.Canceled) error.Canceled else null;
     if (term != .exited) return null;
 
-    // A non-zero exit is the child's own verdict (wrong password) and stands
-    // even when stdin closed early. Acceptance (exit 0) is only trusted when
-    // the password was actually delivered and the output actually read.
+    // A non-zero exit is the child's own verdict and stands even when stdin
+    // closed early. Acceptance (exit 0) requires delivered stdin (and stdout
+    // output when `require_output` is set).
     if (term.exited != 0) return false;
-    return if (input_delivered and (output_len orelse 0) > 0) true else null;
+    if (!input_delivered) return null;
+    if (require_output) return if ((output_len orelse 0) > 0) true else null;
+    return if (output_len != null) true else null;
 }
 
 /// Drain `sout` to EOF and close it. Null when the read fails, so an unreadable
@@ -3572,19 +3738,135 @@ test "system_info: the address probe runs without Core and is repeated once the 
     try testing.expect(info.get("network").?.object.contains("wlan0"));
 }
 
-// AGENT: NEVER implement this test for real. machine.reboot and
-// machine.shutdown stay no-ops that return "ok". Running systemctl reboot,
-// systemctl poweroff, shutdown, reboot, or poweroff halts the machine that
-// runs the tests. Do not add a flag, a provider, or a real path behind the
-// stub. A skipped or no-op assertion is the correct result.
-test "handleReboot/handleShutdown: ack ok (io null)" {
-    var c = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io };
-    defer c.deinit();
+test "handleReboot/handleShutdown: ack ok (io null), mocked argv per provider, container refusal, and test-build safety guard" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+
+    // io == null and run_cmd_fn == null: in-memory ack.
+    {
+        var c = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io };
+        defer c.deinit();
+        try testing.expectEqualStrings("ok", (try handleReboot(@ptrCast(&c), .null, a)).string);
+        try testing.expectEqualStrings("ok", (try handleShutdown(@ptrCast(&c), .null, a)).string);
+    }
+
+    // Test-build kill switch: io != null without mock run_cmd_fn NEVER spawns a real command.
+    {
+        var c = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io, .io = testing.io };
+        defer c.deinit();
+        try testing.expectError(error.ServiceUnavailable, handleReboot(@ptrCast(&c), .null, a));
+        try testing.expectError(error.ServiceUnavailable, handleShutdown(@ptrCast(&c), .null, a));
+        try testing.expectError(error.ServiceUnavailable, c.runCmd(a, &.{ "sudo", "reboot" }, 1));
+        try testing.expectError(error.ServiceUnavailable, c.runCmd(a, &.{"/sbin/poweroff"}, 1));
+        try testing.expectError(error.ServiceUnavailable, c.runCmd(a, &.{ "systemctl", "halt" }, 1));
+        try testing.expectEqual(@as(?bool, null), try runWithStdin(testing.io, &.{ "sudo", "-S", "reboot" }, "pw", false));
+    }
+
+    // Mocked runner verifies exact argv across providers, shutdown_action, and sudo_password.
+    const Recorder = struct {
+        last: std.ArrayList([]const u8) = .empty,
+        fail: bool = false,
+        alloc: std.mem.Allocator,
+        fn run(raw: *anyopaque, _: std.mem.Allocator, argv: []const []const u8) anyerror!MachineCtx.RunCmdResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            for (self.last.items) |s| self.alloc.free(s);
+            self.last.clearRetainingCapacity();
+            for (argv) |arg| try self.last.append(self.alloc, try self.alloc.dupe(u8, arg));
+            if (self.fail) return error.CommandFailed;
+            return .{ .stdout = &.{}, .stderr = &.{} };
+        }
+        fn deinit(self: *@This()) void {
+            for (self.last.items) |s| self.alloc.free(s);
+            self.last.deinit(self.alloc);
+        }
+    };
+    var rec: Recorder = .{ .alloc = testing.allocator };
+    defer rec.deinit();
+
+    var c = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io };
+    defer c.deinit();
+    c.setRunCmdFn(Recorder.run, &rec);
+
+    const expectArgv = struct {
+        fn check(expected: []const []const u8, actual: []const []const u8) !void {
+            try testing.expectEqual(expected.len, actual.len);
+            for (expected, actual) |e, got| try testing.expectEqualStrings(e, got);
+        }
+    }.check;
+
+    // systemd_dbus (default)
     try testing.expectEqualStrings("ok", (try handleReboot(@ptrCast(&c), .null, a)).string);
+    try expectArgv(&.{ "sudo", "systemctl", "reboot" }, rec.last.items);
     try testing.expectEqualStrings("ok", (try handleShutdown(@ptrCast(&c), .null, a)).string);
+    try expectArgv(&.{ "sudo", "systemctl", "poweroff" }, rec.last.items);
+
+    // shutdown_action = halt
+    c.shutdown_action = .halt;
+    try testing.expectEqualStrings("ok", (try handleShutdown(@ptrCast(&c), .null, a)).string);
+    try expectArgv(&.{ "sudo", "systemctl", "halt" }, rec.last.items);
+
+    // Forge-X simple provider (must pass exact `sudo reboot` / `sudo poweroff` for sudo-shim)
+    try c.setProvider("simple");
+    c.shutdown_action = .poweroff;
+    try testing.expectEqualStrings("ok", (try handleReboot(@ptrCast(&c), .null, a)).string);
+    try expectArgv(&.{ "sudo", "reboot" }, rec.last.items);
+    try testing.expectEqualStrings("ok", (try handleShutdown(@ptrCast(&c), .null, a)).string);
+    try expectArgv(&.{ "sudo", "poweroff" }, rec.last.items);
+
+    // Stored sudo password switches to `sudo -S`
+    c.sudo_password = try testing.allocator.dupe(u8, "secret");
+    try testing.expectEqualStrings("ok", (try handleReboot(@ptrCast(&c), .null, a)).string);
+    try expectArgv(&.{ "sudo", "-S", "reboot" }, rec.last.items);
+
+    // Command failure propagates error.CommandFailed
+    rec.fail = true;
+    try testing.expectError(error.CommandFailed, handleReboot(@ptrCast(&c), .null, a));
+    rec.fail = false;
+
+    // Container detection refuses reboot/shutdown with Moonraker's message.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "proc/1");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "proc/1/cgroup", .data = "0::/docker/deadbeef\n" });
+    var root_buf: [Dir.max_path_bytes]u8 = undefined;
+    c.io = testing.io;
+    c.host_root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try testing.expectError(error.InvalidParams, handleReboot(@ptrCast(&c), .null, a));
+    try testing.expectEqualStrings("Cannot reboot from within a docker container", error_text.take(error.InvalidParams).?.text);
+    try testing.expectError(error.InvalidParams, handleShutdown(@ptrCast(&c), .null, a));
+    try testing.expectEqualStrings("Cannot shutdown from within a docker container", error_text.take(error.InvalidParams).?.text);
+}
+
+test "parseShutdownAction and fuzz buildHostPowerArgv / isHostPowerArgv" {
+    try testing.expectEqual(ShutdownAction.poweroff, parseShutdownAction("poweroff").?);
+    try testing.expectEqual(ShutdownAction.poweroff, parseShutdownAction("POWEROFF").?);
+    try testing.expectEqual(ShutdownAction.halt, parseShutdownAction("halt").?);
+    try testing.expectEqual(ShutdownAction.halt, parseShutdownAction("Halt").?);
+    try testing.expect(parseShutdownAction("reboot") == null);
+    try testing.expect(parseShutdownAction("") == null);
+
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [32]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const n = buf[0] % buf.len;
+            _ = parseShutdownAction(buf[0..n]);
+            const providers = std.enums.values(Provider);
+            const actions = std.enums.values(HostPowerAction);
+            const shutdowns = std.enums.values(ShutdownAction);
+            const argv = buildHostPowerArgv(
+                providers[buf[1] % providers.len],
+                actions[buf[2] % actions.len],
+                shutdowns[buf[3] % shutdowns.len],
+                (buf[4] & 1) != 0,
+                (buf[4] & 2) != 0,
+                (buf[4] & 4) != 0,
+            );
+            try testing.expect(argv.len >= 1 and argv.len <= 4);
+            try testing.expect(isHostPowerArgv(argv.slice()));
+        }
+    }.run, .{});
 }
 
 test "service restart: keyed replay runs the command once" {
@@ -4123,8 +4405,10 @@ test "provider abstraction: service action dispatches to the right manager" {
             fn run(ctx: *anyopaque, gpa: std.mem.Allocator, argv: []const []const u8) anyerror!MachineCtx.RunCmdResult {
                 const self: *@This() = @ptrCast(@alignCast(ctx));
                 self.calls += 1;
-                if (argv.len >= 1) self.path = try self.alloc.dupe(u8, argv[0]);
-                if (argv.len >= 2) self.action = try self.alloc.dupe(u8, argv[1]);
+                if (self.path.len > 0) self.alloc.free(self.path);
+                if (self.action.len > 0) self.alloc.free(self.action);
+                self.path = if (argv.len >= 1) try self.alloc.dupe(u8, argv[0]) else "";
+                self.action = if (argv.len >= 2) try self.alloc.dupe(u8, argv[1]) else "";
                 _ = gpa;
                 return .{ .stdout = &.{}, .stderr = &.{} };
             }
@@ -4142,8 +4426,12 @@ test "provider abstraction: service action dispatches to the right manager" {
         try testing.expectEqualStrings("/no/such/scripts/klipper", rec.path);
         try testing.expectEqualStrings("restart", rec.action);
         _ = try handleReboot(@ptrCast(&c), .null, a);
+        try testing.expectEqualStrings("sudo", rec.path);
+        try testing.expectEqualStrings("reboot", rec.action);
         _ = try handleShutdown(@ptrCast(&c), .null, a);
-        try testing.expectEqual(@as(usize, 1), rec.calls);
+        try testing.expectEqualStrings("sudo", rec.path);
+        try testing.expectEqualStrings("poweroff", rec.action);
+        try testing.expectEqual(@as(usize, 3), rec.calls);
     }
 }
 

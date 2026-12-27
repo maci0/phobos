@@ -109,22 +109,22 @@ DELTAS: dict[str, tuple[str, str]] = {
         S_FULL,
         "Passes the beep on to the PanelDue at the configured serial port.",
     ),
-    # Deliberate host-safety and optional-runner behavior.
+    # Host power actions run via provider CLI rather than D-Bus logind.
     "machine.reboot": (
-        S_NOOP,
-        "This is deliberate. The answer is `ok`, but the host does not reboot.",
+        S_PARTIAL,
+        "Runs `sudo systemctl reboot` (or `sudo reboot` for `simple` and systems without `systemctl`), falling back to direct execution as root without `sudo`, and refuses inside containers. Moonraker's `systemd_dbus` tries D-Bus `logind` before falling back to the CLI. See docs/MACHINE.md.",
     ),
     "machine.shutdown": (
-        S_NOOP,
-        "This is deliberate. The answer is `ok`, but the host does not shut down.",
+        S_PARTIAL,
+        "Runs `sudo systemctl <shutdown_action>` (or `sudo <shutdown_action>` for `simple` and systems without `systemctl`, defaulting to `poweroff`), falling back to direct execution as root without `sudo`, and refuses inside containers. Moonraker's `systemd_dbus` tries D-Bus `logind` before falling back to the CLI. See docs/MACHINE.md.",
     ),
     "remote:reboot_machine": (
-        S_NOOP,
-        "This is deliberate. Klipper can call the method, but the host does not reboot.",
+        S_FULL,
+        "Invokes machine.reboot.",
     ),
     "remote:shutdown_machine": (
-        S_NOOP,
-        "This is deliberate. Klipper can call the method, but the host does not shut down.",
+        S_FULL,
+        "Invokes machine.shutdown.",
     ),
     "server.restart": (
         S_PARTIAL,

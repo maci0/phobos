@@ -53,11 +53,11 @@ One difference applies to every call and has no note of its own: phobos refuses 
 | `/machine/peripherals/usb` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | Takes the names of vendors, products and classes from a cached `usb.ids` file, with built-in entries for OpenMoko and Klipper devices. The daemon downloads the file with a time and size limit, and uses it only when it is complete. |
 | `/machine/peripherals/video` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | Lists the formats and the fixed resolutions of V4L2 devices, and the libcamera pipeline nodes. The libcamera nodes have no modes. |
 | `/machine/proc_stats` | GET | HTTP, WEBSOCKET, INTERNAL | proc_stats | ⚠️ Partial | The field `throttled_state` is always null, because phobos does not read the Raspberry Pi firmware flags. |
-| `/machine/reboot` | POST | HTTP, WEBSOCKET, INTERNAL | machine | 🚫 No-op | This is deliberate. The answer is `ok`, but the host does not reboot. |
+| `/machine/reboot` | POST | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | Runs `sudo systemctl reboot` (or `sudo reboot` for `simple` and systems without `systemctl`), falling back to direct execution as root without `sudo`, and refuses inside containers. Moonraker's `systemd_dbus` tries D-Bus `logind` before falling back to the CLI. See docs/MACHINE.md. |
 | `/machine/services/restart` | POST | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | See machine.services.start. |
 | `/machine/services/start` | POST | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | Works only for allowed services and uses the configured provider. With systemd and supervisord, phobos polls the state of the services. The providers `simple` and `none` know only fixed names. See docs/MACHINE.md. |
 | `/machine/services/stop` | POST | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | See machine.services.start. |
-| `/machine/shutdown` | POST | HTTP, WEBSOCKET, INTERNAL | machine | 🚫 No-op | This is deliberate. The answer is `ok`, but the host does not shut down. |
+| `/machine/shutdown` | POST | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | Runs `sudo systemctl <shutdown_action>` (or `sudo <shutdown_action>` for `simple` and systems without `systemctl`, defaulting to `poweroff`), falling back to direct execution as root without `sudo`, and refuses inside containers. Moonraker's `systemd_dbus` tries D-Bus `logind` before falling back to the CLI. See docs/MACHINE.md. |
 | `/machine/sudo/info` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | The field `sudo_requested` is always false and `request_messages` is always empty, because no phobos component asks for the password. With `check_access`, the call needs the API key or a trusted address. A user who only logged in gets 403. |
 | `/machine/sudo/password` | POST | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | This call needs the API key or a trusted address. A user who only logged in gets 403, where Moonraker allows it. |
 | `/machine/system_info` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | Describes the host. The Python version fields are placeholders, because phobos does not run on Python. |
@@ -144,7 +144,7 @@ One difference applies to every call and has no note of its own: phobos refuses 
 | `<dynamic>` | <dynamic> | <dynamic> | application | ✅ Full | Dynamic endpoint registration: the function that Moonraker's components call to add a route. It is no endpoint of its own. |
 | `<dynamic>` | GET, POST | HTTP, WEBSOCKET, INTERNAL | klippy_connection | ⚠️ Partial | Dynamic endpoint registration: Moonraker adds a route for each endpoint that Klipper names when it connects. phobos does the same for at most 128 of them, and has fixed routes for the usual ones, such as `/printer/info` and `/printer/objects/query`. Before Klipper connects, these answer 503, where Moonraker answers 404. `/printer/emergency_stop` accepts only POST, where Moonraker also accepts GET. |
 
-_Endpoints: 59 full, 64 partial, 2 no-op, 0 missing._
+_Endpoints: 59 full, 66 partial, 0 no-op, 0 missing._
 
 Some routes are not in Moonraker's list of endpoints. They differ as follows:
 
@@ -188,11 +188,11 @@ Some routes are not in Moonraker's list of endpoints. They differ as follows:
 | `machine.peripherals.usb` | machine | ✅ Full | Takes the names of vendors, products and classes from a cached `usb.ids` file, with built-in entries for OpenMoko and Klipper devices. The daemon downloads the file with a time and size limit, and uses it only when it is complete. |
 | `machine.peripherals.video` | machine | ⚠️ Partial | Lists the formats and the fixed resolutions of V4L2 devices, and the libcamera pipeline nodes. The libcamera nodes have no modes. |
 | `machine.proc_stats` | proc_stats | ⚠️ Partial | The field `throttled_state` is always null, because phobos does not read the Raspberry Pi firmware flags. |
-| `machine.reboot` | machine | 🚫 No-op | This is deliberate. The answer is `ok`, but the host does not reboot. |
+| `machine.reboot` | machine | ⚠️ Partial | Runs `sudo systemctl reboot` (or `sudo reboot` for `simple` and systems without `systemctl`), falling back to direct execution as root without `sudo`, and refuses inside containers. Moonraker's `systemd_dbus` tries D-Bus `logind` before falling back to the CLI. See docs/MACHINE.md. |
 | `machine.services.restart` | machine | ✅ Full | See machine.services.start. |
 | `machine.services.start` | machine | ✅ Full | Works only for allowed services and uses the configured provider. With systemd and supervisord, phobos polls the state of the services. The providers `simple` and `none` know only fixed names. See docs/MACHINE.md. |
 | `machine.services.stop` | machine | ✅ Full | See machine.services.start. |
-| `machine.shutdown` | machine | 🚫 No-op | This is deliberate. The answer is `ok`, but the host does not shut down. |
+| `machine.shutdown` | machine | ⚠️ Partial | Runs `sudo systemctl <shutdown_action>` (or `sudo <shutdown_action>` for `simple` and systems without `systemctl`, defaulting to `poweroff`), falling back to direct execution as root without `sudo`, and refuses inside containers. Moonraker's `systemd_dbus` tries D-Bus `logind` before falling back to the CLI. See docs/MACHINE.md. |
 | `machine.sudo.info` | machine | ⚠️ Partial | The field `sudo_requested` is always false and `request_messages` is always empty, because no phobos component asks for the password. With `check_access`, the call needs the API key or a trusted address. A user who only logged in gets 403. |
 | `machine.sudo.password` | machine | ⚠️ Partial | This call needs the API key or a trusted address. A user who only logged in gets 403, where Moonraker allows it. |
 | `machine.system_info` | machine | ⚠️ Partial | Describes the host. The Python version fields are placeholders, because phobos does not run on Python. |
@@ -364,11 +364,11 @@ phobos registers these names, and the lists of the static baseline do not have t
 | `process_gcode_response` | klippy_connection | ✅ Full | No recorded behavior difference. |
 | `process_status_update` | klippy_connection | ✅ Full | No recorded behavior difference. |
 | `publish_mqtt_topic` | mqtt | ✅ Full | No recorded behavior difference. |
-| `reboot_machine` | machine | 🚫 No-op | This is deliberate. Klipper can call the method, but the host does not reboot. |
+| `reboot_machine` | machine | ✅ Full | Invokes machine.reboot. |
 | `set_device_power` | power | ✅ Full | Accepts `force`, which also switches a device that is locked during a print. The public calls cannot do that. If a call fails, the error names the state it tried to set, also for `toggle`. |
 | `set_wled` | wled | ✅ Full | No recorded behavior difference. |
 | `set_wled_state` | wled | ✅ Full | No recorded behavior difference. |
-| `shutdown_machine` | machine | 🚫 No-op | This is deliberate. Klipper can call the method, but the host does not shut down. |
+| `shutdown_machine` | machine | ✅ Full | Invokes machine.shutdown. |
 | `spoolman_set_active_spool` | spoolman | ✅ Full | No recorded behavior difference. |
 | `start_job_queue` | job_queue | ✅ Full | No recorded behavior difference. |
 
